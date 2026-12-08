@@ -12,8 +12,11 @@ import os
 import shutil
 import tempfile
 import time
+import subprocess
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "srt-agent"
 COMMAND_LINE_TOOLS = Path("/Library/Developer/CommandLineTools")
@@ -650,6 +653,169 @@ class HostCommandTest(unittest.TestCase):
         self.assertTrue(self.sa.approval_path(self.project).exists())
 
 
+class ControlChannelTest(unittest.TestCase):
+    """Live network changes: config, update lines, the channel, the fds."""
+
+    BASELINE = json.dumps({"network": {"allowedDomains": ["example.com"], "deniedDomains": [],
+                                       "allowLocalBinding": False},
+                           "filesystem": {"allowRead": ["/usr"]}, "allowPty": True}).encode()
+
+    def setUp(self):
+        self.sa = load_launcher()
+
+    def test_config(self):
+        validate = self.sa.validate_network_approval
+        self.assertEqual(validate({}), {"live": False, "controlWriteTimeoutSeconds": 2})
+        self.assertEqual(validate({"live": True, "controlWriteTimeoutSeconds": 5}),
+                         {"live": True, "controlWriteTimeoutSeconds": 5})
+        for bad in ({"live": 1}, {"controlWriteTimeoutSeconds": 0}, {"controlWriteTimeoutSeconds": 2.5},
+                    {"controlWriteTimeoutSeconds": True}, {"other": 1}, []):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                validate(bad)
+
+    def test_lines_append_only_the_session_entries(self):
+        line = self.sa.control_line(self.BASELINE, ["a.example.org:443"], ["example.com:80"])
+        self.assertTrue(line.endswith(b"\n") and line.count(b"\n") == 1)
+        network = json.loads(line)["network"]
+        self.assertEqual(network["allowedDomains"], ["example.com", "a.example.org:443"])
+        self.assertEqual(network["deniedDomains"], ["example.com:80"])
+        self.assertIs(network["allowLocalBinding"], False)
+        for allows in (["*.example.org:443"], ["example.org"], ["a.example.org:443", "a.example.org:443"]):
+            with self.assertRaises(RuntimeError, msg=repr(allows)):
+                self.sa.control_line(self.BASELINE, allows, [])
+
+    def test_the_check_refuses_any_other_difference(self):
+        check = self.sa.check_control_line
+        base = json.loads(self.BASELINE)
+
+        def changed(edit):
+            data = json.loads(self.BASELINE)
+            data["network"]["allowedDomains"].append("a.example.org:443")
+            edit(data)
+            return json.dumps(data)
+        check(self.BASELINE, changed(lambda d: None), ["a.example.org:443"], [])
+        for edit in (lambda d: d["network"].update(allowLocalBinding=0),  # false is not 0
+                     lambda d: d["network"].update(allowLocalBinding=True),
+                     lambda d: d["filesystem"]["allowRead"].append("/"),
+                     lambda d: d.update(allowPty=1),
+                     lambda d: d["network"]["allowedDomains"].reverse(),
+                     lambda d: d["network"]["deniedDomains"].append("x.example.org:1"),
+                     lambda d: d["network"].update(parentProxy={"http": "x"})):
+            with self.assertRaises(RuntimeError):
+                check(self.BASELINE, changed(edit), ["a.example.org:443"], [])
+        self.assertTrue(base)
+
+    def channel(self, timeout=1):
+        reader, writer = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (reader,) if self._open(fd)])
+        logged = []
+        return self.sa.ControlChannel(writer, self.BASELINE, timeout, logged.append), reader, logged
+
+    @staticmethod
+    def _open(fd):
+        try:
+            os.fstat(fd)
+            return True
+        except OSError:
+            return False
+
+    def test_channel_sends_complete_lines_and_skips_repeats(self):
+        channel, reader, _ = self.channel()
+        self.assertEqual(channel.apply("allow", "a.example.org:443"), "applied")
+        self.assertEqual(channel.apply("allow", "a.example.org:443"), "skipped")
+        self.assertEqual(channel.apply("deny", "example.com:80"), "applied")
+        lines = os.read(reader, 1 << 20).splitlines()
+        self.assertEqual(len(lines), 2)
+        last = json.loads(lines[-1])["network"]
+        self.assertEqual((last["allowedDomains"][-1], last["deniedDomains"]), ("a.example.org:443", ["example.com:80"]))
+        channel.close("test")
+
+    def test_a_failed_write_closes_the_channel_for_good(self):
+        channel, reader, logged = self.channel(timeout=1)
+        os.close(reader)  # srt gone
+        self.assertEqual(channel.apply("allow", "a.example.org:443"), "unknown")
+        self.assertEqual(channel.apply("allow", "b.example.org:443"), "closed")
+        self.assertIn("last applied policy stays in force", logged[-1])
+
+    def test_a_stuck_reader_times_out(self):
+        channel, reader, _ = self.channel(timeout=1)
+        os.set_blocking(channel.fd, False)
+        try:
+            while True:
+                os.write(channel.fd, b"x" * 65536)  # fill the pipe; nobody reads
+        except BlockingIOError:
+            pass
+        started = time.monotonic()
+        self.assertEqual(channel.apply("allow", "a.example.org:443"), "unknown")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_control_fd_placement_and_leak_scan(self):
+        # In a child process, so fd 3 can be arranged freely.
+        script = """
+import importlib.machinery, importlib.util, json, os, sys
+loader = importlib.machinery.SourceFileLoader("sa", sys.argv[1])
+spec = importlib.util.spec_from_loader("sa", loader); sa = importlib.util.module_from_spec(spec); loader.exec_module(sa)
+out = {}
+def ids(*fds):
+    return {(os.fstat(f).st_dev, os.fstat(f).st_ino) for f in fds}
+try:
+    os.close(3)
+except OSError:
+    pass
+r, w = os.pipe()
+pipe = ids(r, w)
+os.close(w)
+n = sa.install_control_fd(r)
+out["free"] = [n, os.get_inheritable(n), sa.control_pipe_leaks(n, pipe)]
+os.close(n)
+blocker = os.open(os.devnull, os.O_RDONLY)
+assert blocker == 3
+r, w = os.pipe()
+pipe = ids(r, w)
+n = sa.install_control_fd(r)
+out["taken"] = [n == r, os.get_inheritable(n), sa.control_pipe_leaks(n, pipe) == [w]]
+print(json.dumps(out))
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", script, str(SCRIPT)], capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["free"], [3, True, []])
+        self.assertEqual(out["taken"], [True, True, True])
+
+    def test_the_global_config_carries_it_into_the_profile(self):
+        LauncherTest.setUp(self)
+        settings = self.config / "config.jsonc"
+        settings.write_text(json.dumps({"network": {"allowedDomains": ["example.com"]},
+                                        "networkApproval": {"live": True}}))
+        policy = self.sa.load_base_policy(self.project, settings)
+        self.assertEqual(policy["launcher_options"]["networkApproval"],
+                         {"live": True, "controlWriteTimeoutSeconds": 2})
+        settings.write_text(json.dumps({"network": {}, "networkApproval": {"live": "yes"}}))
+        with self.assertRaises(RuntimeError):
+            self.sa.load_base_policy(self.project, settings)
+
+    write_project = LauncherTest.write_project
+
+    def test_live_changes_need_run_a_terminal_and_srts_own_proxy(self):
+        def args(**extra):
+            values = {"command": "run", "check": False, "show": False, "no_pty_isolation": False}
+            values.update(extra)
+            return type("Args", (), values)()
+        on = {"networkApproval": {"live": True}}
+        blocker = self.sa.live_control_blocker
+        self.assertEqual(blocker(args(), {"networkApproval": {}}, {}), "off")
+        self.assertEqual(blocker(args(command="exec"), on, {}), "only for srt-agent run")
+        self.assertEqual(blocker(args(check=True), on, {}), "only for srt-agent run")
+        self.assertEqual(blocker(args(no_pty_isolation=True), on, {}), "needs pty isolation and a terminal")
+        with mock.patch.object(os, "isatty", lambda fd: True):
+            self.assertIsNone(blocker(args(), on, {"network": {}}))
+            self.assertIn("parentProxy", blocker(args(), on, {"network": {"parentProxy": {}}}))
+            self.assertIn("strictAllowlist", blocker(args(), on, {"network": {"strictAllowlist": True}}))
+        with mock.patch.object(os, "isatty", lambda fd: False):
+            self.assertEqual(blocker(args(), on, {}), "needs pty isolation and a terminal")
+
+
 class NotifyRelayTest(unittest.TestCase):
     """Drives a real forked relay through its FIFO, with short limits."""
 
@@ -683,6 +849,19 @@ class NotifyRelayTest(unittest.TestCase):
                 return log
             time.sleep(0.1)
         self.fail("log never showed " + repr(text) + " x" + str(count) + ":\n" + log)
+
+    def test_the_helper_holds_the_only_write_end_without_notifications(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        control = {"reader": reader, "writer": writer, "baseline": b'{"network": {}}', "timeout": 1}
+        # The helper closes its copy of the read end; this process keeps it.
+        self.assertIsNone(self.sa.start_notify_relay(None, str(self.temp), "claude", self.base, control))
+        with self.assertRaises(OSError):
+            os.fstat(writer)  # closed in the launcher
+        self.wait_for("live network changes: on")
+        os.set_blocking(reader, False)
+        with self.assertRaises(BlockingIOError):  # no EOF: the helper still holds the write end
+            os.read(reader, 1)
 
     def test_junk_lines_are_summarized_not_logged_one_by_one(self):
         self.sa.NOTIFY_LOG_SUMMARY = 1

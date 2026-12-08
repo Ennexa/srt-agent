@@ -10,7 +10,8 @@ the listed names inside them (network: allowedDomains, deniedDomains,
 allowUnixSockets, allowMachLookup; filesystem: allowRead, denyRead,
 allowWrite, denyWrite). Any other key, at any level, is refused.
     global:  network, filesystem, crossSessionMessaging, passEnv, agents,
-             autoVenv, toolsVenv, path, setEnv, groups, agentHome, baseSettings
+             autoVenv, toolsVenv, path, setEnv, groups, agentHome, baseSettings,
+             notify, networkApproval
     group:   network, filesystem, remove, path, setEnv
     agent:   network, filesystem, passEnv, setEnv, binary, homeEnv
     project: network, filesystem, remove, extends, path, setEnv, agentHome
@@ -338,6 +339,12 @@ SRT_AGENT_BELL to it; writing anything there rings one bell on your real
 terminal (only a BEL is ever written). E.g. a Claude Stop hook:
     [ -n "$SRT_AGENT_BELL" ] && printf . > "$SRT_AGENT_BELL" || true
 Not available with --no-pty-isolation (where the agent owns the terminal).
+Live network changes: global "networkApproval": {"live": true,
+"controlWriteTimeoutSeconds": 2}. srt-agent run then passes srt a
+--control-fd pipe whose only writer is a host-side session helper; updates
+append exact host:port entries to the network lists and nothing else.
+Off for exec, --check, --show, --no-pty-isolation and launches without a
+terminal.
 Notifications: global "notify": {"command": ["/abs/program", "arg", ...]}
 runs a host program (outside the sandbox) on agent events. The agent gets
 SRT_AGENT_NOTIFY, a FIFO in its temp folder, and may write only the words
@@ -1366,7 +1373,7 @@ def risky_ipc(base_policy, grants):
 # The full diff stays one key ("d") away.
 RISK_LEVELS = ("high", "medium", "low")
 # Launcher keys whose changes matter for security even outside the policy.
-SENSITIVE_SETTINGS = ("setEnv", "path", "passEnv", "agents", "notify", "toolsVenv", "baseSettings", "agentHome",
+SENSITIVE_SETTINGS = ("setEnv", "path", "passEnv", "agents", "notify", "networkApproval", "toolsVenv", "baseSettings", "agentHome",
                       "crossSessionMessaging", "autoVenv")
 # Shown through their effect on the policy instead (plus every switch).
 SUMMARIZED_SETTINGS = ("network", "filesystem", "extends", "allowPty")
@@ -2670,10 +2677,193 @@ def validate_notify(value):
     return [str(program)] + command[1:]
 
 
-def start_notify_relay(command, temp, agent, project):
-    # Called just before exec'ing srt. Creates a FIFO in the agent's temp
-    # folder (no-follow, verified) and forks a relay that lives outside the
-    # sandbox until the session ends. Returns the FIFO path for the agent.
+# Live network changes (networkApproval.live): srt reads complete
+# replacement configs from a pipe (--control-fd). The session helper holds
+# the only write end; srt the only read end. Each line is the launch policy
+# with exact host:port entries appended to network.allowedDomains or
+# deniedDomains, and is checked to differ in nothing else before it is
+# written. Filesystem rules cannot change this way (srt fixes them when the
+# command starts).
+NETWORK_APPROVAL_LIMITS = {"controlWriteTimeoutSeconds": (1, 30, 2)}
+# Settings srt would honour that make the proxy's decisions someone else's
+# (or the allowlist static): live changes are off if any is present.
+CONTROL_INCOMPATIBLE = ("parentProxy", "mitmProxy", "httpProxyPort", "socksProxyPort", "strictAllowlist")
+
+
+def validate_network_approval(value):
+    # "networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2}
+    if not isinstance(value, dict) or set(value) - ({"live"} | set(NETWORK_APPROVAL_LIMITS)):
+        fail("Global networkApproval supports live and " + ", ".join(NETWORK_APPROVAL_LIMITS) + " only")
+    result = {"live": value.get("live", False)}
+    if not isinstance(result["live"], bool):
+        fail("Global networkApproval.live must be true or false")
+    for key, (low, high, default) in NETWORK_APPROVAL_LIMITS.items():
+        number = value.get(key, default)
+        if type(number) is not int or not low <= number <= high:
+            fail("Global networkApproval." + key + " must be a whole number from " + str(low) + " to " + str(high))
+        result[key] = number
+    return result
+
+
+def control_line(baseline, allows, denies):
+    # The complete config srt gets for this session: the launch policy
+    # (bytes srt was started with) plus the session's live entries, then
+    # checked against the baseline before it may be written.
+    policy = json.loads(baseline)
+    network = policy.setdefault("network", {})
+    network["allowedDomains"] = list(network.get("allowedDomains", [])) + list(allows)
+    network["deniedDomains"] = list(network.get("deniedDomains", [])) + list(denies)
+    line = json.dumps(policy, ensure_ascii=True, separators=(",", ":"))
+    check_control_line(baseline, line, allows, denies)
+    return line.encode("ascii") + b"\n"
+
+
+def check_control_line(baseline, line, allows, denies):
+    # Only network.allowedDomains and network.deniedDomains may differ, and
+    # only by the given exact host:port entries appended once each, in
+    # order. The comparison is on canonical JSON, so true is never 1.
+    def exact(value):
+        return json.dumps(value, sort_keys=True, ensure_ascii=True)
+    old, new = json.loads(baseline), json.loads(line)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        fail("Control line is not a config object")
+    for entries in (allows, denies):
+        if len(set(entries)) != len(entries) or any(parse_host_port(e) != e for e in entries):
+            fail("Control line entries must be distinct exact host:port values")
+    old_network, new_network = dict(old.get("network", {})), dict(new.get("network", {}))
+    expected = {"allowedDomains": list(old_network.get("allowedDomains", [])) + list(allows),
+                "deniedDomains": list(old_network.get("deniedDomains", [])) + list(denies)}
+    for key, value in expected.items():
+        if exact(new_network.pop(key, None)) != exact(value):
+            fail("Control line changes network." + key + " beyond the session's entries")
+        old_network.pop(key, None)
+    if exact(old_network) != exact(new_network):
+        fail("Control line changes other network settings")
+    old.pop("network", None)
+    new.pop("network", None)
+    if exact(old) != exact(new):
+        fail("Control line changes settings outside network")
+
+
+def write_control(fd, data, timeout):
+    # All of data, or an error: the fd is non-blocking and every write must
+    # finish within timeout seconds in total.
+    deadline = time.monotonic() + timeout
+    view = memoryview(data)
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("control pipe write timed out")
+        _, ready, _ = select.select([], [fd], [], remaining)
+        if not ready:
+            continue
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            continue
+        view = view[written:]
+
+
+class ControlChannel:
+    # The session helper's side of --control-fd. Once a write fails or
+    # times out, the channel is closed for good: srt keeps the last config
+    # it applied, which may or may not include the entry in flight.
+    def __init__(self, fd, baseline, timeout, log=lambda message: None):
+        self.fd, self.baseline, self.timeout, self.log = fd, baseline, timeout, log
+        self.allows, self.denies, self.open = [], [], True
+        os.set_blocking(fd, False)
+
+    def close(self, reason):
+        if self.open:
+            self.open = False
+            self.log("control channel closed (" + reason + "); the last applied policy stays in force")
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+
+    def apply(self, operation, entry):
+        # "applied", "skipped" (already applied), "closed", or "unknown"
+        # (the write failed: srt may or may not have the entry).
+        if not self.open:
+            return "closed"
+        current = self.allows if operation == "allow" else self.denies
+        if entry in current:
+            return "skipped"
+        allows = self.allows + [entry] if operation == "allow" else self.allows
+        denies = self.denies + [entry] if operation == "deny" else self.denies
+        try:
+            line = control_line(self.baseline, allows, denies)
+        except (RuntimeError, ValueError) as error:
+            self.close("refused to build an update: " + str(error))
+            return "closed"
+        try:
+            write_control(self.fd, line, self.timeout)
+        except (OSError, TimeoutError) as error:
+            self.close("write failed: " + str(error))
+            return "unknown"
+        current.append(entry)
+        self.log("control: " + operation + " " + entry + " sent")
+        return "applied"
+
+
+def install_control_fd(reader):
+    # Make the pipe's read end the one inheritable descriptor srt gets:
+    # fd 3 if free (or already it), otherwise the read end's own number.
+    if reader == 3:
+        os.set_inheritable(3, True)
+        return 3
+    try:
+        os.fstat(3)
+    except OSError:
+        os.dup2(reader, 3, inheritable=True)
+        os.close(reader)
+        return 3
+    os.set_inheritable(reader, True)
+    return reader
+
+
+def control_pipe_leaks(keep, pipe_ids, limit=1024):
+    # Other open descriptors referring to the control pipe: there must be
+    # none in the launcher once the helper is forked and fd keep is set.
+    leaks = []
+    for fd in range(limit):
+        if fd == keep:
+            continue
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in pipe_ids:
+            leaks.append(fd)
+    return leaks
+
+
+def live_control_blocker(args, profile, policy_data):
+    # Why live network changes are off for this launch, or None.
+    if not profile.get("networkApproval", {}).get("live"):
+        return "off"
+    if args.command != "run" or args.check or args.show:
+        return "only for srt-agent run"
+    if args.no_pty_isolation or not (os.isatty(0) and os.isatty(1)):
+        return "needs pty isolation and a terminal"
+    network = policy_data.get("network", {}) if isinstance(policy_data, dict) else {}
+    found = [k for k in CONTROL_INCOMPATIBLE if k in network or k in policy_data]
+    if found:
+        return "the policy sets " + ", ".join(found)
+    return None
+
+
+def start_notify_relay(command, temp, agent, project, control=None):
+    # Called just before exec'ing srt. Forks the session helper, which lives
+    # outside the sandbox until the session ends. With a notify command it
+    # creates a FIFO in the agent's temp folder (no-follow, verified) and
+    # returns its path for the agent; otherwise None. control: {"reader",
+    # "writer", "baseline", "timeout"}: the helper keeps the write end of
+    # srt's control pipe (and closes the read end); the launcher keeps the
+    # read end for srt (and closes the write end).
+    if command is None:
+        return start_session_helper(None, None, None, None, agent, project, control)
     fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     name = "srt-agent-notify-" + os.urandom(8).hex()
     try:
@@ -2694,6 +2884,12 @@ def start_notify_relay(command, temp, agent, project):
     except BaseException:
         os.close(fd)
         raise
+    return start_session_helper(command, fd, name, (reader, keeper), agent, project, control,
+                                str(Path(temp) / name))
+
+
+def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_path=None):
+    reader, keeper = fifo if fifo else (None, None)
     parent = os.getpid()
     session = os.urandom(8).hex()
     # Host-side log of what the relay did; agents can neither read nor write
@@ -2706,12 +2902,17 @@ def start_notify_relay(command, temp, agent, project):
     # direnv and the like put on the caller's PATH.
     host_env["PATH"] = host_path(project)
     host_env.update({k: v for k, v in os.environ.items() if k.startswith("LC_")})
-    if os.fork():
-        os.close(reader)
-        os.close(keeper)
-        os.close(fd)
-        return str(Path(temp) / name)
-    # Relay child: detached from the terminal, never touches it.
+    pid = os.fork()
+    if pid:
+        for descriptor in (reader, keeper, fd, control["writer"] if control else None):
+            if descriptor is not None:
+                os.close(descriptor)
+        return fifo_path
+    # Relay child: detached from the terminal, never touches it. srt's end
+    # of the control pipe is closed first, so only srt can read it.
+    if control:
+        os.close(control["reader"])
+    channel = None
     try:
         os.setsid()
         null = os.open(os.devnull, os.O_RDWR)
@@ -2730,7 +2931,11 @@ def start_notify_relay(command, temp, agent, project):
                 pass
 
         log("relay started: agent=" + agent + " project=" + str(project) + " pane="
-            + host_env.get("TMUX_PANE", "-") + " command=" + json.dumps(command))
+            + host_env.get("TMUX_PANE", "-") + " command=" + json.dumps(command)
+            + (" live network changes: on" if control else ""))
+        if control:
+            # Phase 2b delivers host-approved changes to it.
+            channel = ControlChannel(control["writer"], control["baseline"], control["timeout"], log)
         running = []  # {process, started, word, errors, code}: one per process group
         # Lines the agent can produce at will are counted, not logged one by
         # one, so a flood cannot crowd real events out of the capped log.
@@ -2801,7 +3006,7 @@ def start_notify_relay(command, temp, agent, project):
         while os.getppid() == parent:
             reap()
             drop(None)
-            ready, _, _ = select.select([reader], [], [], 1.0)
+            ready, _, _ = select.select([reader] if reader is not None else [], [], [], 1.0)
             if not ready:
                 continue
             try:
@@ -2861,10 +3066,13 @@ def start_notify_relay(command, temp, agent, project):
             log("relay ended")
         except Exception:
             pass
-        try:
-            os.unlink(name, dir_fd=fd)
-        except OSError:
-            pass
+        if channel is not None:
+            channel.close("session ended")
+        if name is not None:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except OSError:
+                pass
         os._exit(0)
 
 
@@ -2981,7 +3189,7 @@ def validate_set_env(values, label):
 
 
 GLOBAL_LAUNCHER_KEYS = ("crossSessionMessaging", "passEnv", "agents", "autoVenv", "toolsVenv", "path", "setEnv",
-                        "groups", "agentHome", "baseSettings", "notify")
+                        "groups", "agentHome", "baseSettings", "notify", "networkApproval")
 GROUP_LAUNCHER_KEYS = ("path", "setEnv")
 PROJECT_LAUNCHER_KEYS = ("path", "setEnv", "agentHome")
 # srt's on/off settings. Any layer may set them (imported srt file, global
@@ -4463,6 +4671,8 @@ def load_base_policy(project, settings, allow_home=False, removals=None):
         options["agentHome"] = validate_agent_home(launcher_options["agentHome"], "Global agentHome")
     if "notify" in launcher_options:
         options["notify"] = validate_notify(launcher_options["notify"])
+    if "networkApproval" in launcher_options:
+        options["networkApproval"] = validate_network_approval(launcher_options["networkApproval"])
     if "setEnv" in launcher_options:
         options["setEnv"] = validate_set_env(launcher_options["setEnv"], "Global setEnv")
     if "autoVenv" in launcher_options:
@@ -4574,6 +4784,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     agent_extra, agent_groups_used, _ = agent_group(project, settings, agent, base_policy["_groups"])
     profile["groups"] = agent_groups_used
     profile["notify"] = options.get("notify")
+    profile["networkApproval"] = options.get("networkApproval") or {}
     profile.setdefault("path", [])
     if agent_extra:
         launcher = agent_extra.get("srtAgent", {})
@@ -5264,10 +5475,33 @@ def main(argv=None):
     if args.project:
         os.chdir(project)
     notify = profile.get("notify")
-    if notify and args.command == "run" and not args.check:
-        child = json.loads(env["SRT_AGENT_CHILD_ENV"])
-        child["SRT_AGENT_NOTIFY"] = start_notify_relay(notify, temp, args.agent, project)
-        env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
+    control, pipe_ids = None, set()
+    if args.command == "run" and not args.check:
+        # The exact bytes srt is started with: every live update is checked
+        # against them.
+        baseline = read_regular(policy)
+        blocker = live_control_blocker(args, profile, json.loads(baseline))
+        if blocker is None:
+            reader, writer = os.pipe()  # both non-inheritable
+            pipe_ids = {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)}
+            control = {"reader": reader, "writer": writer, "baseline": baseline,
+                       "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"]}
+        elif blocker != "off":
+            print("srt-agent: live network changes are off for this launch: " + blocker, file=sys.stderr)
+    if (notify or control) and args.command == "run" and not args.check:
+        fifo = start_notify_relay(notify, temp, args.agent, project, control)
+        if fifo:
+            child = json.loads(env["SRT_AGENT_CHILD_ENV"])
+            child["SRT_AGENT_NOTIFY"] = fifo
+            env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
+    if control:
+        # The helper holds the only write end; srt gets the read end as its
+        # one extra inheritable descriptor.
+        control_fd = install_control_fd(control["reader"])
+        leaks = control_pipe_leaks(control_fd, pipe_ids)
+        if leaks:
+            fail("Control pipe still open on descriptors " + ", ".join(map(str, leaks)) + "; not launching")
+        command[3:3] = ["--control-fd", str(control_fd)]
     # exec keeps the real TTY and signals; do not pipe interactive agent I/O.
     os.execve(srt, command, env)
 

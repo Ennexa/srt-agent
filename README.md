@@ -186,6 +186,7 @@ All config files are JSONC: `//` and `/* */` comments and trailing commas are al
 | `crossSessionMessaging` | Claude only: `"off"` (default), `"project"`, `"global"` |
 | `baseSettings` | import `~/.srt-settings.json` ([below](#importing-srt-settingsjson)) |
 | `notify` | host program to run on agent events ([Commands](#commands)) |
+| `networkApproval` | live network changes for running sessions ([below](#live-network-changes)) |
 
 `~/` in global paths means your **real** home, expanded before the agent's `HOME` is changed. Never write a bare `~` into `denyRead`: inside the sandbox `HOME` is the agent's home.
 
@@ -345,6 +346,16 @@ srt-agent project deny-host api.example.com:443    # adds it to network.deniedDo
 ```
 
 Each takes one or more exact `host:port` values: lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names. The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Changes apply from the next launch: a session that is already running, or a launch that has already passed its approval check, keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
+
+### Live network changes
+
+```jsonc
+"networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2},
+```
+
+With `live` on (default off), each `srt-agent run` session gets a host-side helper that can change the session's network lists while it runs, through srt's `--control-fd`: it holds the only write end of a pipe whose read end only srt gets (inside the sandbox that descriptor is `/dev/null`). Each update is the launch policy with exact `host:port` entries appended to `allowedDomains` or `deniedDomains`, and is checked to change nothing else before it is written; srt applies it from the next connection. Connections already open stay open. Filesystem rules cannot change while a session runs. A write that fails or takes longer than `controlWriteTimeoutSeconds` (1–30) closes the channel for the rest of the session: srt keeps the last policy it applied. Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, and policies that hand proxy decisions elsewhere; a launch says so when `live` is on but cannot be used.
+
+Nothing sends updates yet: applying `allow-host` and `deny-host` to running sessions is the next step.
 
 ## Switches
 

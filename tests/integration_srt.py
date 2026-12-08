@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -131,11 +132,8 @@ class SeatbeltTest(unittest.TestCase):
     def storage(self):
         return self.sa.project_storage_path(self.project)
 
-    def run_in_sandbox(self, command):
-        # The exact command and environment main() would exec. The marker
-        # proves the command started inside the sandbox: a refusal only
-        # counts if srt actually ran it.
-        command = "echo " + STARTED + "; " + command
+    def captured_launch(self, command):
+        # The argv and environment main() would exec for command.
         captured = {}
 
         def execve(path, argv, env):
@@ -149,6 +147,14 @@ class SeatbeltTest(unittest.TestCase):
             except Captured:
                 pass
         self.assertTrue(captured, "the launcher did not reach exec")
+        return captured
+
+    def run_in_sandbox(self, command):
+        # The exact command and environment main() would exec. The marker
+        # proves the command started inside the sandbox: a refusal only
+        # counts if srt actually ran it.
+        command = "echo " + STARTED + "; " + command
+        captured = self.captured_launch(command)
         result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         self.assertIn(STARTED, result.stdout, "srt did not start the command\nexit: " + str(result.returncode)
@@ -270,7 +276,119 @@ class SeatbeltTest(unittest.TestCase):
         # global config allows example.com on every port.
         self.write_project({"network": {"deniedDomains": ["example.com:443"]}})
         self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com")
-        self.allowed("/usr/bin/curl -sS --max-time 30 -o /dev/null http://example.com")
+        self.allowed("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null http://example.com")
+
+
+    # Live network changes: srt --control-fd fed by the launcher's own
+    # control_line(), as the session helper does. The sandboxed script
+    # pauses at each "step N" until the probe has sent update N.
+
+    def run_controlled(self, script, updates):
+        # updates: one per step, each a function of the launch policy bytes
+        # returning the bytes to write, or None to close the pipe instead.
+        step = ('step() { : > "$P/ready$1"; n=0; while [ ! -f "$P/go$1" ]; do sleep 0.1; n=$((n+1)); '
+                '[ $n -gt 600 ] && exit 99; done; }; ')
+        captured = self.captured_launch("P='" + str(self.project) + "'; " + step + "echo " + STARTED + "; " + script)
+        argv = list(captured["argv"])
+        baseline = Path(argv[2]).read_bytes()  # srt --settings <policy> -- ...
+        reader, writer = os.pipe()
+        argv[3:3] = ["--control-fd", str(reader)]
+        for name in os.listdir(self.project):
+            if name.startswith(("ready", "go")):
+                (self.project / name).unlink()
+        process = subprocess.Popen(argv, env=captured["env"], cwd=str(self.project), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(reader,))
+        os.close(reader)
+        try:
+            for index, update in enumerate(updates, 1):
+                deadline = time.monotonic() + 90
+                while not (self.project / ("ready" + str(index))).exists():
+                    self.assertIsNone(process.poll(), "the command ended early")
+                    self.assertLess(time.monotonic(), deadline, "step " + str(index) + " never reached")
+                    time.sleep(0.1)
+                data = update(baseline)
+                if data is None:
+                    if writer is not None:
+                        os.close(writer)
+                        writer = None
+                else:
+                    os.write(writer, data)
+                time.sleep(0.5)  # srt applies a line asynchronously
+                (self.project / ("go" + str(index))).touch()
+            stdout, stderr = process.communicate(timeout=180)
+        finally:
+            if writer is not None:
+                os.close(writer)
+            if process.poll() is None:
+                process.kill()
+        self.assertIn(STARTED, stdout, "srt did not start the command\nstderr: " + stderr)
+        return process.returncode, stdout, stderr
+
+    def update(self, allows=(), denies=()):
+        return lambda baseline: self.sa.control_line(baseline, list(allows), list(denies))
+
+    @staticmethod
+    def curl(label, url):
+        # --fail: srt refuses plain http with a 403 response, which curl
+        # otherwise reports as success.
+        return "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null " + url + "; echo " + label + "=$?; "
+
+    @staticmethod
+    def results(stdout):
+        return dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line and line[:1].isupper())
+
+    def test_the_control_fd_is_not_the_pipe_inside(self):
+        code, stdout, stderr = self.run_controlled(
+            'for fd in 3 4 5 6 7 8 9 10 11 12; do [ -p /dev/fd/$fd ] && echo PIPE=$fd; done; echo DONE=1', [])
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("PIPE=", stdout)
+
+    def test_clean_eof_before_any_update_keeps_the_command_running(self):
+        code, stdout, stderr = self.run_controlled("step 1; echo DONE=1", [lambda baseline: None])
+        self.assertEqual((code, self.results(stdout).get("DONE")), (0, "1"), stderr)
+
+    @network
+    def test_a_live_allow_opens_that_host_and_port_only(self):
+        script = (self.curl("BEFORE", "https://example.net") + "step 1; " + self.curl("HTTPS", "https://example.net")
+                  + self.curl("HTTP", "http://example.net") + self.curl("OTHER", "https://example.org"))
+        code, stdout, stderr = self.run_controlled(script, [self.update(allows=["example.net:443"])])
+        found = self.results(stdout)
+        self.assertNotEqual(found["BEFORE"], "0", stdout)
+        self.assertEqual(found["HTTPS"], "0", stdout + stderr)
+        self.assertNotEqual(found["HTTP"], "0", stdout)
+        self.assertNotEqual(found["OTHER"], "0", stdout)
+
+    @network
+    def test_a_live_deny_closes_that_port_only(self):
+        script = (self.curl("BEFORE", "https://example.com") + "step 1; " + self.curl("HTTPS", "https://example.com")
+                  + self.curl("HTTP", "http://example.com"))
+        code, stdout, stderr = self.run_controlled(script, [self.update(denies=["example.com:443"])])
+        found = self.results(stdout)
+        self.assertEqual((found["BEFORE"], found["HTTP"]), ("0", "0"), stdout + stderr)
+        self.assertNotEqual(found["HTTPS"], "0", stdout)
+
+    @network
+    def test_bad_lines_leave_the_policy_and_the_command_alone(self):
+        def bad(baseline):
+            good = self.sa.control_line(baseline, ["example.net:443"], [])
+            return b"not json\n\n" + good[:len(good) // 2] + b"\n"
+        script = ("step 1; " + self.curl("AFTER_BAD", "https://example.net") + "step 2; "
+                  + self.curl("AFTER_GOOD", "https://example.net"))
+        code, stdout, stderr = self.run_controlled(script, [bad, self.update(allows=["example.net:443"])])
+        found = self.results(stdout)
+        self.assertNotEqual(found["AFTER_BAD"], "0", stdout)
+        self.assertEqual(found["AFTER_GOOD"], "0", stdout + stderr)
+        self.assertEqual(code, 0, stderr)
+
+    @network
+    def test_a_last_line_without_newline_then_eof(self):
+        # Recorded, not required: the helper always ends a line with \n.
+        script = "step 1; step 2; " + self.curl("AFTER", "https://example.net")
+        unterminated = lambda baseline: self.sa.control_line(baseline, ["example.net:443"], [])[:-1]
+        code, stdout, stderr = self.run_controlled(script, [unterminated, lambda baseline: None])
+        print("\nsrt applies an unterminated last line at EOF: " + str(self.results(stdout).get("AFTER") == "0"),
+              file=sys.stderr)
+        self.assertEqual(code, 0, stderr)
 
 
 if __name__ == "__main__":
