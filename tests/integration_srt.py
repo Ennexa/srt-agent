@@ -16,6 +16,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import sys
@@ -389,6 +391,71 @@ class SeatbeltTest(unittest.TestCase):
         print("\nsrt applies an unterminated last line at EOF: " + str(self.results(stdout).get("AFTER") == "0"),
               file=sys.stderr)
         self.assertEqual(code, 0, stderr)
+
+
+    # A real srt-agent run on a pseudo-terminal with live changes on: the
+    # launcher's own descriptor wiring, the in-sandbox pty relay, and the
+    # session helper, end to end.
+
+    def run_live_session(self, script, occupy_fd3):
+        # Next to the normal config: the template home and groups are found
+        # relative to it.
+        settings = self.config / "live-config.jsonc"
+        config = json.loads(self.settings.read_text())
+        config["networkApproval"] = {"live": True}
+        settings.write_text(json.dumps(config))
+        log = self.home / ".local/state/srt-agent/notify.log"
+        before = log.read_text() if log.exists() else ""
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                if occupy_fd3:
+                    os.dup2(os.open(os.devnull, os.O_RDONLY), 3)
+                else:
+                    try:
+                        os.close(3)
+                    except OSError:
+                        pass
+                self.sa.main(["run", "--settings", str(settings), "--project", str(self.project), AGENT,
+                              "--", "-c", "echo " + STARTED + "; " + script])
+            except BaseException as error:
+                os.write(2, ("launcher failed: " + repr(error) + "\n").encode())
+            finally:
+                os._exit(97)
+        output, deadline = b"", time.monotonic() + 120
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 1)
+                if ready:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        break  # the session ended
+                    if not chunk:
+                        break
+                    output += chunk
+        finally:
+            os.close(master)
+            _, status = os.waitpid(pid, 0)
+        text = output.decode("utf-8", "replace")
+        self.assertIn(STARTED, text, "the session did not start:\n" + text)
+        self.assertNotIn("live network changes are off", text, text)
+        new_log = (log.read_text() if log.exists() else "")[len(before):]
+        self.assertIn("live network changes: on", new_log, "the session helper did not start:\n" + new_log)
+        return os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status, text
+
+    LIST_PIPES = ('for f in /dev/fd/*; do n=${f##*/}; [ -p "$f" ] && echo "PIPE=$n"; done; '
+                  '( for f in /dev/fd/*; do n=${f##*/}; [ -p "$f" ] && echo "CHILD_PIPE=$n"; done ); echo DONE=1')
+
+    def test_a_live_session_never_sees_the_control_pipe(self):
+        code, text = self.run_live_session(self.LIST_PIPES, occupy_fd3=False)
+        self.assertIn("DONE=1", text)
+        self.assertNotIn("PIPE=", text, text)
+
+    def test_a_live_session_with_fd3_taken_never_sees_the_control_pipe(self):
+        code, text = self.run_live_session(self.LIST_PIPES, occupy_fd3=True)
+        self.assertIn("DONE=1", text)
+        self.assertNotIn("PIPE=", text, text)
 
 
 if __name__ == "__main__":

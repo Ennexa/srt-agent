@@ -721,9 +721,9 @@ class ControlChannelTest(unittest.TestCase):
 
     def test_channel_sends_complete_lines_and_skips_repeats(self):
         channel, reader, _ = self.channel()
-        self.assertEqual(channel.apply("allow", "a.example.org:443"), "applied")
-        self.assertEqual(channel.apply("allow", "a.example.org:443"), "skipped")
-        self.assertEqual(channel.apply("deny", "example.com:80"), "applied")
+        self.assertEqual(channel.apply("allow", "a.example.org:443"), "sent")
+        self.assertTrue(channel.apply("allow", "a.example.org:443").startswith("skipped"))
+        self.assertEqual(channel.apply("deny", "example.com:80"), "sent")
         lines = os.read(reader, 1 << 20).splitlines()
         self.assertEqual(len(lines), 2)
         last = json.loads(lines[-1])["network"]
@@ -735,7 +735,41 @@ class ControlChannelTest(unittest.TestCase):
         os.close(reader)  # srt gone
         self.assertEqual(channel.apply("allow", "a.example.org:443"), "unknown")
         self.assertEqual(channel.apply("allow", "b.example.org:443"), "closed")
+        self.assertNotIn("a.example.org:443", channel.allows)
         self.assertIn("last applied policy stays in force", logged[-1])
+
+    def test_requests_are_decided_against_this_sessions_policy(self):
+        channel, reader, _ = self.channel()
+        self.assertEqual(channel.apply("open", "a.example.org:443"), "refused: unknown operation")
+        self.assertEqual(channel.apply("allow", "*.example.org:443"), "refused: not an exact host:port")
+        self.assertTrue(channel.apply("allow", "example.com:443").startswith("skipped: already allowed"))
+        self.assertEqual(channel.apply("deny", "a.example.org:443"), "sent")
+        # A live deny wins over a later allow, as srt checks denies first.
+        self.assertTrue(channel.apply("allow", "a.example.org:443").startswith("refused: blocked in this session"))
+        self.assertTrue(channel.apply("deny", "a.example.org:443").startswith("skipped: already blocked"))
+        self.assertEqual(channel.apply("deny", "example.com:443"), "sent")  # narrows a launch allow
+        self.assertEqual(len(os.read(reader, 1 << 20).splitlines()), 2)
+        channel.close("test")
+
+    def test_the_check_decodes_strictly_and_needs_both_lists(self):
+        check = self.sa.check_control_line
+        for baseline in (b'{"network": {"allowedDomains": []}}', b'{"network": [["allowedDomains", []]]}',
+                         b'{"network": {"allowedDomains": [], "deniedDomains": [], "x": NaN}}',
+                         b'{"network": {"allowedDomains": [], "deniedDomains": []}, "a": 1, "a": 2}'):
+            with self.assertRaises(RuntimeError, msg=baseline):
+                check(baseline, baseline.decode(), [], [])
+
+    def test_srt_version_gate(self):
+        def fake(stdout, code=0):
+            return lambda *a, **k: subprocess.CompletedProcess(a, code, stdout, "")
+        with mock.patch.object(self.sa.subprocess, "run", fake("0.0.81\n")):
+            self.assertIsNone(self.sa.srt_control_blocker("srt"))
+        with mock.patch.object(self.sa.subprocess, "run", fake("0.1.0\n")):
+            self.assertIsNone(self.sa.srt_control_blocker("srt"))
+        with mock.patch.object(self.sa.subprocess, "run", fake("0.0.80\n")):
+            self.assertIn("older", self.sa.srt_control_blocker("srt"))
+        with mock.patch.object(self.sa.subprocess, "run", fake("", 1)):
+            self.assertIn("version", self.sa.srt_control_blocker("srt"))
 
     def test_a_stuck_reader_times_out(self):
         channel, reader, _ = self.channel(timeout=1)
@@ -805,8 +839,8 @@ print(json.dumps(out))
         on = {"networkApproval": {"live": True}}
         blocker = self.sa.live_control_blocker
         self.assertEqual(blocker(args(), {"networkApproval": {}}, {}), "off")
-        self.assertEqual(blocker(args(command="exec"), on, {}), "only for srt-agent run")
-        self.assertEqual(blocker(args(check=True), on, {}), "only for srt-agent run")
+        self.assertEqual(blocker(args(command="exec"), on, {}), "not for exec, --check or --show")
+        self.assertEqual(blocker(args(check=True), on, {}), "not for exec, --check or --show")
         self.assertEqual(blocker(args(no_pty_isolation=True), on, {}), "needs pty isolation and a terminal")
         with mock.patch.object(os, "isatty", lambda fd: True):
             self.assertIsNone(blocker(args(), on, {"network": {}}))
@@ -853,7 +887,8 @@ class NotifyRelayTest(unittest.TestCase):
     def test_the_helper_holds_the_only_write_end_without_notifications(self):
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
-        control = {"reader": reader, "writer": writer, "baseline": b'{"network": {}}', "timeout": 1}
+        control = {"reader": reader, "writer": writer, "timeout": 1,
+                   "baseline": b'{"network": {"allowedDomains": [], "deniedDomains": []}}'}
         # The helper closes its copy of the read end; this process keeps it.
         self.assertIsNone(self.sa.start_notify_relay(None, str(self.temp), "claude", self.base, control))
         with self.assertRaises(OSError):

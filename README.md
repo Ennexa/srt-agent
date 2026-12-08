@@ -353,7 +353,16 @@ Each takes one or more exact `host:port` values: lower-case names with at least 
 "networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2},
 ```
 
-With `live` on (default off), each `srt-agent run` session gets a host-side helper that can change the session's network lists while it runs, through srt's `--control-fd`: it holds the only write end of a pipe whose read end only srt gets (inside the sandbox that descriptor is `/dev/null`). Each update is the launch policy with exact `host:port` entries appended to `allowedDomains` or `deniedDomains`, and is checked to change nothing else before it is written; srt applies it from the next connection. Connections already open stay open. Filesystem rules cannot change while a session runs. A write that fails or takes longer than `controlWriteTimeoutSeconds` (1–30) closes the channel for the rest of the session: srt keeps the last policy it applied. Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, and policies that hand proxy decisions elsewhere; a launch says so when `live` is on but cannot be used.
+With `live` on (default off), each `srt-agent run` session gets a host-side helper that can change the session's network lists while it runs, through srt's `--control-fd`: it holds the only write end of a pipe whose read end only srt gets (inside the sandbox that descriptor is `/dev/null`). Each update is the launch policy with exact `host:port` entries appended to `allowedDomains` or `deniedDomains`, and is checked to change nothing else before it is written. The helper also decides each request against that session's own policy: a host already allowed or already blocked is skipped, and an allow that a deny in that session covers is refused (denies win, as in srt).
+
+What it does and does not promise:
+
+- **Sent, not confirmed.** srt never acknowledges an update, so a written update is reported as *sent*. srt applies it from the next connection it checks; it may exit before reading it.
+- **New connections only.** A live deny stops new connections through srt's proxy. Connections already open stay open, and anything that does not go through the proxy is not covered: a host service reachable through an allowed Unix socket (especially with `allowAllUnixSockets`) or a local listener (with `allowLocalBinding`) can still reach the network for the agent.
+- **Network lists only.** Filesystem rules cannot change while a session runs.
+- **Failures close the channel.** A write that fails or takes longer than `controlWriteTimeoutSeconds` (1–30) closes the channel for the rest of the session, and the result is reported as unknown: srt keeps the last policy it applied, which may or may not include that update.
+
+Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
 
 Nothing sends updates yet: applying `allow-host` and `deny-host` to running sessions is the next step.
 
