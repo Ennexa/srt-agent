@@ -10,5 +10,6 @@ You run inside a macOS sandbox (srt-agent).
   or direct connections to get around it. The user can allow it from a
   terminal outside the sandbox with:
       srt-agent project allow-host <host>:<port>
-  It takes effect the next time you are launched. You cannot run this command
-  yourself: it only works outside the sandbox.
+  It takes effect at your next launch, or right away if the user has live
+  network changes on: retry once they tell you it was sent. You cannot run
+  this command yourself: it only works outside the sandbox.

@@ -204,7 +204,7 @@ class SeatbeltTest(unittest.TestCase):
         self.refused("ls '" + str(state) + "'")
         self.refused("echo x > '" + str(state / "approvals/forged.json") + "'")
         # allow-host's lock and staging folders sit under the same root.
-        for folder in ("locks", "staging"):
+        for folder in ("locks", "staging", "live"):
             (state / folder).mkdir(mode=0o700, exist_ok=True)
             self.refused("echo x > '" + str(state / folder / "planted") + "'")
 
@@ -397,7 +397,8 @@ class SeatbeltTest(unittest.TestCase):
     # launcher's own descriptor wiring, the in-sandbox pty relay, and the
     # session helper, end to end.
 
-    def run_live_session(self, script, occupy_fd3):
+    def run_live_session(self, script, occupy_fd3=False, steps=()):
+        # steps: callables run when the script reaches "step 1", "step 2", ...
         # Next to the normal config: the template home and groups are found
         # relative to it.
         settings = self.config / "live-config.jsonc"
@@ -416,15 +417,24 @@ class SeatbeltTest(unittest.TestCase):
                         os.close(3)
                     except OSError:
                         pass
+                step = ('step() { : > "$P/ready$1"; n=0; while [ ! -f "$P/go$1" ]; do sleep 0.1; n=$((n+1)); '
+                        '[ $n -gt 600 ] && exit 99; done; }; ')
                 self.sa.main(["run", "--settings", str(settings), "--project", str(self.project), AGENT,
-                              "--", "-c", "echo " + STARTED + "; " + script])
+                              "--", "-c", "P='" + str(self.project) + "'; " + step + "echo " + STARTED + "; " + script])
             except BaseException as error:
                 os.write(2, ("launcher failed: " + repr(error) + "\n").encode())
             finally:
                 os._exit(97)
-        output, deadline = b"", time.monotonic() + 120
+        for name in os.listdir(self.project):
+            if name.startswith(("ready", "go")):
+                (self.project / name).unlink()
+        output, deadline, pending = b"", time.monotonic() + 120, list(steps)
         try:
             while time.monotonic() < deadline:
+                index = len(steps) - len(pending) + 1
+                if pending and (self.project / ("ready" + str(index))).exists():
+                    pending.pop(0)()
+                    (self.project / ("go" + str(index))).touch()
                 ready, _, _ = select.select([master], [], [], 1)
                 if ready:
                     try:
@@ -451,6 +461,43 @@ class SeatbeltTest(unittest.TestCase):
         code, text = self.run_live_session(self.LIST_PIPES, occupy_fd3=False)
         self.assertIn("DONE=1", text)
         self.assertNotIn("PIPE=", text, text)
+
+    def deliver(self, operation, entry):
+        # What allow-host/deny-host do after saving and approving: hand the
+        # change to the running session through its drop folder.
+        def step():
+            # An earlier test's helper may still be exiting: it would only
+            # answer "no reply", so at least this session must be listed.
+            self.assertTrue(self.sa.live_sessions(self.project), "the session did not register")
+            lines = self.sa.deliver_live(self.project, operation, [entry], "none", "none", 10)
+            self.delivered = lines
+            time.sleep(0.5)  # srt applies the line asynchronously
+        return step
+
+    @network
+    def test_allow_host_reaches_a_running_session(self):
+        script = ("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net; echo BEFORE=$?; step 1; "
+                  "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net; echo HTTPS=$?; "
+                  "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null http://example.net; echo HTTP=$?")
+        code, text = self.run_live_session(script, steps=[self.deliver("allow", "example.net:443")])
+        self.assertTrue(any(line.endswith("example.net:443: sent") for line in self.delivered), self.delivered)
+        found = dict(l.strip().split("=", 1) for l in text.splitlines() if l.strip()[:1].isupper() and "=" in l)
+        self.assertNotEqual(found.get("BEFORE"), "0", text)
+        self.assertEqual(found.get("HTTPS"), "0", text)
+        self.assertNotEqual(found.get("HTTP"), "0", text)
+        deadline = time.monotonic() + 10  # the helper removes its registration once srt has exited
+        while self.sa.live_sessions(self.project) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.sa.live_sessions(self.project), [])
+
+    @network
+    def test_deny_host_reaches_a_running_session(self):
+        script = ("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo BEFORE=$?; step 1; "
+                  "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo AFTER=$?")
+        code, text = self.run_live_session(script, steps=[self.deliver("deny", "example.com:443")])
+        found = dict(l.strip().split("=", 1) for l in text.splitlines() if l.strip()[:1].isupper() and "=" in l)
+        self.assertEqual(found.get("BEFORE"), "0", text)
+        self.assertNotEqual(found.get("AFTER"), "0", text)
 
     def test_a_live_session_with_fd3_taken_never_sees_the_control_pipe(self):
         code, text = self.run_live_session(self.LIST_PIPES, occupy_fd3=True)

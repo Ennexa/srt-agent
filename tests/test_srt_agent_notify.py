@@ -145,6 +145,17 @@ class NotifyTest(unittest.TestCase):
                          SOCK + ["set-option", "-p", "-t", "%12", "@srt_notice", "Failed"])
         self.assertEqual(self.calls("alerter"), [])
 
+    def test_network_events_notify(self):
+        msg = "a.example.org:443: allow sent to claude in proj"
+        self.run_notify(payload("network-allowed", "Notification", message=msg), FAKE_TMUX_STATE="%12 1 0 $1")
+        args = self.calls("alerter", wait=True)[0]
+        self.assertEqual(args[args.index("--message") + 1], msg)
+
+    def test_network_event_banner(self):
+        self.run_notify(payload("network-failed", "Notification"), FAKE_TMUX_STATE="%12 0 1 $1")
+        self.assertEqual(self.calls("tmux")[2],
+                         SOCK + ["set-option", "-p", "-t", "%12", "@srt_notice", "Live change not confirmed"])
+
     def test_other_window_notifies(self):
         self.run_notify(payload(), FAKE_TMUX_STATE="%12 1 0 $1")
         self.assert_alerter("srt-agent-123-%12")

@@ -40,9 +40,15 @@ PROGRAMS = {"tmux": None, "lsappinfo": None, "alerter": None, "open": None,
             "wezterm": "/Applications/WezTerm.app/Contents/MacOS/wezterm"}
 WEZTERM_ID = "com.github.wez.wezterm"
 EVENTS = {"stop": "Stop", "notification": "Notification", "permission": "Notification",
-          "idle": "Notification", "failure": "StopFailure"}
+          "idle": "Notification", "failure": "StopFailure",
+          # Sent by the launcher's session helper when allow-host/deny-host
+          # reached a running session (never by the agent).
+          "network-allowed": "Notification", "network-denied": "Notification",
+          "network-failed": "Notification"}
 BANNERS = {"stop": "Finished", "notification": "Needs input", "permission": "Needs permission",
-           "idle": "Waiting for input", "failure": "Failed"}
+           "idle": "Waiting for input", "failure": "Failed",
+           "network-allowed": "Allow sent", "network-denied": "Block sent",
+           "network-failed": "Live change not confirmed"}
 BUNDLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,127}")
 PANE_RE = re.compile(r"%[0-9]+")
 AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")

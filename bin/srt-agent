@@ -189,7 +189,7 @@ project approve first). Giving back access the project's "remove" dropped
 is a HIGH change, also when edited by hand. The file is staged in
 srt-agent's state folder (same filesystem required) and moved into place
 only if it still holds what was reviewed. Changes apply from the next
-launch; running sessions keep the policy they started with.
+launch, and with networkApproval.live also to running sessions.
 Approval prompt: one line per changed value since the last approval,
 ranked HIGH (host-level switches, sockets, Mach services, writes outside
 the project), MEDIUM (domains, reads outside the project, setEnv/path/...)
@@ -344,7 +344,10 @@ Live network changes: global "networkApproval": {"live": true,
 --control-fd pipe whose only writer is a host-side session helper; updates
 append exact host:port entries to the network lists and nothing else.
 srt does not acknowledge updates: a written one is "sent". A live deny
-covers new connections through srt's proxy only. Off for exec, --check,
+covers new connections through srt's proxy only. allow-host/deny-host hand
+a saved change to running sessions of the project (through
+~/.local/state/srt-agent/live, unreachable from the sandbox) and wait up to
+liveReplySeconds (0-30, default 3) for their replies. Off for exec, --check,
 --show, --no-pty-isolation, launches without a terminal and srt < 0.0.81.
 Notifications: global "notify": {"command": ["/abs/program", "arg", ...]}
 runs a host program (outside the sandbox) on agent events. The agent gets
@@ -1808,9 +1811,9 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
         if (isinstance(previous, dict)
                 and previous.get("identity") == project_identity(project, path, raw, grants, base_policy)
                 and (venv is None or venv in (previous.get("virtual_envs") or []))):
-            return
+            return approval_digest(project)
     with project_lock(project):
-        approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit)
+        return approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit)
 
 
 def approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit):
@@ -1836,7 +1839,7 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
         fail("Invalid approval record: " + str(record_path))
     venv_ok = venv is None or venv in approved_venvs
     if project_ok and venv_ok:
-        return
+        return approval_digest(project)
     if not interactive_terminal():
         fail("Project settings or virtualenv need approval; run srt-agent project approve "
              "in an interactive terminal (with the same venv options)")
@@ -1915,17 +1918,27 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
         write_project_file(path, raw, commit["raw"])
     directory = approval_directory(create=True)
     fd, temporary = tempfile.mkstemp(prefix=".approval-", dir=directory)
+    content = json.dumps({"identity": identity, "configuration": data,
+                          "base_configuration": base_policy["configuration"],
+                          "summary": approval_summary(base_policy, grants),
+                          "virtual_envs": approved_venvs}, indent=2, ensure_ascii=True) + "\n"
     try:
         with os.fdopen(fd, "w") as handle:
-            json.dump({"identity": identity, "configuration": data,
-                       "base_configuration": base_policy["configuration"],
-                       "summary": approval_summary(base_policy, grants),
-                       "virtual_envs": approved_venvs}, handle, indent=2, ensure_ascii=True)
-            handle.write("\n")
+            handle.write(content)
         os.replace(temporary, record_path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    return hashlib.sha256(content.encode("ascii")).hexdigest()
+
+
+def approval_digest(project):
+    # Names the approval a session was launched under (or a change was made
+    # from): the SHA-256 of the approval record's bytes, or "none".
+    try:
+        return hashlib.sha256(read_regular(approval_path(project))).hexdigest()
+    except FileNotFoundError:
+        return "none"
 
 
 def change_project_hosts(project, settings, operation, arguments, allow_home=False):
@@ -1971,11 +1984,19 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
                                                                   raw_override=candidate)
     if candidate_grants["remove"] != grants["remove"]:
         fail("Internal error: adding hosts changed the project's remove")
-    require_approval(project, path, candidate, candidate_data, candidate_grants, base_policy, allow_home=allow_home,
-                     commit={"raw": raw, "grants": grants, "identity": identity})
-    verb = "Allowed" if operation == "allow" else "Blocked"
-    print(verb + " in " + str(path) + ": " + ", ".join(entries))
-    print("Takes effect the next time an agent is launched in this project.")
+    wait = base_policy["launcher_options"].get("networkApproval", {}).get(
+        "liveReplySeconds", NETWORK_APPROVAL_LIMITS["liveReplySeconds"][2])
+    # Save, approve and hand to running sessions under one lock, so a second
+    # change cannot reach a session before this one.
+    with project_lock(project):
+        old_digest = approval_digest(project)
+        new_digest = approve_locked(project, path, candidate, candidate_data, candidate_grants, base_policy,
+                                    allow_home, None, "env", {"raw": raw, "grants": grants, "identity": identity})
+        verb = "Allowed" if operation == "allow" else "Blocked"
+        print(verb + " in " + str(path) + ": " + ", ".join(entries))
+        print("Saved and approved: applies to every launch from now on.")
+        for line in deliver_live(project, operation, entries, old_digest, new_digest, wait):
+            print("  " + line)
 
 
 def revoke_approval(project):
@@ -2646,6 +2667,13 @@ NOTIFY_EVENTS = {
     "idle": ("Notification", "{agent} is waiting for your input in {project}"),
     "failure": ("StopFailure", "{agent} stopped with an error in {project}"),
 }
+# Sent by the session helper itself when a live change from the host was
+# handled; never accepted from the agent's FIFO.
+NETWORK_EVENTS = {
+    "network-allowed": "{entries}: allow sent to {agent} in {project}",
+    "network-denied": "{entries}: block sent to {agent} in {project}",
+    "network-failed": "{entries}: live change for {agent} in {project} not confirmed; applies on next launch",
+}
 NOTIFY_MIN_INTERVAL = 3.0
 NOTIFY_MAX_SECONDS = 3600  # a notification (its whole process group) may wait this long for a click
 NOTIFY_KILL_GRACE = 5  # seconds between SIGTERM and SIGKILL for its process group
@@ -2685,7 +2713,7 @@ def validate_notify(value):
 # deniedDomains, and is checked to differ in nothing else before it is
 # written. Filesystem rules cannot change this way (srt fixes them when the
 # command starts).
-NETWORK_APPROVAL_LIMITS = {"controlWriteTimeoutSeconds": (1, 30, 2)}
+NETWORK_APPROVAL_LIMITS = {"controlWriteTimeoutSeconds": (1, 30, 2), "liveReplySeconds": (0, 30, 3)}
 # Settings srt would honour that make the proxy's decisions someone else's
 # (or the allowlist static): live changes are off if any is present.
 CONTROL_INCOMPATIBLE = ("parentProxy", "mitmProxy", "httpProxyPort", "socksProxyPort", "strictAllowlist")
@@ -2921,6 +2949,196 @@ def srt_control_blocker(srt):
     return None
 
 
+# Running sessions with live changes on register under the protected state
+# folder: live/<project key>/<session id>/ holds session.json (the helper's
+# pid and start time, the agent, the approval it runs under), in/ for
+# requests and out/ for replies. Agents can neither read nor write it, so a
+# request there comes from the host: allow-host/deny-host, after the user
+# approved the change and it was saved.
+LIVE_REQUEST = re.compile(r"[0-9]{19}-[0-9a-f]{16}\.json")
+LIVE_MAX_REQUEST = 4096
+LIVE_MAX_ENTRIES = 16
+LIVE_PASS_REQUESTS = 16  # per helper pass
+LIVE_PASS_SECONDS = 5.0  # per helper pass, checked between requests
+DIGEST = re.compile(r"[0-9a-f]{64}|none")
+
+
+def live_project_root(project, create=False):
+    state = approval_directory(create=create).parent
+    return (private_dir(state, "live/" + project_key(project)) if create
+            else state / "live" / project_key(project))
+
+
+def write_private_json(directory_fd, name, data):
+    # Write data as name inside a private directory, in one step.
+    temporary = ".tmp-" + os.urandom(8).hex()
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(data, handle, ensure_ascii=True)
+        os.rename(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+
+
+def parse_live_request(raw):
+    # {"id", "op", "entries", "from", "to"} or None if anything is off.
+    try:
+        data = parse_jsonc(raw, "live request", comments=False)
+    except RuntimeError:
+        return None
+    if not isinstance(data, dict) or set(data) != {"id", "op", "entries", "from", "to"}:
+        return None
+    entries = data["entries"]
+    ok = (isinstance(data["id"], str) and re.fullmatch(r"[0-9a-f]{16}", data["id"])
+          and data["op"] in ControlChannel.OPERATIONS
+          and isinstance(entries, list) and 0 < len(entries) <= LIVE_MAX_ENTRIES
+          and len(set(map(str, entries))) == len(entries)
+          and all(isinstance(e, str) for e in entries)
+          and all(isinstance(data[k], str) and DIGEST.fullmatch(data[k]) for k in ("from", "to")))
+    if not ok:
+        return None
+    try:
+        if any(parse_host_port(e) != e for e in entries):
+            return None
+    except RuntimeError:
+        return None
+    return data
+
+
+def process_live_requests(session_dir, channel, state, log, announce):
+    # One helper pass over the inbox: at most LIVE_PASS_REQUESTS requests
+    # and about LIVE_PASS_SECONDS. A request only applies to a session
+    # running under the approval it was made from (state["approval"]); the
+    # session then counts as running under the new one. Each request gets
+    # a reply; malformed ones are dropped.
+    started = time.monotonic()
+    inbox = os.open(session_dir / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    outbox = os.open(session_dir / "out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        names = sorted(n for n in os.listdir(inbox) if LIVE_REQUEST.fullmatch(n))[:LIVE_PASS_REQUESTS]
+        for name in names:
+            if time.monotonic() - started > LIVE_PASS_SECONDS:
+                break
+            try:
+                raw, _ = read_at(inbox, name)
+            except (OSError, RuntimeError):
+                raw = b""
+            try:
+                os.unlink(name, dir_fd=inbox)
+            except FileNotFoundError:
+                continue
+            request = parse_live_request(raw) if len(raw) <= LIVE_MAX_REQUEST else None
+            if request is None:
+                log("live request dropped: malformed")
+                continue
+            if request["from"] != state["approval"]:
+                reason = "not sent: this session runs under other approved settings; applies on its next launch"
+                results = {entry: reason for entry in request["entries"]}
+            else:
+                results = {entry: channel.apply(request["op"], entry) for entry in request["entries"]}
+                if all(r == "sent" or r.startswith("skipped") for r in results.values()):
+                    state["approval"] = request["to"]
+            log("live request " + request["id"] + ": " + request["op"] + " "
+                + ", ".join(e + " " + r for e, r in results.items()))
+            write_private_json(outbox, request["id"] + ".json", {"id": request["id"], "results": results})
+            announce(request["op"], results)
+    finally:
+        os.close(inbox)
+        os.close(outbox)
+
+
+def live_sessions(project):
+    # [(session dir, record)] of running sessions of this project with live
+    # changes on. Sessions whose helper is gone are cleaned up.
+    root = live_project_root(project)
+    if not root.is_dir():
+        return []
+    found = []
+    for directory in sorted(root.iterdir()):
+        if directory.is_symlink() or not directory.is_dir() or not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+            continue
+        try:
+            record = json.loads(read_regular(directory / "session.json"))
+            pid = record["helper"]
+            started = process_start(pid) if isinstance(pid, int) and pid > 0 else None
+            # Gone (None), or a different process now holding that pid.
+            alive = started is not None and started in (record.get("helper_start"), "unknown")
+        except FileNotFoundError:
+            # Being set up, or left by a launch that failed before its helper
+            # registered: cleaned up once it is clearly stale.
+            if time.time() - directory.stat().st_mtime > 60:
+                shutil.rmtree(directory, ignore_errors=True)
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            alive, record = False, None
+        if not alive:
+            shutil.rmtree(directory, ignore_errors=True)
+            continue
+        found.append((directory, record))
+    return found
+
+
+def deliver_live(project, operation, entries, old_digest, new_digest, wait):
+    # After allow-host/deny-host saved and approved a change: hand it to
+    # every running session of the project and report what each did.
+    # Returns the lines to print.
+    sessions = live_sessions(project)
+    if not sessions:
+        return ["No running session of this project has live network changes on; applies on next launch."]
+    pending = {}
+    for directory, record in sessions:
+        request_id = os.urandom(8).hex()
+        inbox = os.open(directory / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            write_private_json(inbox, str(time.time_ns()).zfill(19) + "-" + request_id + ".json",
+                               {"id": request_id, "op": operation, "entries": list(entries),
+                                "from": old_digest, "to": new_digest})
+        finally:
+            os.close(inbox)
+        pending[request_id] = (directory, record)
+    lines, deadline = [], time.monotonic() + wait
+    while pending:
+        for request_id, (directory, record) in list(pending.items()):
+            reply = directory / "out" / (request_id + ".json")
+            try:
+                data = json.loads(read_regular(reply))
+                reply.unlink()
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RuntimeError):
+                data = {}
+            label = str(record.get("agent", "agent")) + " (session " + directory.name[:8] + ")"
+            results = data.get("results") if isinstance(data, dict) else None
+            for entry in entries:
+                result = results.get(entry) if isinstance(results, dict) else None
+                lines.append(label + ": " + entry + ": " + (result if isinstance(result, str) else "no valid reply"))
+            del pending[request_id]
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for request_id, (directory, record) in pending.items():
+        lines.append(str(record.get("agent", "agent")) + " (session " + directory.name[:8] + "): no reply within "
+                     + str(wait) + "s; it may still apply it, or applies on next launch")
+    return lines
+
+
+def register_live_session(project, agent, approval):
+    # Set up this launch's live/<project>/<session>/ folder (before the
+    # helper starts); session.json is written once the helper's pid is known.
+    root = live_project_root(project, create=True)
+    session_id = os.urandom(8).hex()
+    directory = private_dir(root, session_id)
+    private_dir(directory, "in")
+    private_dir(directory, "out")
+    return {"dir": directory, "id": session_id, "agent": agent, "approval": approval}
+
+
 def start_notify_relay(command, temp, agent, project, control=None):
     # Called just before exec'ing srt. Forks the session helper, which lives
     # outside the sandbox until the session ends. With a notify command it
@@ -2987,6 +3205,15 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
         for descriptor in (reader, keeper, fd, control["writer"] if control else None):
             if descriptor is not None:
                 os.close(descriptor)
+        live = control.get("session") if control else None
+        if live:
+            directory = os.open(live["dir"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                write_private_json(directory, "session.json", {
+                    "helper": pid, "helper_start": process_start(pid), "agent": agent,
+                    "project": str(project), "started": int(time.time())})
+            finally:
+                os.close(directory)
         return fifo_path
     # Relay child: detached from the terminal, never touches it. srt's end
     # of the control pipe is closed first, so only srt can read it.
@@ -3013,8 +3240,11 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
         log("relay started: agent=" + agent + " project=" + str(project) + " pane="
             + host_env.get("TMUX_PANE", "-") + " command=" + json.dumps(command)
             + (" live network changes: on" if control else ""))
+        live = control.get("session") if control else None
+        live_state = {"approval": live["approval"]} if live else None
         if control:
-            # Phase 2b delivers host-approved changes to it.
+            # Host-approved changes arrive in live["dir"]/in (allow-host,
+            # deny-host); see process_live_requests.
             channel = ControlChannel(control["writer"], control["baseline"], control["timeout"], log)
         running = []  # {process, started, word, errors, code}: one per process group
         # Lines the agent can produce at will are counted, not logged one by
@@ -3083,10 +3313,65 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
                 if not alive(item):
                     running.remove(item)
 
+        def launch(word, hook_name, message, extra=None):
+            # Run the notify program for one event. The newest event wins:
+            # past the cap, the oldest group is stopped to make room.
+            if len(running) >= NOTIFY_MAX_RUNNING:
+                stop(running[0])
+                reap()
+                drop("older notifications replaced by newer ones")
+            if len(running) >= NOTIFY_MAX_RUNNING:
+                drop(word + " (" + str(NOTIFY_MAX_RUNNING) + " could not be stopped)")
+                return
+            # Shaped like a Claude Code hook input, so hook-based tools
+            # such as squawk can consume it; every value is the launcher's.
+            payload = {"hook_event_name": hook_name, "session_id": session, "cwd": str(project),
+                       "message": message,
+                       "srt_agent": {"event": word, "agent": agent, "project": str(project),
+                                     "tmux_pane": host_env.get("TMUX_PANE", ""), **(extra or {})}}
+            try:
+                # stdin from a temporary file and stderr to one: no pipe a
+                # background helper could hold open.
+                data = tempfile.TemporaryFile()
+                data.write(json.dumps(payload).encode())
+                data.seek(0)
+                errors = tempfile.TemporaryFile()
+                process = subprocess.Popen(command, stdin=data, stdout=subprocess.DEVNULL, stderr=errors,
+                                           env=host_env, cwd="/", start_new_session=True, close_fds=True,
+                                           preexec_fn=limit_notify_files)
+                data.close()
+                running.append({"process": process, "started": time.monotonic(), "word": word, "errors": errors,
+                                "code": None})
+                log("event " + word + ": started")
+            except (OSError, subprocess.SubprocessError) as error:
+                log("event " + word + ": could not run command: " + str(error))
+
+        def announce(operation, results):
+            # One notification per live request: what was sent, or that it
+            # may not have been. Skipped/refused ones are reported to the
+            # terminal that asked, not here. Entries are exact host:port.
+            if command is None:
+                return
+            sent = [e for e, r in results.items() if r == "sent"]
+            failed = [e for e, r in results.items() if r in ("unknown", "closed")]
+            for word, entries in (("network-failed", failed),
+                                  ("network-allowed" if operation == "allow" else "network-denied", sent)):
+                if entries:
+                    text = NETWORK_EVENTS[word].format(entries=", ".join(entries)[:300], **labels)
+                    launch(word, "Notification", text, {"entries": entries})
+
+        next_inbox = 0.0
         while os.getppid() == parent:
             reap()
             drop(None)
-            ready, _, _ = select.select([reader] if reader is not None else [], [], [], 1.0)
+            # The inbox on its own timer, so a busy FIFO cannot hold it up.
+            if live is not None and channel is not None and time.monotonic() >= next_inbox:
+                next_inbox = time.monotonic() + 0.5
+                try:
+                    process_live_requests(live["dir"], channel, live_state, log, announce)
+                except Exception as error:  # never let one bad request end the helper
+                    log("live requests: " + type(error).__name__ + ": " + str(error))
+            ready, _, _ = select.select([reader] if reader is not None else [], [], [], 0.5)
             if not ready:
                 continue
             try:
@@ -3104,43 +3389,16 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
                 if now - last.get(word, -NOTIFY_MIN_INTERVAL) < NOTIFY_MIN_INTERVAL:
                     drop(word + " (rate-limited)")
                     continue
-                if len(running) >= NOTIFY_MAX_RUNNING:
-                    # The newest event wins: stop the oldest group to make room.
-                    stop(running[0])
-                    reap()
-                    drop("older notifications replaced by newer ones")
-                if len(running) >= NOTIFY_MAX_RUNNING:
-                    drop(word + " (" + str(NOTIFY_MAX_RUNNING) + " could not be stopped)")
-                    continue
                 last[word] = now
                 hook_name, text = NOTIFY_EVENTS[word]
-                # Shaped like a Claude Code hook input, so hook-based tools
-                # such as squawk can consume it; every value is the launcher's.
-                payload = {"hook_event_name": hook_name, "session_id": session, "cwd": str(project),
-                           "message": text.format(**labels),
-                           "srt_agent": {"event": word, "agent": agent, "project": str(project),
-                                         "tmux_pane": host_env.get("TMUX_PANE", "")}}
-                try:
-                    # stdin from a temporary file and stderr to one: no pipe a
-                    # background helper could hold open.
-                    data = tempfile.TemporaryFile()
-                    data.write(json.dumps(payload).encode())
-                    data.seek(0)
-                    errors = tempfile.TemporaryFile()
-                    process = subprocess.Popen(command, stdin=data, stdout=subprocess.DEVNULL, stderr=errors,
-                                               env=host_env, cwd="/", start_new_session=True, close_fds=True,
-                                               preexec_fn=limit_notify_files)
-                    data.close()
-                    running.append({"process": process, "started": time.monotonic(), "word": word, "errors": errors,
-                                    "code": None})
-                    log("event " + word + ": started")
-                except (OSError, subprocess.SubprocessError) as error:
-                    log("event " + word + ": could not run command: " + str(error))
+                launch(word, hook_name, text.format(**labels))
     finally:
         # The control pipe first: srt must see EOF at once, not after the
         # notifications below have been stopped one by one.
         if channel is not None:
             channel.close("session ended")
+        if control and control.get("session"):
+            shutil.rmtree(control["session"]["dir"], ignore_errors=True)
         try:
             reap(final=True)
         except Exception:
@@ -4888,8 +5146,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     mode = venv_mode(requested_venv_mode, options)
     venv = detect_virtualenv(project, mode)
     if require_project_approval:
-        require_approval(project, override_path, project_raw, project_data, grants, base_policy,
-                         allow_home=allow_home, venv=venv, mode=mode)
+        profile["approval_digest"] = require_approval(project, override_path, project_raw, project_data, grants,
+                                                      base_policy, allow_home=allow_home, venv=venv, mode=mode)
     executable = find_binary(profile["binary"], agent, project)
     srt = find_binary("srt", "srt", project)
     storage = project_storage_path(project) if dry_run else project_storage(project)
@@ -5576,7 +5834,9 @@ def main(argv=None):
         reader, writer = os.pipe()  # both non-inheritable
         pipe_ids = {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)}
         control = {"reader": reader, "writer": writer, "baseline": baseline,
-                   "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"]}
+                   "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"],
+                   # Where allow-host/deny-host find this session.
+                   "session": register_live_session(project, args.agent, profile.get("approval_digest") or "none")}
     if (notify or control) and args.command == "run" and not args.check:
         fifo = start_notify_relay(notify, temp, args.agent, project, control)
         if fifo:

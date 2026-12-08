@@ -665,10 +665,10 @@ class ControlChannelTest(unittest.TestCase):
 
     def test_config(self):
         validate = self.sa.validate_network_approval
-        self.assertEqual(validate({}), {"live": False, "controlWriteTimeoutSeconds": 2})
-        self.assertEqual(validate({"live": True, "controlWriteTimeoutSeconds": 5}),
-                         {"live": True, "controlWriteTimeoutSeconds": 5})
-        for bad in ({"live": 1}, {"controlWriteTimeoutSeconds": 0}, {"controlWriteTimeoutSeconds": 2.5},
+        self.assertEqual(validate({}), {"live": False, "controlWriteTimeoutSeconds": 2, "liveReplySeconds": 3})
+        self.assertEqual(validate({"live": True, "controlWriteTimeoutSeconds": 5, "liveReplySeconds": 0}),
+                         {"live": True, "controlWriteTimeoutSeconds": 5, "liveReplySeconds": 0})
+        for bad in ({"live": 1}, {"controlWriteTimeoutSeconds": 0}, {"liveReplySeconds": 31}, {"controlWriteTimeoutSeconds": 2.5},
                     {"controlWriteTimeoutSeconds": True}, {"other": 1}, []):
             with self.assertRaises(RuntimeError, msg=repr(bad)):
                 validate(bad)
@@ -824,7 +824,7 @@ print(json.dumps(out))
                                         "networkApproval": {"live": True}}))
         policy = self.sa.load_base_policy(self.project, settings)
         self.assertEqual(policy["launcher_options"]["networkApproval"],
-                         {"live": True, "controlWriteTimeoutSeconds": 2})
+                         {"live": True, "controlWriteTimeoutSeconds": 2, "liveReplySeconds": 3})
         settings.write_text(json.dumps({"network": {}, "networkApproval": {"live": "yes"}}))
         with self.assertRaises(RuntimeError):
             self.sa.load_base_policy(self.project, settings)
@@ -848,6 +848,138 @@ print(json.dumps(out))
             self.assertIn("strictAllowlist", blocker(args(), on, {"network": {"strictAllowlist": True}}))
         with mock.patch.object(os, "isatty", lambda fd: False):
             self.assertEqual(blocker(args(), on, {}), "needs pty isolation and a terminal")
+
+
+class LiveDeliveryTest(unittest.TestCase):
+    """allow-host/deny-host reaching running sessions through the drop folder."""
+
+    write_project = LauncherTest.write_project
+    A, B = "a" * 64, "b" * 64
+
+    def setUp(self):
+        LauncherTest.setUp(self)
+        saved = os.environ.pop("SANDBOX_RUNTIME", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "SANDBOX_RUNTIME", saved)
+
+    class Channel:
+        OPERATIONS = ("allow", "deny")
+
+        def __init__(self, result="sent"):
+            self.calls, self.result = [], result
+
+        def apply(self, operation, entry):
+            self.calls.append((operation, entry))
+            return self.result
+
+    def session(self, approval=None, pid=None):
+        live = self.sa.register_live_session(self.project, "claude", approval or self.A)
+        pid = os.getpid() if pid is None else pid
+        directory = os.open(live["dir"], os.O_RDONLY)
+        self.sa.write_private_json(directory, "session.json", {
+            "helper": pid, "helper_start": self.sa.process_start(pid), "agent": "claude"})
+        os.close(directory)
+        return live
+
+    def request(self, live, **fields):
+        data = {"id": os.urandom(8).hex(), "op": "allow", "entries": ["a.example.org:443"],
+                "from": self.A, "to": self.B}
+        data.update(fields)
+        inbox = os.open(live["dir"] / "in", os.O_RDONLY)
+        self.sa.write_private_json(inbox, str(time.time_ns()).zfill(19) + "-" + data["id"] + ".json", data)
+        os.close(inbox)
+        return data["id"]
+
+    def test_requests_are_parsed_strictly(self):
+        parse = self.sa.parse_live_request
+        good = {"id": "0" * 16, "op": "deny", "entries": ["a.example.org:443"], "from": self.A, "to": "none"}
+        self.assertEqual(parse(json.dumps(good).encode()), good)
+        for change in ({"op": "open"}, {"entries": []}, {"entries": ["*.example.org:443"]},
+                       {"entries": ["a.example.org:443", "a.example.org:443"]}, {"from": "x"}, {"id": "zz"},
+                       {"extra": 1}, {"entries": ["a.example.org:443"] * 0 + ["b.example.org"]}):
+            self.assertIsNone(parse(json.dumps({**good, **change}).encode()), change)
+        self.assertIsNone(parse(b'{"id": "0000000000000000", "id": "1111111111111111"}'))
+
+    def test_a_pass_applies_matching_requests_and_replies(self):
+        live = self.session()
+        channel, state, announced, logged = self.Channel(), {"approval": self.A}, [], []
+        first = self.request(live)
+        stale = self.request(live, entries=["b.example.org:443"])  # from A, but the session moves to B first
+        planted = live["dir"] / "in" / (str(time.time_ns()).zfill(19) + "-" + "f" * 16 + ".json")
+        planted.write_text("{not json")
+        self.sa.process_live_requests(live["dir"], channel, state, logged.append,
+                                      lambda op, results: announced.append((op, results)))
+        self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
+        self.assertEqual(state["approval"], self.B)
+        reply = json.loads((live["dir"] / "out" / (first + ".json")).read_text())
+        self.assertEqual(reply["results"], {"a.example.org:443": "sent"})
+        other = json.loads((live["dir"] / "out" / (stale + ".json")).read_text())
+        self.assertIn("other approved settings", other["results"]["b.example.org:443"])
+        self.assertEqual(list((live["dir"] / "in").iterdir()), [])
+        self.assertIn("live request dropped: malformed", logged)
+        self.assertEqual(announced[0], ("allow", {"a.example.org:443": "sent"}))
+
+    def test_an_unconfirmed_change_keeps_the_old_approval(self):
+        live = self.session()
+        state = {"approval": self.A}
+        self.request(live)
+        self.sa.process_live_requests(live["dir"], self.Channel("unknown"), state, lambda m: None, lambda *a: None)
+        self.assertEqual(state["approval"], self.A)
+
+    def serve(self, live, channel, seconds=5):
+        # A stand-in for the session helper's loop.
+        import threading
+        state = {"approval": live["approval"]}
+        stop = time.monotonic() + seconds
+
+        def loop():
+            while time.monotonic() < stop and live["dir"].exists():
+                self.sa.process_live_requests(live["dir"], channel, state, lambda m: None, lambda *a: None)
+                time.sleep(0.05)
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        return state
+
+    def test_delivery_reports_each_session(self):
+        live = self.session()
+        self.serve(live, self.Channel())
+        lines = self.sa.deliver_live(self.project, "allow", ["a.example.org:443"], self.A, self.B, 5)
+        self.assertEqual(lines, ["claude (session " + live["id"][:8] + "): a.example.org:443: sent"])
+
+    def test_no_sessions_and_stale_sessions(self):
+        self.assertIn("applies on next launch",
+                      self.sa.deliver_live(self.project, "allow", ["a.example.org:443"], self.A, self.B, 1)[0])
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        live = self.session(pid=dead.pid)
+        self.assertEqual(self.sa.live_sessions(self.project), [])
+        self.assertFalse(live["dir"].exists())
+
+    def test_no_reply_is_reported(self):
+        live = self.session()
+        lines = self.sa.deliver_live(self.project, "deny", ["a.example.org:443"], self.A, self.B, 0)
+        self.assertIn("no reply", lines[0])
+        self.assertTrue(any((live["dir"] / "in").iterdir()))
+
+    def test_allow_host_hands_the_saved_change_to_running_sessions(self):
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_digest(self.project))
+        channel = self.Channel()
+        state = self.serve(live, channel)
+        self.answers = ["y"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"])
+        self.assertIn("a.example.org:443: sent", out.getvalue())
+        self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
+        self.assertEqual(state["approval"], self.sa.approval_digest(self.project))
+        # A second change finds the session under the new approval.
+        self.answers = ["y"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"])
+        self.assertEqual(channel.calls[-1], ("deny", "b.example.org:443"))
 
 
 class NotifyRelayTest(unittest.TestCase):

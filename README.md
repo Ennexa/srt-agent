@@ -161,6 +161,7 @@ The launcher then adds its own blocks — reads of `/` and your home, writes to 
 ~/.local/state/srt-agent/approvals/                approval records
 ~/.local/state/srt-agent/locks/                    one lock per project while approving or changing its file
 ~/.local/state/srt-agent/staging/                  allow-host/deny-host write the new project file here first
+~/.local/state/srt-agent/live/<project>/<session>/ running sessions with live network changes: requests and replies
 ~/.local/state/srt-agent/policies/<project>/       generated policies
 ```
 
@@ -345,12 +346,12 @@ srt-agent project allow-host api.example.com:443   # adds it to network.allowedD
 srt-agent project deny-host api.example.com:443    # adds it to network.deniedDomains
 ```
 
-Each takes one or more exact `host:port` values: lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names. The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Changes apply from the next launch: a session that is already running, or a launch that has already passed its approval check, keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
+Each takes one or more exact `host:port` values: lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names. The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Changes apply from the next launch, and, with [live network changes](#live-network-changes) on, also to sessions already running. Without it, a running session (or a launch that has already passed its approval check) keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
 
 ### Live network changes
 
 ```jsonc
-"networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2},
+"networkApproval": {"live": true},
 ```
 
 With `live` on (default off), each `srt-agent run` session gets a host-side helper that can change the session's network lists while it runs, through srt's `--control-fd`: it holds the only write end of a pipe whose read end only srt gets (inside the sandbox that descriptor is `/dev/null`). Each update is the launch policy with exact `host:port` entries appended to `allowedDomains` or `deniedDomains`, and is checked to change nothing else before it is written. The helper also decides each request against that session's own policy: a host already allowed or already blocked is skipped, and an allow that a deny in that session covers is refused (denies win, as in srt).
@@ -364,7 +365,13 @@ What it does and does not promise:
 
 Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
 
-Nothing sends updates yet: applying `allow-host` and `deny-host` to running sessions is the next step.
+**What sends updates:** `srt-agent project allow-host` and `deny-host`. After the change is saved and approved, they hand it to every running session of the project that has live changes on, wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch. The hand-over goes through `~/.local/state/srt-agent/live/<project>/<session>/`, which agents can neither read nor write; nothing comes from the sandbox.
+
+With `notify` configured, the session helper also runs it once per change it sent (`network-allowed`, `network-denied`) or could not confirm (`network-failed`), with the `host:port` entries in `srt_agent.entries`. The agent cannot send these events.
+
+```jsonc
+"networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2, "liveReplySeconds": 3},
+```
 
 ## Switches
 
