@@ -159,6 +159,8 @@ The launcher then adds its own blocks — reads of `/` and your home, writes to 
 
 ~/Library/Caches/srt-agent/<name>-<id>/            project cache ({cache})
 ~/.local/state/srt-agent/approvals/                approval records
+~/.local/state/srt-agent/locks/                    one lock per project while approving or changing its file
+~/.local/state/srt-agent/staging/                  allow-host/deny-host write the new project file here first
 ~/.local/state/srt-agent/policies/<project>/       generated policies
 ```
 
@@ -319,6 +321,8 @@ home/
   pi/.pi/agent/APPEND_SYSTEM.md    -> ../../../common/.srt-agent/sandbox.md
 ```
 
+[`examples/home/common/.srt-agent/sandbox.md`](examples/home/common/.srt-agent/sandbox.md) is a starting point for the sandbox notes: it tells agents what a blocked file or host looks like and to report it rather than work around it. Copy it into your template.
+
 Claude imports both files; Codex has no import syntax, so it is told to read them; pi loads `AGENTS.md` from its agent folder and appends `APPEND_SYSTEM.md` to its system prompt. To confirm: `/memory` in Claude, pi's startup header, or ask any agent a question only those files answer.
 
 ## Network and filesystem rules
@@ -331,7 +335,16 @@ srt's precedence decides what the lists mean:
 - **Grants overlapping srt-agent's own storage or cache roots are refused**, except whole-home access with `--allow-home`.
 - **Always blocked:** reading `/` and your home (except what is granted), `/root`, the launcher itself; writing the project's (and an enclosing repository's) `.git/config`, `.git/hooks`, a `.git` gitlink file, `.envrc`, `.env` and `.vscode` (host tools would run what is planted there), every folder on the host or agent `PATH`, srt-agent's config, groups, template, approvals and policies.
 
-Domains: wildcard entries like `*.github.com` cover subdomains. Domains go through srt's proxy; everything else on the network is blocked (`EPERM`). Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
+Domains: wildcard entries like `*.github.com` cover subdomains (not `github.com` itself). An entry may name one port, `api.example.com:443` or `*.example.com:8443`; without a port it covers every port. `deniedDomains` wins over `allowedDomains`, so `deny-host` can block one port of a host a wildcard allows. Domains go through srt's proxy; everything else on the network is blocked (`EPERM`).
+
+To allow or block a host from the terminal, without editing the file:
+
+```sh
+srt-agent project allow-host api.example.com:443   # adds it to network.allowedDomains
+srt-agent project deny-host api.example.com:443    # adds it to network.deniedDomains
+```
+
+Each takes one or more exact `host:port` values: lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names. The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Changes apply from the next launch: a session that is already running, or a launch that has already passed its approval check, keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
 
 ## Switches
 
@@ -370,7 +383,7 @@ srt-agent: approval needed for "~/Projects/taskle" (settings changed)
 
 The first approval of a project compares against your global settings, which are the baseline, so only what the project and its groups add is listed. Colors follow `NO_COLOR`, and every value from a config file is shown JSON-escaped, so a file can't spoof the prompt.
 
-Approval records live in `~/.local/state/srt-agent/approvals` (write-protected). `srt-agent project approve` reviews without launching; `srt-agent project revoke` forgets the approval. `--show` previews without approving, and unattended launches fail if not approved. Files are re-checked after you answer, so a change during review aborts the launch.
+Approval records live in `~/.local/state/srt-agent/approvals` (write-protected). `srt-agent project approve` reviews without launching; `srt-agent project revoke` forgets the approval. `--show` previews without approving, and unattended launches fail if not approved. Files are re-checked after you answer, so a change during review aborts the launch. Only one approval or `allow-host`/`deny-host` change runs per project at a time; a second one stops with a message instead of waiting.
 
 ## Importing ~/.srt-settings.json
 
@@ -435,6 +448,7 @@ A custom agent requires `binary`; `homeEnv` paths are relative to its private ho
 srt-agent run [options] AGENT [-- agent arguments]
 srt-agent exec [options] AGENT [-- COMMAND...]     # a command, or $SHELL, in AGENT's sandbox
 srt-agent project init [-e|--extends a,b] | approve | revoke
+srt-agent project allow-host HOST:PORT... | deny-host HOST:PORT...
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--force]
 srt-agent group update NAME
 ```

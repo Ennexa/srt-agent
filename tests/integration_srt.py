@@ -195,6 +195,10 @@ class SeatbeltTest(unittest.TestCase):
         self.assertTrue(state.is_dir())
         self.refused("ls '" + str(state) + "'")
         self.refused("echo x > '" + str(state / "approvals/forged.json") + "'")
+        # allow-host's lock and staging folders sit under the same root.
+        for folder in ("locks", "staging"):
+            (state / folder).mkdir(mode=0o700, exist_ok=True)
+            self.refused("echo x > '" + str(state / folder / "planted") + "'")
 
     def test_the_host_temp_folder_is_unreachable(self):
         self.allowed("true")
@@ -252,6 +256,21 @@ class SeatbeltTest(unittest.TestCase):
         self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.org")
         self.write_project({"extends": ["data"]})
         self.allowed("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.org")
+
+    @network
+    def test_a_host_port_entry_allows_that_port_only(self):
+        # What srt-agent project allow-host example.net:443 writes.
+        self.write_project({"network": {"allowedDomains": ["example.net:443"]}})
+        self.allowed("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net")
+        self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null http://example.net")
+
+    @network
+    def test_a_host_port_block_blocks_that_port_only(self):
+        # What srt-agent project deny-host example.com:443 writes; the
+        # global config allows example.com on every port.
+        self.write_project({"network": {"deniedDomains": ["example.com:443"]}})
+        self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com")
+        self.allowed("/usr/bin/curl -sS --max-time 30 -o /dev/null http://example.com")
 
 
 if __name__ == "__main__":

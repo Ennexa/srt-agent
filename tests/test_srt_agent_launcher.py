@@ -364,6 +364,292 @@ class ApprovalPromptTest(unittest.TestCase):
         self.assertEqual([c["text"] for c in changes], ["resolved paths or bound files changed"])
 
 
+class RestoreRemovedTest(unittest.TestCase):
+    """Giving back what a project's remove dropped is HIGH, however it is written."""
+
+    def setUp(self):
+        ApprovalPromptTest.setUp(self)
+
+    state = ApprovalPromptTest.state
+    changes = ApprovalPromptTest.changes
+    find = ApprovalPromptTest.find
+    write_project = LauncherTest.write_project
+
+    def test_by_hand_bare_wildcard_and_port_entries(self):
+        removed = {"remove": {"network": {"allowedDomains": ["example.com"]}}}
+        for entry in ("example.com:443", "example.com"):
+            change = self.find(self.changes(removed, {**removed, "network": {"allowedDomains": [entry]}}),
+                               json.dumps(entry))
+            self.assertEqual(change["level"], "high", entry)
+            self.assertIn("remove dropped", change["note"])
+        change = self.find(self.changes(removed, {**removed, "network": {"allowedDomains": ["other.example.org"]}}),
+                           "other.example.org")
+        self.assertEqual(change["level"], "medium")
+
+
+class IndependenceProbeTest(unittest.TestCase):
+    """--check's choice of a domain only ~/.srt-settings.json allows."""
+
+    write_project = LauncherTest.write_project
+
+    def setUp(self):
+        LauncherTest.setUp(self)
+
+    def probe(self, theirs, denied, ours):
+        (self.home / ".srt-settings.json").write_text(json.dumps(
+            {"network": {"allowedDomains": theirs, "deniedDomains": denied}}))
+        policy = self.base / "policy.json"
+        policy.write_text(json.dumps({"network": {"allowedDomains": ours}}))
+        return self.sa.srt_independence_probe(str(policy))
+
+    def test_ports_and_deny_all_are_respected(self):
+        self.assertEqual(self.probe(["example.net"], [], []), "example.net")
+        self.assertEqual(self.probe(["example.net"], ["*"], []), "")
+        self.assertEqual(self.probe(["example.net"], ["*:443"], []), "")
+        self.assertEqual(self.probe(["example.net"], [], ["example.net:443"]), "")
+
+
+class HostGrammarTest(unittest.TestCase):
+    """host:port syntax, srt's matcher, and comment-keeping JSONC edits."""
+
+    def setUp(self):
+        self.sa = load_launcher()
+
+    def test_new_grants_name_one_exact_host_and_port(self):
+        self.assertEqual(self.sa.parse_host_port("api.example.com:443"), "api.example.com:443")
+        self.assertEqual(self.sa.parse_host_port("123.example.com:8443"), "123.example.com:8443")
+        for bad in ("API.example.com:443", "example.com", "example.com:0", "example.com:0443",
+                    "example.com:65536", "*.example.com:443", "1.2.3.4:80", "a.0x7f:80", "10.0.0.1.2:1",
+                    "localhost:80", "dev.localhost:80", "xn--e1afmkfd.com:443", "example.com.:443",
+                    "intranet:80", "a" * 64 + ".com:443", "a.b c:1", ""):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.sa.parse_host_port(bad)
+
+    def test_config_accepts_ports_on_names_and_wildcards(self):
+        self.sa.validate_domains(["example.com", "*.example.com", "api.example.com:443", "*.example.com:8443"], "t")
+        for bad in (["example.com:0"], ["example.com:65536"], ["example.com:"], ["Example.com:443"]):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.sa.validate_domains(bad, "t")
+
+    def test_coverage_follows_srt(self):
+        covers = self.sa.domain_entry_covers
+        self.assertTrue(covers("example.com", "example.com", 22))  # no port: every port
+        self.assertTrue(covers("example.com:443", "example.com", 443))
+        self.assertFalse(covers("example.com:443", "example.com", 80))
+        self.assertTrue(covers("*.example.com", "api.example.com", 443))
+        self.assertFalse(covers("*.example.com", "example.com", 443))  # strict subdomains
+        self.assertTrue(covers("*", "anything.example", 1))
+        self.assertTrue(covers("EXAMPLE.com", "example.com", 1))
+
+    def test_appending_keeps_comments_and_style(self):
+        def append(text, entries=("b.com:443",)):
+            return self.sa.jsonc_append(text.encode(), ("network", "allowedDomains"), list(entries), "t").decode()
+        self.assertEqual(append('{\n  "network": {\n    "allowedDomains": [\n      "a.com", // why\n    ],\n  },\n}'),
+                         '{\n  "network": {\n    "allowedDomains": [\n      "a.com", // why\n'
+                         '      "b.com:443",\n    ],\n  },\n}')
+        self.assertEqual(append('{\n  "network": {\n    "allowedDomains": [\n      "a.com" // why\n    ]\n  }\n}'),
+                         '{\n  "network": {\n    "allowedDomains": [\n      "a.com", // why\n'
+                         '      "b.com:443"\n    ]\n  }\n}')
+        self.assertEqual(append('{"network": {"allowedDomains": ["a.com"]}}', ("b.com:443", "c.com:80")),
+                         '{"network": {"allowedDomains": ["a.com", "b.com:443", "c.com:80"]}}')
+        self.assertEqual(append('{\n  "filesystem": {} // fs\n}'),
+                         '{\n  "filesystem": {}, // fs\n  "network": {"allowedDomains": ["b.com:443"]}\n}')
+        self.assertEqual(append('{"network": {"deniedDomains": []}}'),
+                         '{"network": {"deniedDomains": [], "allowedDomains": ["b.com:443"]}}')
+        self.assertEqual(append('{}'), '{"network": {"allowedDomains": ["b.com:443"]}}')
+        with self.assertRaises(RuntimeError):
+            append('{"network": {"allowedDomains": "a.com"}}')
+
+    def test_appending_keeps_crlf_and_the_comment_on_its_line(self):
+        text = '{\r\n  "network": {\r\n    "allowedDomains": [\r\n      "a.com" // why\r\n    ]\r\n  }\r\n}\r\n'
+        out = self.sa.jsonc_append(text.encode(), ("network", "allowedDomains"), ["b.com:443"], "t").decode()
+        self.assertEqual(out, '{\r\n  "network": {\r\n    "allowedDomains": [\r\n      "a.com", // why\r\n'
+                              '      "b.com:443"\r\n    ]\r\n  }\r\n}\r\n')
+
+    def test_deep_nesting_is_refused_cleanly(self):
+        text = '{"x": ' + "[" * 100 + "]" * 100 + "}"
+        with self.assertRaisesRegex(RuntimeError, "nested too deeply"):
+            self.sa.jsonc_append(text.encode(), ("network", "allowedDomains"), ["b.com:443"], "t")
+
+    def test_overlap_follows_srt(self):
+        overlap = self.sa.domain_entries_overlap
+        self.assertTrue(overlap("example.com", "example.com:443"))
+        self.assertTrue(overlap("*.example.com", "api.example.com:443"))
+        self.assertTrue(overlap("*.example.com", "*.api.example.com"))
+        self.assertTrue(overlap("*", "anything.example:1"))
+        self.assertFalse(overlap("example.com:80", "example.com:443"))
+        self.assertFalse(overlap("*.example.com", "example.com:443"))
+        self.assertFalse(overlap("a.example.com", "b.example.com"))
+
+
+class HostCommandTest(unittest.TestCase):
+    """srt-agent project allow-host / deny-host, through the approval prompt."""
+
+    write_project = LauncherTest.write_project
+
+    def setUp(self):
+        LauncherTest.setUp(self)
+        # The tests may themselves run inside srt (an agent running make test).
+        saved = os.environ.pop("SANDBOX_RUNTIME", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "SANDBOX_RUNTIME", saved)
+        self.settings = self.config / "config.jsonc"
+        self.answers = []
+        self.output = io.StringIO()
+        self.sa.interactive_terminal = lambda: True
+        test = self
+
+        class Terminal(io.StringIO):
+            def readline(self):
+                answer = test.answers.pop(0) if test.answers else ""
+                return answer() if callable(answer) else answer + "\n"
+
+        @contextlib.contextmanager
+        def handles():
+            yield Terminal(), self.output
+        self.sa.terminal_handles = handles
+
+    def approve(self):
+        path, grants, data, raw = self.sa.project_permissions(self.project, self.settings)
+        policy = self.sa.load_base_policy(self.project, self.settings, removals=grants["remove"])
+        self.answers = ["y"]
+        self.sa.require_approval(self.project, path, raw, data, grants, policy)
+
+    def approved(self):
+        # True if a launch would start without asking.
+        self.sa.interactive_terminal = lambda: False
+        try:
+            self.approve()
+            return True
+        except RuntimeError:
+            return False
+        finally:
+            self.sa.interactive_terminal = lambda: True
+
+    def run_command(self, operation, *hosts, answers=("y",)):
+        self.answers = list(answers)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.change_project_hosts(self.project, str(self.settings), operation, list(hosts))
+
+    def project_file(self):
+        return (self.project / ".srt-agent.jsonc").read_text()
+
+    def test_allow_host_adds_the_entry_and_its_approval(self):
+        (self.project / ".srt-agent.jsonc").write_text('{\n  // mine\n  "filesystem": {},\n}\n')
+        self.approve()
+        self.run_command("allow", "api.example.org:443")
+        self.assertEqual(self.project_file(),
+                         '{\n  // mine\n  "filesystem": {},\n  "network": {"allowedDomains": ["api.example.org:443"]},\n}\n')
+        self.assertIn('+ allowedDomains "api.example.org:443"', self.output.getvalue())
+        self.assertTrue(self.approved())
+
+    def test_a_declined_change_writes_nothing(self):
+        self.approve()
+        before = self.project_file()
+        with self.assertRaises(RuntimeError):
+            self.run_command("allow", "api.example.org:443", answers=("n",))
+        self.assertEqual(self.project_file(), before)
+        self.assertTrue(self.approved())
+
+    def test_unapproved_projects_are_refused(self):
+        self.approve()
+        self.write_project({"filesystem": {"allowRead": ["."]}})
+        with self.assertRaisesRegex(RuntimeError, "project approve first"):
+            self.run_command("allow", "api.example.org:443")
+
+    def test_covered_and_blocked_hosts_are_refused(self):
+        self.write_project({"network": {"deniedDomains": ["bad.example.org"]}})
+        self.approve()
+        with self.assertRaisesRegex(RuntimeError, "already allowed"):
+            self.run_command("allow", "example.com:443")  # the global config allows every port
+        with self.assertRaisesRegex(RuntimeError, "remove that block first"):
+            self.run_command("allow", "bad.example.org:443")
+        with self.assertRaisesRegex(RuntimeError, "already blocked"):
+            self.run_command("deny", "bad.example.org:443")
+
+    def test_deny_host_tightens(self):
+        self.approve()
+        self.run_command("deny", "example.com:80")
+        self.assertEqual(json.loads(self.project_file())["network"], {"deniedDomains": ["example.com:80"]})
+        self.assertIn("low", self.output.getvalue())
+        self.assertNotIn("HIGH", self.output.getvalue())
+
+    def test_restoring_what_remove_dropped_needs_its_own_yes(self):
+        self.write_project({"remove": {"network": {"allowedDomains": ["example.com"]}}})
+        self.approve()
+        with self.assertRaises(RuntimeError):
+            self.run_command("allow", "example.com:443", answers=("y",))  # "y" is not "yes"
+        self.assertNotIn("example.com:443", self.project_file())
+        self.run_command("allow", "example.com:443", answers=("yes", "y"))
+        self.assertIn("restores access this project's remove dropped", self.output.getvalue())
+        self.assertIn("example.com:443", self.project_file())
+
+    def test_restoring_what_remove_dropped_is_refused_without_a_terminal(self):
+        self.write_project({"remove": {"network": {"allowedDomains": ["example.com"]}}})
+        self.approve()
+        self.sa.interactive_terminal = lambda: False
+        with self.assertRaisesRegex(RuntimeError, "interactive terminal"):
+            self.run_command("allow", "example.com:443")
+
+    def test_an_edit_during_review_aborts_without_writing(self):
+        self.approve()
+
+        def edit_then_accept():
+            self.write_project({"filesystem": {"allowRead": ["."]}})
+            return "y\n"
+        with self.assertRaisesRegex(RuntimeError, "changed during review"):
+            self.run_command("allow", "api.example.org:443", answers=(edit_then_accept,))
+        self.assertNotIn("api.example.org", self.project_file())
+
+    def test_virtualenv_approvals_survive_the_change(self):
+        self.approve()
+        record_path = self.sa.approval_path(self.project)
+        record = json.loads(record_path.read_text())
+        record["virtual_envs"] = [{"path": "/v"}]
+        record_path.write_text(json.dumps(record))
+        self.run_command("allow", "api.example.org:443")
+        self.assertEqual(json.loads(record_path.read_text())["virtual_envs"], [{"path": "/v"}])
+
+    def test_allow_domain_is_a_hidden_alias(self):
+        self.approve()
+        self.answers = ["y"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.main(["project", "--settings", str(self.settings), "--project", str(self.project),
+                          "allow-domain", "api.example.org:443"])
+        self.assertIn("api.example.org:443", self.project_file())
+        help_text = io.StringIO()
+        with contextlib.redirect_stdout(help_text), self.assertRaises(SystemExit):
+            self.sa.parse_cli(["project", "--help"])
+        self.assertIn("allow-host", help_text.getvalue())
+        self.assertNotIn("allow-domain", help_text.getvalue())
+        # Only the project action is an alias: an agent of that name is not rewritten.
+        args = self.sa.parse_cli(["--project", "project", "exec", "allow-domain"])
+        self.assertEqual(args.agent, "allow-domain")
+
+    def test_the_project_file_is_replaced_only_if_unchanged(self):
+        self.approve()
+        path = self.project / ".srt-agent.jsonc"
+        before = path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "changed while saving"):
+            self.sa.write_project_file(path, b'{"filesystem": {}, "x": 1}', b"something else")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list((self.sa.approval_directory().parent / "staging").iterdir()), [])
+        target = self.base / "elsewhere.jsonc"
+        target.write_bytes(before)
+        path.unlink()
+        path.symlink_to(target)
+        with self.assertRaises((RuntimeError, OSError)):
+            self.sa.write_project_file(path, b'{"filesystem": {}}', before)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_revoke_waits_for_no_one(self):
+        self.approve()
+        with self.sa.project_lock(self.project):
+            with self.assertRaisesRegex(RuntimeError, "in progress"):
+                self.sa.revoke_approval(self.project)
+        self.assertTrue(self.sa.approval_path(self.project).exists())
+
+
 class NotifyRelayTest(unittest.TestCase):
     """Drives a real forked relay through its FIFO, with short limits."""
 

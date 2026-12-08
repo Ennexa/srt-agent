@@ -47,6 +47,8 @@ Usage after installation:
     srt-agent project init -e lang/rust,restricted   (-e = --extends)
     srt-agent project approve
     srt-agent project revoke
+    srt-agent project allow-host api.example.com:443
+    srt-agent project deny-host api.example.com:443
     srt-agent run claude
     srt-agent run codex
     srt-agent run pi
@@ -175,7 +177,18 @@ files; later layers win (project last). A project file may turn on only
 allowLocalBinding; the others it may only turn off. --allow-local-binding turns
 local binding on for one launch. allowPty may appear only as true; proxy
 ports are never accepted. Project files may also list allowedDomains and
-deniedDomains.
+deniedDomains. Domain entries are lower-case host names, optionally
+*.example.com (strict subdomains) and optionally :port (that port only;
+without one every port matches), e.g. "api.example.com:443".
+srt-agent project allow-host HOST:PORT... / deny-host HOST:PORT... add exact
+entries to the project's network.allowedDomains / deniedDomains through the
+approval prompt, keeping the file's comments. Nothing is written unless it
+is approved, and a project with other unapproved changes is refused (run
+project approve first). Giving back access the project's "remove" dropped
+is a HIGH change, also when edited by hand. The file is staged in
+srt-agent's state folder (same filesystem required) and moved into place
+only if it still holds what was reviewed. Changes apply from the next
+launch; running sessions keep the policy they started with.
 Approval prompt: one line per changed value since the last approval,
 ranked HIGH (host-level switches, sockets, Mach services, writes outside
 the project), MEDIUM (domains, reads outside the project, setEnv/path/...)
@@ -432,6 +445,7 @@ does not expand the outer sandbox's permitted project.
 """
 
 import argparse
+import contextlib
 import copy
 import difflib
 import errno
@@ -1522,6 +1536,14 @@ def approval_changes(project, previous, data, grants, base_policy, project_ok=Fa
                 added = value in after
                 loosens = added == (direction == "added")
                 level, note = change_risk(key, loosens, value, project)
+                if key == "allowedDomains" and added:
+                    # Access the project deliberately removed, given back
+                    # (by allow-host or by hand): its own "yes".
+                    dropped = [r for r in grants.get("remove", {}).get("network", {}).get("allowedDomains", [])
+                               if domain_entries_overlap(r, value)]
+                    if dropped:
+                        level, note = "high", ("restores access this project's remove dropped: "
+                                               + ", ".join(json.dumps(r, ensure_ascii=True) for r in dropped))
                 if key == "switches":
                     sign, text = "~", value + ": " + ("off → on" if added else "on → off")
                 else:
@@ -1674,9 +1696,116 @@ def approval_steps(changes, ask, write, details, color):
     return True
 
 
-def require_approval(project, path, raw, data, grants, base_policy, allow_home=False, venv=None, mode="env"):
+def interactive_terminal():
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+@contextlib.contextmanager
+def terminal_handles():
+    # Separate input and output handles on the real terminal: buffered r+
+    # needs seek support, which a terminal lacks.
+    with open("/dev/tty", "r", encoding="utf-8") as terminal_input, \
+            open("/dev/tty", "w", encoding="utf-8", buffering=1) as terminal:
+        yield terminal_input, terminal
+
+
+@contextlib.contextmanager
+def project_lock(project):
+    # One approval or project-file change per project at a time. Held for
+    # the whole review, so a second one fails rather than waiting behind a
+    # prompt; the kernel releases it if the process dies.
+    directory = private_dir(approval_directory(create=True).parent, "locks")
+    fd = os.open(directory / (project_key(project) + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("Another srt-agent approval or change for this project is in progress; finish it first")
+        yield
+    finally:
+        os.close(fd)
+
+
+def read_at(directory_fd, name):
+    # A regular file you own, opened by name in a directory without
+    # following links.
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    with os.fdopen(fd, "rb") as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            fail("Settings must be a regular file owned by you: " + name)
+        return handle.read(1024 * 1024 + 1), metadata
+
+
+def write_project_file(path, raw, expected):
+    # Replace the project file (in a folder agents can write) with raw,
+    # only while it still holds expected. The new file is written in the
+    # launcher's own staging folder, which agents cannot reach, and moved
+    # with renameat between directory descriptors, so no agent can swap
+    # what is renamed or redirect a path-based call. Must be the same
+    # filesystem; otherwise nothing is changed.
+    staging = private_dir(approval_directory(create=True).parent, "staging")
+    staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    project_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = None
+    try:
+        if not os.path.samestat(os.fstat(project_fd), os.stat(path.parent, follow_symlinks=False)):
+            fail("The project folder changed while saving; nothing was changed")
+        current, metadata = read_at(project_fd, path.name)
+        if current != expected:
+            fail("Project settings changed while saving; nothing was changed")
+        name = ".srt-agent-" + os.urandom(8).hex() + ".jsonc"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging_fd)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fchmod(handle.fileno(), stat.S_IMODE(metadata.st_mode))
+            os.fsync(handle.fileno())
+        try:
+            os.rename(name, path.name, src_dir_fd=staging_fd, dst_dir_fd=project_fd)
+        except OSError as error:
+            if error.errno == errno.EXDEV:
+                fail("srt-agent's state folder and the project are on different filesystems, so the project "
+                     "file cannot be replaced safely; nothing was changed. Edit it by hand.")
+            raise
+        name = None
+        if read_at(project_fd, path.name)[0] != raw:
+            fail("The project file changed while it was being replaced; its approval was not recorded")
+    finally:
+        if name is not None:
+            try:
+                os.unlink(name, dir_fd=staging_fd)
+            except FileNotFoundError:
+                pass
+        os.close(staging_fd)
+        os.close(project_fd)
+
+
+def require_approval(project, path, raw, data, grants, base_policy, allow_home=False, venv=None, mode="env",
+                     commit=None):
+    # commit: approve a candidate project file (raw/data/grants) that is not
+    # on disk yet, {"raw", "grants", "identity"} being the approved file it
+    # replaces. Only after the user accepts, and only if that file and the
+    # global settings are still unchanged, is the candidate written, then
+    # its approval record.
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project approvals must be managed outside a running sandbox")
+    if commit is None:
+        # The common case, an approved launch, takes no lock: concurrent
+        # launches of one project must not fail each other.
+        try:
+            previous = json.loads(read_regular(approval_path(project)))
+        except FileNotFoundError:
+            previous = {}
+        if (isinstance(previous, dict)
+                and previous.get("identity") == project_identity(project, path, raw, grants, base_policy)
+                and (venv is None or venv in (previous.get("virtual_envs") or []))):
+            return
+    with project_lock(project):
+        approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit)
+
+
+def approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit):
     record_path = approval_path(project)
     try:
         previous = json.loads(read_regular(record_path))
@@ -1689,20 +1818,25 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
     # Venv approvals are kept only alongside the project approval they were
     # granted under; re-approving changed settings starts the list afresh.
     approved_venvs = previous.get("virtual_envs", []) if project_ok else []
+    if commit is not None:
+        if previous.get("identity") != commit["identity"]:
+            fail("Project settings changed since they were checked; try again")
+        # Adding a host or a block keeps the virtualenvs approved with the
+        # settings it builds on.
+        approved_venvs = previous.get("virtual_envs", [])
     if not isinstance(approved_venvs, list):
         fail("Invalid approval record: " + str(record_path))
     venv_ok = venv is None or venv in approved_venvs
     if project_ok and venv_ok:
         return
-    if not sys.stdin.isatty() or not sys.stderr.isatty():
+    if not interactive_terminal():
         fail("Project settings or virtualenv need approval; run srt-agent project approve "
              "in an interactive terminal (with the same venv options)")
     # Use a real terminal rather than accepting piped yes/input. JSON escaping
     # prevents control characters in project settings from spoofing the prompt.
     # A buffered r+ stream uses BufferedRandom, which requires seek support.
     # Real terminals are not seekable; keep independent input/output handles.
-    with open("/dev/tty", "r", encoding="utf-8") as terminal_input, \
-            open("/dev/tty", "w", encoding="utf-8", buffering=1) as terminal:
+    with terminal_handles() as (terminal_input, terminal):
         # Discard anything queued on the terminal before the prompt, such as
         # keystrokes injected by an earlier process, so only new input counts.
         try:
@@ -1754,7 +1888,12 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
     # Parse once, approve that snapshot, and generate from it. Refuse changes
     # made during review rather than approving one file and reading another.
     _, current_grants, _, current_raw = project_permissions(project, base_policy["path"], allow_home=allow_home)
-    if current_raw != raw or current_grants != grants:
+    if commit is not None:
+        if current_raw != commit["raw"] or current_grants != commit["grants"]:
+            fail("Project settings or resolved paths changed during review; nothing was changed")
+        if project_permissions(project, base_policy["path"], allow_home=allow_home, raw_override=raw)[1] != grants:
+            fail("Resolved paths changed during review; nothing was changed")
+    elif current_raw != raw or current_grants != grants:
         fail("Project settings or resolved paths changed during review; review again")
     if load_base_policy(project, base_policy["path"], allow_home=allow_home, removals=grants["remove"]) != base_policy:
         fail("Global settings or resolved paths changed during review; review again")
@@ -1762,6 +1901,10 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
         fail("Virtualenv or its resolved paths changed during review; review again")
     if not venv_ok:
         approved_venvs = approved_venvs + [venv]
+    if commit is not None:
+        # The file first: if writing the record fails or is interrupted,
+        # the changed file is unapproved and the next launch asks again.
+        write_project_file(path, raw, commit["raw"])
     directory = approval_directory(create=True)
     fd, temporary = tempfile.mkstemp(prefix=".approval-", dir=directory)
     try:
@@ -1777,10 +1920,61 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
             os.unlink(temporary)
 
 
+def change_project_hosts(project, settings, operation, arguments, allow_home=False):
+    # srt-agent project allow-host / deny-host HOST:PORT...: add exact
+    # host:port entries to the project's allowedDomains / deniedDomains,
+    # through the normal approval prompt. Nothing is written unless it is
+    # approved; the project must have no other unapproved changes.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("Project settings must be changed outside a running sandbox")
+    entries = list(dict.fromkeys(parse_host_port(a) for a in arguments))
+    path, grants, data, raw = project_permissions(project, settings, allow_home=allow_home)
+    base_policy = load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"])
+    try:
+        previous = json.loads(read_regular(approval_path(project)))
+    except FileNotFoundError:
+        previous = {}
+    identity = project_identity(project, path, raw, grants, base_policy)
+    if not isinstance(previous, dict) or previous.get("identity") != identity:
+        fail("This project has settings that are not approved yet. Run srt-agent project approve first, "
+             "then try again, so this change is approved on its own")
+    network = base_policy["effective_configuration"].get("network", {})
+    allowed = list(network.get("allowedDomains", []) or []) + list(grants.get("allowedDomains", []))
+    denied = list(network.get("deniedDomains", []) or []) + list(grants.get("deniedDomains", []))
+    for entry in entries:
+        host, port = split_domain_entry(entry)
+        blocked = next((d for d in denied if domain_entry_covers(d, host, port)), None)
+        if operation == "deny":
+            if blocked is not None:
+                fail(entry + " is already blocked by deniedDomains " + json.dumps(blocked, ensure_ascii=True))
+            continue
+        if blocked is not None:
+            fail(entry + " is blocked by deniedDomains " + json.dumps(blocked, ensure_ascii=True)
+                 + "; remove that block first if you mean to allow it")
+        covered = next((a for a in allowed if domain_entry_covers(a, host, port)), None)
+        if covered is not None:
+            fail(entry + " is already allowed by allowedDomains " + json.dumps(covered, ensure_ascii=True))
+        # Restoring access the project's remove dropped is ranked HIGH by
+        # the approval diff itself (approval_changes), for this command and
+        # for hand edits alike.
+    key = "allowedDomains" if operation == "allow" else "deniedDomains"
+    candidate = jsonc_append(raw, ("network", key), entries, str(path))
+    _, candidate_grants, candidate_data, _ = project_permissions(project, settings, allow_home=allow_home,
+                                                                  raw_override=candidate)
+    if candidate_grants["remove"] != grants["remove"]:
+        fail("Internal error: adding hosts changed the project's remove")
+    require_approval(project, path, candidate, candidate_data, candidate_grants, base_policy, allow_home=allow_home,
+                     commit={"raw": raw, "grants": grants, "identity": identity})
+    verb = "Allowed" if operation == "allow" else "Blocked"
+    print(verb + " in " + str(path) + ": " + ", ".join(entries))
+    print("Takes effect the next time an agent is launched in this project.")
+
+
 def revoke_approval(project):
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project approvals must be managed outside a running sandbox")
-    approval_path(project).unlink(missing_ok=True)
+    with project_lock(project):
+        approval_path(project).unlink(missing_ok=True)
     print("Revoked project approval:", project)
 
 
@@ -1899,7 +2093,9 @@ def init_project(project, settings=None, extends=()):
         print("Extends:", ", ".join(references))
 
 
-def project_permissions(project, base_settings, allow_home=False):
+def project_permissions(project, base_settings, allow_home=False, raw_override=None):
+    # raw_override: resolve a candidate version of the project file (not
+    # yet written) instead of the file on disk.
     if project in home_directories() and not allow_home:
         fail("Home project settings require --allow-home")
     path = project_settings_path(project)
@@ -1909,7 +2105,7 @@ def project_permissions(project, base_settings, allow_home=False):
         fail("No project override at " + str(path) + "; run srt-agent project init to opt in")
     if base_settings is not None and path.resolve() == Path(base_settings).expanduser().resolve():
         fail("Base and project settings must be different files")
-    raw = read_regular(path)
+    raw = read_regular(path) if raw_override is None else raw_override
     data = parse_jsonc(raw, str(path))  # shown in the approval diff as written
     flat = flat_layer(data, str(path), PROJECT_LAUNCHER_KEYS, ("remove", "extends"))
     # The project file is written in the agent-writable repository. It may
@@ -3414,12 +3610,253 @@ def validate_path_entries(entries, label):
     return list(entries)
 
 
+DOMAIN_NAME = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+# Decimal 1-65535 without a leading zero; the range is checked separately.
+DOMAIN_PORT = r"[1-9][0-9]{0,4}"
+DOMAIN_ENTRY = re.compile(r"(\*\.)?" + DOMAIN_NAME + r"(:" + DOMAIN_PORT + r")?")
+
+
+def split_domain_entry(entry):
+    # "host[:port]" -> (host pattern, port or None), as srt splits it.
+    host, colon, port = entry.rpartition(":")
+    if colon and port.isdigit():
+        return host, int(port)
+    return entry, None
+
+
 def validate_domains(values, label):
+    # Config syntax: a lower-case host name, optionally *.-prefixed (strict
+    # subdomains), optionally with :port (that port only; without one, srt
+    # matches every port).
     if not isinstance(values, list) or any(
-            not isinstance(v, str) or not re.fullmatch(r"(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", v)
+            not isinstance(v, str) or not DOMAIN_ENTRY.fullmatch(v) or not (split_domain_entry(v)[1] or 1) <= 65535
             for v in values):
-        fail(label + " must be an array of lower-case host names (optionally *.example.com)")
+        fail(label + " must be an array of lower-case host names (optionally *.example.com, "
+             "optionally with :port, e.g. api.example.com:443)")
     return list(values)
+
+
+def parse_host_port(text):
+    # The narrower grammar for new grants and blocks (allow-host, deny-host):
+    # one exact host name with a required port. No wildcards, no IP
+    # addresses or names a URL parser would read as one, no localhost, no
+    # punycode (a look-alike name could pass for another). Returns
+    # "host:port", or fails naming what is wrong.
+    shown = json.dumps(text, ensure_ascii=True)
+    if not isinstance(text, str) or not re.fullmatch(r"[a-z0-9.:-]+", text or ""):
+        fail(shown + ": use a lower-case host name and port, e.g. api.example.com:443")
+    host, colon, port = text.rpartition(":")
+    if not colon or not re.fullmatch(DOMAIN_PORT, port) or int(port) > 65535:
+        fail(shown + ": needs a port from 1 to 65535, e.g. api.example.com:443")
+    if len(host) > 253 or not re.fullmatch(DOMAIN_NAME, host):
+        fail(shown + ": not a host name with at least one dot")
+    labels = host.split(".")
+    if any(len(label) > 63 for label in labels):
+        fail(shown + ": a name part is longer than 63 characters")
+    # The WHATWG URL parser (srt canonicalizes hosts with it) reads a name
+    # whose last part is a number (decimal, or 0x hex) as an IPv4 address.
+    if labels[-1].isdigit() or re.fullmatch(r"0x[0-9a-f]*", labels[-1]):
+        fail(shown + ": an IP address is not allowed here; use a host name")
+    if labels[-1] == "localhost":
+        fail(shown + ": localhost is not allowed here")
+    if any(label.startswith("xn--") for label in labels):
+        fail(shown + ": internationalized (xn--) names are not allowed here")
+    return host + ":" + port
+
+
+def domain_entry_covers(entry, host, port):
+    # srt's matcher (matchesDomainPatternWithPort): an entry without a port
+    # matches every port; "*.x" matches strict subdomains of x only; "*"
+    # (deniedDomains) matches everything; names compare case-insensitively.
+    if not isinstance(entry, str):
+        return False
+    pattern, entry_port = split_domain_entry(entry)
+    if entry_port is not None and entry_port != port:
+        return False
+    pattern, host = pattern.lower(), host.lower()
+    if pattern == "*":
+        return True
+    if pattern.startswith("*."):
+        return host.endswith(pattern[1:])
+    return host == pattern
+
+
+def domain_entries_overlap(first, second):
+    # True if some host and port would match both entries (srt's matcher).
+    # Conservative for wildcards: *.a.com and *.b.a.com overlap.
+    if not isinstance(first, str) or not isinstance(second, str):
+        return False
+    (a, a_port), (b, b_port) = split_domain_entry(first), split_domain_entry(second)
+    if a_port is not None and b_port is not None and a_port != b_port:
+        return False
+    a, b = a.lower(), b.lower()
+    if "*" in (a, b):
+        return True
+    if a.startswith("*.") and b.startswith("*."):
+        return a.endswith(b[1:]) or b.endswith(a[1:]) or a == b
+    if a.startswith("*."):
+        return b.endswith(a[1:])
+    if b.startswith("*."):
+        return a.endswith(b[1:])
+    return a == b
+
+
+def jsonc_tree(text):
+    # Positions of the values in JSONC text already accepted by parse_jsonc:
+    # {"kind", "start", "end", "members": [(key, key start, node)] |
+    # "items": [node]}. Comments and whitespace are skipped.
+    n = len(text)
+
+    def skip(i):
+        while i < n:
+            if text[i] in " \t\r\n﻿":
+                i += 1
+            elif text.startswith("//", i):
+                end = text.find("\n", i)
+                i = n if end < 0 else end
+            elif text.startswith("/*", i):
+                i = text.index("*/", i + 2) + 2
+            else:
+                return i
+        return i
+
+    def string_end(i):
+        i += 1
+        while text[i] != '"':
+            i += 2 if text[i] == "\\" else 1
+        return i + 1
+
+    def value(i, depth=0):
+        if depth > 64:
+            fail("The file is nested too deeply to edit; edit it by hand")
+        i = skip(i)
+        if text[i] == "{":
+            node, i = {"kind": "object", "start": i, "members": []}, skip(i + 1)
+            while text[i] != "}":
+                if text[i] == ",":
+                    i = skip(i + 1)
+                    continue
+                key_start, key_end = i, string_end(i)
+                key = json.loads(text[key_start:key_end])
+                i = skip(key_end) + 1  # past ":"
+                child = value(i, depth + 1)
+                node["members"].append((key, key_start, child))
+                i = skip(child["end"])
+            node["end"] = i + 1
+            return node
+        if text[i] == "[":
+            node, i = {"kind": "array", "start": i, "items": []}, skip(i + 1)
+            while text[i] != "]":
+                if text[i] == ",":
+                    i = skip(i + 1)
+                    continue
+                child = value(i, depth + 1)
+                node["items"].append(child)
+                i = skip(child["end"])
+            node["end"] = i + 1
+            return node
+        if text[i] == '"':
+            return {"kind": "string", "start": i, "end": string_end(i)}
+        end = i
+        while end < n and text[end] not in ",]} \t\r\n/":
+            end += 1
+        return {"kind": "scalar", "start": i, "end": end}
+
+    return value(0)
+
+
+def jsonc_append(raw, keys, entries, label):
+    # Append string entries to the array at keys (e.g. ("network",
+    # "allowedDomains")) in a JSONC document, creating the objects and the
+    # array when missing. Everything else, comments and trailing commas
+    # included, is kept byte for byte. The result is parsed and checked to
+    # mean exactly the original plus the entries.
+    text = raw.decode("utf-8")
+    original = parse_jsonc(raw, label)
+    newline = "\r\n" if "\r\n" in text else "\n"
+
+    def indent_at(position):
+        line_start = text.rfind("\n", 0, position) + 1
+        return re.match(r"[ \t]*", text[line_start:]).group(0)
+
+    def multiline(node):
+        return "\n" in text[node["start"]:node["end"]]
+
+    def build(rest):
+        # The value for the missing part of the path, written inline.
+        if not rest:
+            return "[" + ", ".join(json.dumps(e, ensure_ascii=True) for e in entries) + "]"
+        return "{" + json.dumps(rest[0], ensure_ascii=True) + ": " + build(rest[1:]) + "}"
+
+    def insert_after(node, items, piece_for):
+        # [(position, text)] inserting after the last member/item, or right
+        # after the opening bracket when there is none. In a multi-line
+        # list the new entries go on their own lines after the last one,
+        # leaving its comma and any comment on its line where they are.
+        if not items:
+            return [(node["start"] + 1, piece_for())]
+        last = items[-1]
+        last_start = last[1] if isinstance(last, tuple) else last["start"]
+        last_end = last[2]["end"] if isinstance(last, tuple) else last["end"]
+        if not multiline(node):
+            return [(last_end, ", " + piece_for())]
+        indent = indent_at(last_start)
+        i = last_end
+        while text[i] in " \t":
+            i += 1
+        comma = text[i] == ","
+        if comma:
+            i += 1
+            while text[i] in " \t":
+                i += 1
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            if i > 0 and text[i - 1] == "\r":
+                i -= 1
+        elif text.startswith("/*", i) and "\n" not in text[i:text.index("*/", i)]:
+            i = text.index("*/", i) + 2
+            while text[i] in " \t":
+                i += 1
+        if i < 0 or text[i] not in "\r\n" or (not comma and i == last_end):
+            return [(last_end, "," + newline + indent + piece_for())]
+        if comma:  # keep the trailing-comma style
+            return [(i, newline + indent + piece_for() + ",")]
+        return [(last_end, ","), (i, newline + indent + piece_for())]
+
+    node, depth = jsonc_tree(text), 0
+    if node["kind"] != "object":
+        fail(label + " must be a JSON object")
+    while True:
+        if depth == len(keys):
+            if node["kind"] != "array":
+                fail(label + ": " + ".".join(keys) + " must be an array")
+            items = node["items"]
+            separator = ("," + newline + indent_at(items[-1]["start"])) if items and multiline(node) else ", "
+            joined = separator.join(json.dumps(e, ensure_ascii=True) for e in entries)
+            inserts = insert_after(node, items, lambda: joined)
+            break
+        if node["kind"] != "object":
+            fail(label + ": " + ".".join(keys[:depth]) + " must be an object")
+        child = next((c for k, _, c in node["members"] if k == keys[depth]), None)
+        if child is None:
+            rest = keys[depth:]
+            inserts = insert_after(node, node["members"], lambda: json.dumps(rest[0], ensure_ascii=True)
+                                   + ": " + build(rest[1:]))
+            break
+        node, depth = child, depth + 1
+    for position, piece in sorted(inserts, reverse=True):
+        text = text[:position] + piece + text[position:]
+    updated = text.encode("utf-8")
+    expected = copy.deepcopy(original)
+    target = expected
+    for key in keys[:-1]:
+        target = target.setdefault(key, {})
+    target[keys[-1]] = list(target.get(keys[-1], [])) + list(entries)
+    def exact(value):  # type-sensitive: true is not 1, 1 is not 1.0
+        return json.dumps(value, sort_keys=True, ensure_ascii=True)
+    if exact(parse_jsonc(updated, label)) != exact(expected):
+        fail(label + ": could not add " + ", ".join(entries) + " without changing anything else; edit it by hand")
+    return updated
 
 
 def validate_agents(agents):
@@ -4576,17 +5013,27 @@ def parse_cli(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     project_parser = commands.add_parser("project", parents=[common], allow_abbrev=False, help="Manage project configuration and approval")
-    actions = project_parser.add_subparsers(dest="project_action", required=True)
+    actions = project_parser.add_subparsers(dest="project_action", required=True,
+                                            metavar="{init,approve,revoke,allow-host,deny-host}")
     for action, description in (
         ("init", "Create the project override without replacing an existing file"),
         ("approve", "Review and approve this project's current configuration"),
         ("revoke", "Revoke this project's saved approval"),
+        ("allow-host", "Allow HOST:PORT in this project (adds it to network.allowedDomains, after approval)"),
+        ("deny-host", "Block HOST:PORT in this project (adds it to network.deniedDomains, after approval)"),
     ):
         action_parser = actions.add_parser(action, parents=[common], allow_abbrev=False, help=description, description=description)
+        if action in ("allow-host", "deny-host"):
+            action_parser.add_argument("hosts", nargs="+", metavar="HOST:PORT",
+                                       help="An exact host name and port, e.g. api.example.com:443")
         if action == "init":
             action_parser.add_argument("-e", "--extends", metavar="GROUP", action="append", default=[],
                                        help="Group from the global groups to extend (repeatable or "
                                             "comma-separated), e.g. --extends rust,python")
+    # "allow-domain": a private alias of allow-host. Added without help=, so
+    # argparse leaves it out of the help listing; main() maps it.
+    alias = actions.add_parser("allow-domain", parents=[common], allow_abbrev=False)
+    alias.add_argument("hosts", nargs="+", metavar="HOST:PORT")
     group_parser = commands.add_parser("group", parents=[common], allow_abbrev=False,
                                        help="Generate group files for tools")
     group_actions = group_parser.add_subparsers(dest="group_action", required=True)
@@ -4674,10 +5121,14 @@ def srt_independence_probe(policy):
         return ""
 
     def covers(pattern, domain):
-        # Conservative: *.x is treated as covering x too, so a domain the
+        # Conservative: *.x is treated as covering x too, and an entry
+        # limited to one port as covering every port, so a domain the
         # generated policy might allow or deny is never used as the probe.
         if not isinstance(pattern, str):
             return False
+        pattern = split_domain_entry(pattern)[0]
+        if pattern == "*":  # deniedDomains "*" or "*:PORT": deny-all
+            return True
         pattern, domain = pattern.lower().rstrip("."), domain.lower().rstrip(".")
         if pattern.startswith("*."):
             pattern = pattern[2:]
@@ -4719,6 +5170,9 @@ def main(argv=None):
             init_project(project, settings, args.extends)
         elif args.project_action == "revoke":
             revoke_approval(project)
+        elif args.project_action in ("allow-host", "deny-host", "allow-domain"):
+            change_project_hosts(project, settings, "deny" if args.project_action == "deny-host" else "allow", args.hosts,
+                                 allow_home=args.allow_home)
         else:
             path, grants, data, raw = project_permissions(project, settings, allow_home=args.allow_home)
             base_policy = load_base_policy(project, settings, allow_home=args.allow_home, removals=grants["remove"])
