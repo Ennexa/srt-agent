@@ -365,7 +365,11 @@ What it does and does not promise:
 
 Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
 
-**What sends updates:** `srt-agent project allow-host` and `deny-host`. After the change is saved and approved, they hand it to every running session of the project that has live changes on, wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch. The hand-over goes through `~/.local/state/srt-agent/live/<project>/<session>/`, which agents can neither read nor write; nothing comes from the sandbox.
+**What sends updates:** `srt-agent project allow-host` and `deny-host`. After the change is saved and approved, they hand it to every running session of the project that has live changes on, wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch.
+
+- **A change is all or nothing per session** (at most 16 hosts per command): if a session refuses one host, for example one blocked there by a live deny, or one the project's `remove` dropped (restoring that applies only at the next launch), it gets none of them. A session that did not take a change then differs from the saved settings and takes no further live changes until it is relaunched; the command says so.
+- **`project revoke` ends live changes** for every running session of the project: a change not yet sent is refused, even if the project is approved again with the same settings. What a session already received stays in force until it ends.
+- **A launch racing a change:** if the approval changes while a session is starting, that session runs without live changes (the launch says so) rather than miss one. The hand-over goes through `~/.local/state/srt-agent/live/<project>/<session>/`, which agents can neither read nor write; nothing comes from the sandbox.
 
 With `notify` configured, the session helper also runs it once per change it sent (`network-allowed`, `network-denied`) or could not confirm (`network-failed`), with the `host:port` entries in `srt_agent.entries`. The agent cannot send these events.
 
@@ -410,7 +414,7 @@ srt-agent: approval needed for "~/Projects/taskle" (settings changed)
 
 The first approval of a project compares against your global settings, which are the baseline, so only what the project and its groups add is listed. Colors follow `NO_COLOR`, and every value from a config file is shown JSON-escaped, so a file can't spoof the prompt.
 
-Approval records live in `~/.local/state/srt-agent/approvals` (write-protected). `srt-agent project approve` reviews without launching; `srt-agent project revoke` forgets the approval. `--show` previews without approving, and unattended launches fail if not approved. Files are re-checked after you answer, so a change during review aborts the launch. Only one approval or `allow-host`/`deny-host` change runs per project at a time; a second one stops with a message instead of waiting.
+Approval records live in `~/.local/state/srt-agent/approvals` (write-protected); `epochs/` counts each project's revocations. `srt-agent project approve` reviews without launching; `srt-agent project revoke` forgets the approval. `--show` previews without approving, and unattended launches fail if not approved. Files are re-checked after you answer, so a change during review aborts the launch. Only one approval or `allow-host`/`deny-host` change runs per project at a time; a second one stops with a message instead of waiting.
 
 ## Importing ~/.srt-settings.json
 

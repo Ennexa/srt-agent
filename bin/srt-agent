@@ -1803,15 +1803,19 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
         fail("Project approvals must be managed outside a running sandbox")
     if commit is None:
         # The common case, an approved launch, takes no lock: concurrent
-        # launches of one project must not fail each other.
+        # launches of one project must not fail each other. The token names
+        # exactly the record checked here (the epoch is read first, so a
+        # revocation in between cannot pair a new epoch with an old record).
+        epoch = read_epoch(project)
         try:
-            previous = json.loads(read_regular(approval_path(project)))
+            record = read_regular(approval_path(project))
+            previous = json.loads(record)
         except FileNotFoundError:
-            previous = {}
-        if (isinstance(previous, dict)
+            record, previous = None, {}
+        if (record is not None and isinstance(previous, dict)
                 and previous.get("identity") == project_identity(project, path, raw, grants, base_policy)
                 and (venv is None or venv in (previous.get("virtual_envs") or []))):
-            return approval_digest(project)
+            return approval_token_of(epoch, record)
     with project_lock(project):
         return approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit)
 
@@ -1839,7 +1843,7 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
         fail("Invalid approval record: " + str(record_path))
     venv_ok = venv is None or venv in approved_venvs
     if project_ok and venv_ok:
-        return approval_digest(project)
+        return approval_token(project)  # under the project lock: consistent
     if not interactive_terminal():
         fail("Project settings or virtualenv need approval; run srt-agent project approve "
              "in an interactive terminal (with the same venv options)")
@@ -1929,14 +1933,49 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return hashlib.sha256(content.encode("ascii")).hexdigest()
+    return approval_token_of(read_epoch(project), content.encode("ascii"))
 
 
-def approval_digest(project):
-    # Names the approval a session was launched under (or a change was made
-    # from): the SHA-256 of the approval record's bytes, or "none".
+# An approval token names the approval a session was launched under, or a
+# live change was made from: "<epoch>:<SHA-256 of the approval record>".
+# The epoch is a per-project counter that project revoke increments, so a
+# re-approval with identical settings still gets a new token.
+def epoch_path(key):
+    return approval_directory().parent / "epochs" / key
+
+
+def read_epoch(project=None, key=None):
     try:
-        return hashlib.sha256(read_regular(approval_path(project))).hexdigest()
+        text = read_regular(epoch_path(key or project_key(project))).decode("ascii").strip()
+    except FileNotFoundError:
+        return 0
+    if not text.isdigit():
+        fail("Invalid approval epoch for this project; run srt-agent project revoke")
+    return int(text)
+
+
+@contextlib.contextmanager
+def epoch_lock(key, shared):
+    # Revocation holds it exclusively while it bumps the epoch; a session
+    # helper holds it shared from its epoch check through its send, so a
+    # send cannot cross a completed revocation. Blocking: both are short.
+    directory = private_dir(approval_directory(create=True).parent, "locks")
+    fd = os.open(directory / (key + ".epoch"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def approval_token_of(epoch, record):
+    return str(epoch) + ":" + hashlib.sha256(record).hexdigest()
+
+
+def approval_token(project):
+    epoch = read_epoch(project)
+    try:
+        return approval_token_of(epoch, read_regular(approval_path(project)))
     except FileNotFoundError:
         return "none"
 
@@ -1988,8 +2027,10 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
         "liveReplySeconds", NETWORK_APPROVAL_LIMITS["liveReplySeconds"][2])
     # Save, approve and hand to running sessions under one lock, so a second
     # change cannot reach a session before this one.
+    if len(entries) > LIVE_MAX_ENTRIES:
+        fail("At most " + str(LIVE_MAX_ENTRIES) + " hosts at a time")
     with project_lock(project):
-        old_digest = approval_digest(project)
+        old_digest = approval_token(project)
         new_digest = approve_locked(project, path, candidate, candidate_data, candidate_grants, base_policy,
                                     allow_home, None, "env", {"raw": raw, "grants": grants, "identity": identity})
         verb = "Allowed" if operation == "allow" else "Blocked"
@@ -2003,8 +2044,18 @@ def revoke_approval(project):
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project approvals must be managed outside a running sandbox")
     with project_lock(project):
-        approval_path(project).unlink(missing_ok=True)
+        key = project_key(project)
+        with epoch_lock(key, shared=False):
+            # Running sessions refuse every live change made before this.
+            directory = private_dir(approval_directory(create=True).parent, "epochs")
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                write_private_text(fd, key, str(read_epoch(key=key) + 1) + "\n")
+            finally:
+                os.close(fd)
+            approval_path(project).unlink(missing_ok=True)
     print("Revoked project approval:", project)
+    print("Running sessions keep what was already sent to them; they take no further live changes.")
 
 
 def find_binary(binary, override_name, project=None):
@@ -2805,8 +2856,11 @@ class ControlChannel:
     # may not include the entry in flight.
     OPERATIONS = ("allow", "deny")
 
-    def __init__(self, fd, baseline, timeout, log=lambda message: None):
+    def __init__(self, fd, baseline, timeout, log=lambda message: None, removed=()):
+        # removed: inherited allowedDomains entries this session's project
+        # dropped with "remove"; never given back live.
         self.fd, self.baseline, self.timeout, self.log = fd, baseline, timeout, log
+        self.removed = list(removed)
         network = parse_jsonc(baseline, "launch policy", comments=False)["network"]
         self.launch_allows, self.launch_denies = list(network["allowedDomains"]), list(network["deniedDomains"])
         self.allows, self.denies, self.open = [], [], True
@@ -2838,33 +2892,46 @@ class ControlChannel:
             return None if denied is None else "skipped: already blocked by " + json.dumps(denied)
         if denied is not None:
             return "refused: blocked in this session by " + json.dumps(denied)
+        dropped = next((r for r in self.removed if domain_entries_overlap(r, entry)), None)
+        if dropped is not None:
+            return "refused: this session's project removed " + json.dumps(dropped) + "; applies at its next launch"
         allowed = next((a for a in self.launch_allows + self.allows if domain_entry_covers(a, host, port)), None)
         return None if allowed is None else "skipped: already allowed by " + json.dumps(allowed)
 
     def apply(self, operation, entry):
-        # "sent", "skipped: ...", "refused: ...", "closed", or "unknown"
-        # (the write failed: srt may or may not have the entry).
+        return self.apply_batch(operation, [entry])[entry]
+
+    def apply_batch(self, operation, entries):
+        # One change, all or nothing: {entry: result}. Results: "sent",
+        # "skipped: ...", "refused: ...", "not sent: ..." (another entry of
+        # the change was refused), "closed", or "unknown" (the write failed:
+        # srt may or may not have the entries). One line carries them all.
         if not self.open:
-            return "closed"
-        reason = self.decide(operation, entry)
-        if reason is not None:
-            self.log("control: " + operation + " " + entry + " " + reason)
-            return reason
-        allows = self.allows + [entry] if operation == "allow" else self.allows
-        denies = self.denies + [entry] if operation == "deny" else self.denies
-        try:
-            line = control_line(self.baseline, allows, denies)
-        except (RuntimeError, ValueError) as error:
-            self.close("refused to build an update: " + str(error))
-            return "closed"
-        try:
-            write_control(self.fd, line, self.timeout)
-        except (OSError, TimeoutError) as error:
-            self.close("write failed: " + str(error))
-            return "unknown"
-        (self.allows if operation == "allow" else self.denies).append(entry)
-        self.log("control: " + operation + " " + entry + " sent")
-        return "sent"
+            return {entry: "closed" for entry in entries}
+        decisions = {entry: self.decide(operation, entry) for entry in entries}
+        if any(d is not None and not d.startswith("skipped") for d in decisions.values()):
+            results = {e: d if d is not None else "not sent: another host in this change was refused"
+                       for e, d in decisions.items()}
+            self.log("control: " + operation + " " + ", ".join(e + " " + r for e, r in results.items()))
+            return results
+        send = [e for e, d in decisions.items() if d is None]
+        results = dict(decisions)
+        if send:
+            allows = self.allows + send if operation == "allow" else self.allows
+            denies = self.denies + send if operation == "deny" else self.denies
+            try:
+                line = control_line(self.baseline, allows, denies)
+            except (RuntimeError, ValueError) as error:
+                self.close("refused to build an update: " + str(error))
+                return {e: "closed" if e in send else results[e] for e in entries}
+            try:
+                write_control(self.fd, line, self.timeout)
+            except (OSError, TimeoutError) as error:
+                self.close("write failed: " + str(error))
+                return {e: "unknown" if e in send else results[e] for e in entries}
+            (self.allows if operation == "allow" else self.denies).extend(send)
+            self.log("control: " + operation + " " + ", ".join(send) + " sent")
+        return {e: "sent" if e in send else results[e] for e in entries}
 
 
 def install_control_fd(reader):
@@ -2956,11 +3023,12 @@ def srt_control_blocker(srt):
 # request there comes from the host: allow-host/deny-host, after the user
 # approved the change and it was saved.
 LIVE_REQUEST = re.compile(r"[0-9]{19}-[0-9a-f]{16}\.json")
-LIVE_MAX_REQUEST = 4096
+LIVE_MAX_REQUEST = 16384  # fits LIVE_MAX_ENTRIES of the longest host:port
 LIVE_MAX_ENTRIES = 16
 LIVE_PASS_REQUESTS = 16  # per helper pass
 LIVE_PASS_SECONDS = 5.0  # per helper pass, checked between requests
-DIGEST = re.compile(r"[0-9a-f]{64}|none")
+DIGEST = re.compile(r"[0-9]{1,19}:[0-9a-f]{64}|none")
+LIVE_REPLY_KEEP = 60  # seconds before an unread reply is removed
 
 
 def live_project_root(project, create=False):
@@ -2970,12 +3038,16 @@ def live_project_root(project, create=False):
 
 
 def write_private_json(directory_fd, name, data):
-    # Write data as name inside a private directory, in one step.
+    write_private_text(directory_fd, name, json.dumps(data, ensure_ascii=True))
+
+
+def write_private_text(directory_fd, name, text):
+    # Write text as name inside a private directory, in one step.
     temporary = ".tmp-" + os.urandom(8).hex()
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
     try:
         with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle, ensure_ascii=True)
+            handle.write(text)
         os.rename(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
         temporary = None
     finally:
@@ -3018,9 +3090,20 @@ def process_live_requests(session_dir, channel, state, log, announce):
     # session then counts as running under the new one. Each request gets
     # a reply; malformed ones are dropped.
     started = time.monotonic()
-    inbox = os.open(session_dir / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    outbox = os.open(session_dir / "out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        inbox = os.open(session_dir / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return  # unregistered: live changes are off for this session
+    outbox = os.open(session_dir / "out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    key = session_dir.parent.name
+    try:
+        # Replies nobody collected (the command stopped waiting) go after a while.
+        for name in os.listdir(outbox):
+            try:
+                if time.time() - os.stat(name, dir_fd=outbox, follow_symlinks=False).st_mtime > LIVE_REPLY_KEEP:
+                    os.unlink(name, dir_fd=outbox)
+            except FileNotFoundError:
+                pass
         names = sorted(n for n in os.listdir(inbox) if LIVE_REQUEST.fullmatch(n))[:LIVE_PASS_REQUESTS]
         for name in names:
             if time.monotonic() - started > LIVE_PASS_SECONDS:
@@ -3037,16 +3120,28 @@ def process_live_requests(session_dir, channel, state, log, announce):
             if request is None:
                 log("live request dropped: malformed")
                 continue
-            if request["from"] != state["approval"]:
-                reason = "not sent: this session runs under other approved settings; applies on its next launch"
-                results = {entry: reason for entry in request["entries"]}
-            else:
-                results = {entry: channel.apply(request["op"], entry) for entry in request["entries"]}
-                if all(r == "sent" or r.startswith("skipped") for r in results.values()):
-                    state["approval"] = request["to"]
+            session_epoch = int(state["approval"].split(":")[0]) if ":" in state["approval"] else 0
+            with epoch_lock(key, shared=True):
+                # Held through the send: a revocation cannot complete between
+                # this check and the write.
+                if read_epoch(key=key) != session_epoch:
+                    reason = "not sent: the project's approval was revoked since this session started"
+                    results = {entry: reason for entry in request["entries"]}
+                elif request["from"] != state["approval"]:
+                    reason = "not sent: this session runs under other approved settings; applies on its next launch"
+                    results = {entry: reason for entry in request["entries"]}
+                else:
+                    results = channel.apply_batch(request["op"], request["entries"])
+                    if all(r == "sent" or r.startswith("skipped") for r in results.values()):
+                        state["approval"] = request["to"]
+                    else:
+                        # This session now differs from the saved settings:
+                        # later changes are made from settings it lacks.
+                        state["diverged"] = True
             log("live request " + request["id"] + ": " + request["op"] + " "
                 + ", ".join(e + " " + r for e, r in results.items()))
-            write_private_json(outbox, request["id"] + ".json", {"id": request["id"], "results": results})
+            write_private_json(outbox, request["id"] + ".json", {"id": request["id"], "results": results,
+                                                                 "diverged": bool(state.get("diverged"))})
             announce(request["op"], results)
     finally:
         os.close(inbox)
@@ -3091,18 +3186,26 @@ def deliver_live(project, operation, entries, old_digest, new_digest, wait):
     sessions = live_sessions(project)
     if not sessions:
         return ["No running session of this project has live network changes on; applies on next launch."]
-    pending = {}
+    request = {"op": operation, "entries": list(entries), "from": old_digest, "to": new_digest}
+    if len(json.dumps({"id": "0" * 16, **request})) > LIVE_MAX_REQUEST:
+        return ["Too large to hand to running sessions; applies on next launch."]
+    pending, lines = {}, []
     for directory, record in sessions:
+        label = str(record.get("agent", "agent")) + " (session " + directory.name[:8] + ")"
         request_id = os.urandom(8).hex()
-        inbox = os.open(directory / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            write_private_json(inbox, str(time.time_ns()).zfill(19) + "-" + request_id + ".json",
-                               {"id": request_id, "op": operation, "entries": list(entries),
-                                "from": old_digest, "to": new_digest})
-        finally:
-            os.close(inbox)
+            inbox = os.open(directory / "in", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                write_private_json(inbox, str(time.time_ns()).zfill(19) + "-" + request_id + ".json",
+                                   {"id": request_id, **request})
+            finally:
+                os.close(inbox)
+        except OSError as error:
+            # Ended meanwhile, most likely; the others still get it.
+            lines.append(label + ": not reached (" + (error.strerror or str(error)) + ")")
+            continue
         pending[request_id] = (directory, record)
-    lines, deadline = [], time.monotonic() + wait
+    deadline = time.monotonic() + wait
     while pending:
         for request_id, (directory, record) in list(pending.items()):
             reply = directory / "out" / (request_id + ".json")
@@ -3118,6 +3221,9 @@ def deliver_live(project, operation, entries, old_digest, new_digest, wait):
             for entry in entries:
                 result = results.get(entry) if isinstance(results, dict) else None
                 lines.append(label + ": " + entry + ": " + (result if isinstance(result, str) else "no valid reply"))
+            if isinstance(data, dict) and data.get("diverged"):
+                lines.append(label + ": now differs from the saved settings; further live changes wait for its "
+                             "next launch")
             del pending[request_id]
         if not pending or time.monotonic() >= deadline:
             break
@@ -3137,6 +3243,17 @@ def register_live_session(project, agent, approval):
     private_dir(directory, "in")
     private_dir(directory, "out")
     return {"dir": directory, "id": session_id, "agent": agent, "approval": approval}
+
+
+def confirm_live_registration(project, live):
+    # After the session is findable (session.json written): any change
+    # committed from now on is delivered to it, so it is only consistent if
+    # the approval is still the one it was launched under. Otherwise it is
+    # unregistered (its helper then just never gets requests).
+    if approval_token(project) == live["approval"]:
+        return True
+    shutil.rmtree(live["dir"], ignore_errors=True)
+    return False
 
 
 def start_notify_relay(command, temp, agent, project, control=None):
@@ -3245,7 +3362,8 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
         if control:
             # Host-approved changes arrive in live["dir"]/in (allow-host,
             # deny-host); see process_live_requests.
-            channel = ControlChannel(control["writer"], control["baseline"], control["timeout"], log)
+            channel = ControlChannel(control["writer"], control["baseline"], control["timeout"], log,
+                                     removed=control.get("removed", ()))
         running = []  # {process, started, word, errors, code}: one per process group
         # Lines the agent can produce at will are counted, not logged one by
         # one, so a flood cannot crowd real events out of the capped log.
@@ -5148,6 +5266,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     if require_project_approval:
         profile["approval_digest"] = require_approval(project, override_path, project_raw, project_data, grants,
                                                       base_policy, allow_home=allow_home, venv=venv, mode=mode)
+    # What this project's remove dropped from inherited allows: a session
+    # must not get it back live (allow-host restoring it applies at relaunch).
+    profile["removed_domains"] = list(grants["remove"].get("network", {}).get("allowedDomains", []))
     executable = find_binary(profile["binary"], agent, project)
     srt = find_binary("srt", "srt", project)
     storage = project_storage_path(project) if dry_run else project_storage(project)
@@ -5835,6 +5956,7 @@ def main(argv=None):
         pipe_ids = {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)}
         control = {"reader": reader, "writer": writer, "baseline": baseline,
                    "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"],
+                   "removed": profile.get("removed_domains", []),
                    # Where allow-host/deny-host find this session.
                    "session": register_live_session(project, args.agent, profile.get("approval_digest") or "none")}
     if (notify or control) and args.command == "run" and not args.check:
@@ -5843,6 +5965,12 @@ def main(argv=None):
             child = json.loads(env["SRT_AGENT_CHILD_ENV"])
             child["SRT_AGENT_NOTIFY"] = fifo
             env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
+    if control and not confirm_live_registration(project, control["session"]):
+        # The approval changed after this launch checked it and before the
+        # session could be found: a change made in between may have missed
+        # it. It runs on without live changes rather than drift.
+        print("srt-agent: the project's approval changed while launching; live network changes are off for this "
+              "session (relaunch to get them)", file=sys.stderr)
     if control:
         # The helper holds the only write end; srt gets the read end as its
         # one extra inheritable descriptor.

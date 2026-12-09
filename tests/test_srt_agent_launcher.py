@@ -751,6 +751,28 @@ class ControlChannelTest(unittest.TestCase):
         self.assertEqual(len(os.read(reader, 1 << 20).splitlines()), 2)
         channel.close("test")
 
+    def test_a_change_is_sent_whole_or_not_at_all(self):
+        channel, reader, _ = self.channel()
+        self.assertEqual(channel.apply("deny", "b.example.org:443"), "sent")
+        results = channel.apply_batch("allow", ["a.example.org:443", "b.example.org:443"])
+        self.assertEqual(results["a.example.org:443"], "not sent: another host in this change was refused")
+        self.assertTrue(results["b.example.org:443"].startswith("refused: blocked in this session"))
+        results = channel.apply_batch("allow", ["a.example.org:443", "c.example.org:443", "example.com:443"])
+        self.assertEqual([results[k][:7] for k in sorted(results)], ["sent", "sent", "skipped"])
+        lines = os.read(reader, 1 << 20).splitlines()
+        self.assertEqual(len(lines), 2)  # the deny, then one line for both allows
+        self.assertEqual(json.loads(lines[-1])["network"]["allowedDomains"][-2:],
+                         ["a.example.org:443", "c.example.org:443"])
+        channel.close("test")
+
+    def test_hosts_the_project_removed_are_never_given_back_live(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        channel = self.sa.ControlChannel(writer, self.BASELINE, 1, removed=["*.example.org"])
+        self.assertTrue(channel.apply("allow", "api.example.org:443").startswith("refused: this session's project"))
+        self.assertEqual(channel.apply("deny", "api.example.org:443"), "sent")
+        channel.close("test")
+
     def test_the_check_decodes_strictly_and_needs_both_lists(self):
         check = self.sa.check_control_line
         for baseline in (b'{"network": {"allowedDomains": []}}', b'{"network": [["allowedDomains", []]]}',
@@ -854,7 +876,7 @@ class LiveDeliveryTest(unittest.TestCase):
     """allow-host/deny-host reaching running sessions through the drop folder."""
 
     write_project = LauncherTest.write_project
-    A, B = "a" * 64, "b" * 64
+    A, B = "0:" + "a" * 64, "0:" + "b" * 64
 
     def setUp(self):
         LauncherTest.setUp(self)
@@ -868,9 +890,9 @@ class LiveDeliveryTest(unittest.TestCase):
         def __init__(self, result="sent"):
             self.calls, self.result = [], result
 
-        def apply(self, operation, entry):
-            self.calls.append((operation, entry))
-            return self.result
+        def apply_batch(self, operation, entries):
+            self.calls.extend((operation, entry) for entry in entries)
+            return {entry: self.result for entry in entries}
 
     def session(self, approval=None, pid=None):
         live = self.sa.register_live_session(self.project, "claude", approval or self.A)
@@ -962,10 +984,89 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertIn("no reply", lines[0])
         self.assertTrue(any((live["dir"] / "in").iterdir()))
 
+    def test_a_revocation_stops_queued_changes_and_reapproval_gets_a_new_token(self):
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        live = self.session(approval=token)
+        self.request(live, **{"from": token})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.revoke_approval(self.project)
+        HostCommandTest.approve(self)  # identical settings again
+        self.assertNotEqual(self.sa.approval_token(self.project), token)
+        channel = self.Channel()
+        self.sa.process_live_requests(live["dir"], channel, {"approval": token}, lambda m: None, lambda *a: None)
+        self.assertEqual(channel.calls, [])
+        reply = json.loads(next((live["dir"] / "out").iterdir()).read_text())
+        self.assertIn("revoked", reply["results"]["a.example.org:443"])
+
+    def test_a_launch_that_raced_a_change_is_not_registered(self):
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        live = self.session(approval=token)
+        self.assertTrue(self.sa.confirm_live_registration(self.project, live))
+        self.answers = ["y"]
+        with contextlib.redirect_stdout(io.StringIO()):  # a change committed before the launch registered
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"])
+        self.assertFalse(self.sa.confirm_live_registration(self.project, live))
+        self.assertFalse(live["dir"].exists())
+
+    def test_the_fast_path_token_names_the_record_it_checked(self):
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        path, grants, data, raw = self.sa.project_permissions(self.project, self.settings)
+        policy = self.sa.load_base_policy(self.project, self.settings, removals=grants["remove"])
+        record = self.sa.approval_path(self.project).read_bytes()
+        real_read = self.sa.read_regular
+
+        def read_then_replace(target):
+            # The record is replaced right after the launch read it.
+            content = real_read(target)
+            if Path(target) == self.sa.approval_path(self.project):
+                Path(target).write_text("{}")
+            return content
+        self.sa.read_regular = read_then_replace
+        try:
+            token = self.sa.require_approval(self.project, path, raw, data, grants, policy)
+        finally:
+            self.sa.read_regular = real_read
+        self.assertEqual(token, self.sa.approval_token_of(0, record))
+
+    def test_more_than_sixteen_hosts_are_refused(self):
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        with self.assertRaisesRegex(RuntimeError, "At most 16"):
+            self.sa.change_project_hosts(self.project, str(self.settings), "allow",
+                                         ["h" + str(i) + ".example.org:443" for i in range(17)])
+
+    def test_one_session_ending_does_not_stop_the_others(self):
+        first, second = self.session(), self.session()
+        self.serve(second, self.Channel())
+        real = self.sa.live_sessions
+
+        def listed(project):
+            sessions = real(project)
+            shutil.rmtree(first["dir"])  # ends right after being listed
+            return sessions
+        self.sa.live_sessions = listed
+        lines = self.sa.deliver_live(self.project, "allow", ["a.example.org:443"], self.A, self.B, 5)
+        self.assertTrue(any("not reached" in line for line in lines), lines)
+        self.assertTrue(any(line.endswith("a.example.org:443: sent") for line in lines), lines)
+
+    def test_unread_replies_are_removed_after_a_while(self):
+        live = self.session()
+        old = live["dir"] / "out" / "0123456789abcdef.json"
+        old.write_text("{}")
+        os.utime(old, (time.time() - 120, time.time() - 120))
+        self.sa.process_live_requests(live["dir"], self.Channel(), {"approval": self.A}, lambda m: None,
+                                      lambda *a: None)
+        self.assertFalse(old.exists())
+
     def test_allow_host_hands_the_saved_change_to_running_sessions(self):
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
-        live = self.session(approval=self.sa.approval_digest(self.project))
+        live = self.session(approval=self.sa.approval_token(self.project))
         channel = self.Channel()
         state = self.serve(live, channel)
         self.answers = ["y"]
@@ -974,7 +1075,7 @@ class LiveDeliveryTest(unittest.TestCase):
             self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"])
         self.assertIn("a.example.org:443: sent", out.getvalue())
         self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
-        self.assertEqual(state["approval"], self.sa.approval_digest(self.project))
+        self.assertEqual(state["approval"], self.sa.approval_token(self.project))
         # A second change finds the session under the new approval.
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):

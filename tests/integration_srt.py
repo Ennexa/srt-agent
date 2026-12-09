@@ -12,7 +12,9 @@ Uses a scratch account home (config, approvals, agent storage) under $TMPDIR,
 never yours. Approval prompts are skipped: tests/test_srt_agent_launcher.py
 covers them. The /tmp aliases a launch creates are removed afterwards.
 """
+import contextlib
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -101,6 +103,8 @@ class SeatbeltTest(unittest.TestCase):
         (cls.project / ".git/config").write_text("[core]\n")
         cls.sa = load_launcher()
         cls.sa.account_home = lambda: cls.home
+        # staticmethod: called through self, it must not be bound to the test.
+        cls.real_require_approval = staticmethod(cls.sa.require_approval)
         cls.sa.require_approval = lambda *args, **kwargs: None  # covered by the unit tests
         cls.srt = cls.sa.find_binary("srt", "srt")
         version = subprocess.run([cls.srt, "--version"], capture_output=True, text=True, timeout=60)
@@ -397,19 +401,26 @@ class SeatbeltTest(unittest.TestCase):
     # launcher's own descriptor wiring, the in-sandbox pty relay, and the
     # session helper, end to end.
 
-    def run_live_session(self, script, occupy_fd3=False, steps=()):
-        # steps: callables run when the script reaches "step 1", "step 2", ...
+    def live_settings(self):
         # Next to the normal config: the template home and groups are found
         # relative to it.
         settings = self.config / "live-config.jsonc"
         config = json.loads(self.settings.read_text())
-        config["networkApproval"] = {"live": True}
+        config["networkApproval"] = {"live": True, "liveReplySeconds": 10}
         settings.write_text(json.dumps(config))
+        return settings
+
+    def run_live_session(self, script, occupy_fd3=False, steps=(), real_approval=False):
+        # steps: callables run when the script reaches "step 1", "step 2", ...
+        # real_approval: the launch checks the project's real approval record.
+        settings = self.live_settings()
         log = self.home / ".local/state/srt-agent/notify.log"
         before = log.read_text() if log.exists() else ""
         pid, master = pty.fork()
         if pid == 0:
             try:
+                if real_approval:
+                    self.sa.require_approval = self.real_require_approval
                 if occupy_fd3:
                     os.dup2(os.open(os.devnull, os.O_RDONLY), 3)
                 else:
@@ -498,6 +509,61 @@ class SeatbeltTest(unittest.TestCase):
         found = dict(l.strip().split("=", 1) for l in text.splitlines() if l.strip()[:1].isupper() and "=" in l)
         self.assertEqual(found.get("BEFORE"), "0", text)
         self.assertNotEqual(found.get("AFTER"), "0", text)
+
+    @contextlib.contextmanager
+    def terminal(self, answers):
+        # The approval prompt, answered from a list instead of /dev/tty.
+        replies = list(answers)
+
+        class Terminal(io.StringIO):
+            def readline(self):
+                return (replies.pop(0) if replies else "") + "\n"
+
+        @contextlib.contextmanager
+        def handles():
+            yield Terminal(), io.StringIO()
+        saved = self.sa.interactive_terminal, self.sa.terminal_handles
+        self.sa.interactive_terminal, self.sa.terminal_handles = (lambda: True), handles
+        try:
+            yield
+        finally:
+            self.sa.interactive_terminal, self.sa.terminal_handles = saved
+
+    def host_command(self, operation, entry):
+        # srt-agent project allow-host/deny-host, as run in another terminal.
+        def step():
+            output = io.StringIO()
+            with self.terminal(["y"]), contextlib.redirect_stdout(output):
+                self.sa.change_project_hosts(self.project, str(self.live_settings()), operation, [entry])
+            self.outputs.append(output.getvalue())
+            time.sleep(0.5)  # srt applies the line asynchronously
+        return step
+
+    @network
+    def test_the_terminal_commands_reach_a_running_session_twice(self):
+        # Real approval record, real allow-host and deny-host (save, approve,
+        # hand over), two changes in a row reaching the same session.
+        settings = self.live_settings()
+        path, grants, data, raw = self.sa.project_permissions(self.project, settings)
+        policy = self.sa.load_base_policy(self.project, settings, removals=grants["remove"])
+        with self.terminal(["y"]):
+            self.real_require_approval(self.project, path, raw, data, grants, policy)
+        # Other probes launch without approval checks ("none"): leave no record.
+        self.addCleanup(self.sa.approval_path(self.project).unlink, missing_ok=True)
+        self.outputs = []
+        script = ("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net; echo NET_BEFORE=$?; "
+                  "step 1; /usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net; echo NET_AFTER=$?; "
+                  "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo COM_BEFORE=$?; "
+                  "step 2; /usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo COM_AFTER=$?")
+        code, text = self.run_live_session(script, real_approval=True, steps=[
+            self.host_command("allow", "example.net:443"), self.host_command("deny", "example.com:443")])
+        self.assertIn("example.net:443: sent", self.outputs[0], self.outputs)
+        self.assertIn("example.com:443: sent", self.outputs[1], self.outputs)
+        found = dict(l.strip().split("=", 1) for l in text.splitlines() if l.strip()[:1].isupper() and "=" in l)
+        self.assertNotEqual(found.get("NET_BEFORE"), "0", text)
+        self.assertEqual(found.get("NET_AFTER"), "0", text)
+        self.assertEqual(found.get("COM_BEFORE"), "0", text)
+        self.assertNotEqual(found.get("COM_AFTER"), "0", text)
 
     def test_a_live_session_with_fd3_taken_never_sees_the_control_pipe(self):
         code, text = self.run_live_session(self.LIST_PIPES, occupy_fd3=True)
