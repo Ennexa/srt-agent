@@ -342,11 +342,18 @@ Domains: wildcard entries like `*.github.com` cover subdomains (not `github.com`
 To allow or block a host from the terminal, without editing the file:
 
 ```sh
-srt-agent project allow-host api.example.com:443   # adds it to network.allowedDomains
-srt-agent project deny-host api.example.com:443    # adds it to network.deniedDomains
+srt-agent project sessions                            # running sessions that take live changes
+srt-agent project allow-host api.example.com:443      # those sessions, until they end
+srt-agent project allow-host -w api.example.com:443   # also saved to network.allowedDomains
+srt-agent project deny-host api.example.com:443       # block, the same way (-w: network.deniedDomains)
+srt-agent project allow-host --session 3f9a api.example.com:443   # that session, no picker
 ```
 
-Each takes one or more exact `host:port` values: lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names. The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Changes apply from the next launch, and, with [live network changes](#live-network-changes) on, also to sessions already running. Without it, a running session (or a launch that has already passed its approval check) keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
+Each takes one or more exact `host:port` values (at most 16): lower-case names with at least one dot, no wildcards, IP addresses, `localhost` or `xn--` names.
+
+**By default a change is temporary.** It goes only to running sessions of the project that have [live network changes](#live-network-changes) on, and lasts until they end. Nothing is saved. You choose the sessions when confirming: the prompt lists them with "all running sessions" first, so Enter sends it to all, numbers choose some (`2,4`, ranges like `2-4`), and `n` cancels. `--session ID[,ID...]` (ids, or their first few characters, from `srt-agent project sessions`; comma-separated or repeated) names them instead and asks a plain yes/no. Without such a session there is nothing to apply it to, and the command says to use `--write`. Restoring a host the project's `remove` dropped cannot be temporary.
+
+**With `-w`/`--write` it is also saved.** The entry is added to `.srt-agent.jsonc` with its comments kept, but only after you approve it in the usual prompt, which shows just this change; declining writes nothing. A project with other unapproved changes is refused until you run `srt-agent project approve`, so this approval never covers anything else. A host that is already allowed (or already blocked, for `deny-host`) is refused, as is allowing one that a `deniedDomains` entry blocks. Giving back access that the project's `remove` dropped is a HIGH change that needs its own `yes`, whether it comes from `allow-host` or from editing the file by hand. The new file is written in srt-agent's own staging folder and moved into the project in one step, after checking that the project file still holds what you reviewed; this needs the state folder and the project on the same filesystem. "Already allowed" refers to the global, group and project lists, not to per-agent `agents.<name>.network` lists. Saved changes apply from the next launch, and, with [live network changes](#live-network-changes) on, also to every session already running (`--session` cannot be combined with `--write`: a session left out would differ from the saved settings). Without it, a running session (or a launch that has already passed its approval check) keeps the policy it started with, also after `deny-host` or `project revoke`. Tools that ignore proxy variables (plain Node) cannot connect; see [Troubleshooting](#troubleshooting).
 
 ### Live network changes
 
@@ -365,7 +372,7 @@ What it does and does not promise:
 
 Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
 
-**What sends updates:** `srt-agent project allow-host` and `deny-host`. After the change is saved and approved, they hand it to every running session of the project that has live changes on, wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch.
+**What sends updates:** `srt-agent project allow-host` and `deny-host`. Once the change is confirmed (a temporary one), or saved and approved (`--write`), they hand it to the project's running sessions that have live changes on (the chosen ones, for a temporary change; all, for a saved one), wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch. A temporary change leaves the saved settings as they are, so the session stays in step with them and later changes still reach it.
 
 - **A change is all or nothing per session** (at most 16 hosts per command): if a session refuses one host, for example one blocked there by a live deny, or one the project's `remove` dropped (restoring that applies only at the next launch), it gets none of them. A session that did not take a change then differs from the saved settings and takes no further live changes until it is relaunched; the command says so.
 - **Only the latest approval counts.** A change still waiting in a session's inbox is dropped if another approval comes first (a hand edit and `project approve`, another `allow-host`, a revocation): the session then reports it as not sent, and what is saved applies at the next launch.
@@ -480,7 +487,9 @@ A custom agent requires `binary`; `homeEnv` paths are relative to its private ho
 srt-agent run [options] AGENT [-- agent arguments]
 srt-agent exec [options] AGENT [-- COMMAND...]     # a command, or $SHELL, in AGENT's sandbox
 srt-agent project init [-e|--extends a,b] | approve | revoke
-srt-agent project allow-host HOST:PORT... | deny-host HOST:PORT...
+srt-agent project allow-host | deny-host [--session ID[,ID...]] HOST:PORT... # temporary
+srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # saved
+srt-agent project sessions
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--force]
 srt-agent group update NAME
 ```

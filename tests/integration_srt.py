@@ -529,12 +529,15 @@ class SeatbeltTest(unittest.TestCase):
         finally:
             self.sa.interactive_terminal, self.sa.terminal_handles = saved
 
-    def host_command(self, operation, entry):
-        # srt-agent project allow-host/deny-host, as run in another terminal.
+    def host_command(self, operation, entry, write=False):
+        # srt-agent project allow-host/deny-host [-w], as run in another terminal.
         def step():
             output = io.StringIO()
-            with self.terminal(["y"]), contextlib.redirect_stdout(output):
-                self.sa.change_project_hosts(self.project, str(self.live_settings()), operation, [entry])
+            # Saved: the approval prompt's "y"; temporary: Enter in the
+            # session picker (all running sessions).
+            with self.terminal(["y" if write else ""]), contextlib.redirect_stdout(output):
+                self.sa.change_project_hosts(self.project, str(self.live_settings()), operation, [entry],
+                                             write=write)
             self.outputs.append(output.getvalue())
             time.sleep(0.5)  # srt applies the line asynchronously
         return step
@@ -555,10 +558,16 @@ class SeatbeltTest(unittest.TestCase):
                   "step 1; /usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net; echo NET_AFTER=$?; "
                   "/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo COM_BEFORE=$?; "
                   "step 2; /usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.com; echo COM_AFTER=$?")
+        before = (self.project / ".srt-agent.jsonc").read_text()
         code, text = self.run_live_session(script, real_approval=True, steps=[
-            self.host_command("allow", "example.net:443"), self.host_command("deny", "example.com:443")])
+            self.host_command("allow", "example.net:443"),  # temporary
+            self.host_command("deny", "example.com:443", write=True)])
         self.assertIn("example.net:443: sent", self.outputs[0], self.outputs)
+        self.assertIn("Nothing was saved", self.outputs[0], self.outputs)
         self.assertIn("example.com:443: sent", self.outputs[1], self.outputs)
+        saved = json.loads((self.project / ".srt-agent.jsonc").read_text())
+        self.assertNotIn("example.net:443", json.dumps(saved), before)
+        self.assertEqual(saved["network"]["deniedDomains"], ["example.com:443"])
         found = dict(l.strip().split("=", 1) for l in text.splitlines() if l.strip()[:1].isupper() and "=" in l)
         self.assertNotEqual(found.get("NET_BEFORE"), "0", text)
         self.assertEqual(found.get("NET_AFTER"), "0", text)

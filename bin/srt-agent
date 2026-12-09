@@ -48,7 +48,9 @@ Usage after installation:
     srt-agent project init -e lang/rust,restricted   (-e = --extends)
     srt-agent project approve
     srt-agent project revoke
-    srt-agent project allow-host api.example.com:443
+    srt-agent project sessions
+    srt-agent project allow-host api.example.com:443      (running sessions, until they end)
+    srt-agent project allow-host -w api.example.com:443   (also saved)
     srt-agent project deny-host api.example.com:443
     srt-agent run claude
     srt-agent run codex
@@ -181,9 +183,12 @@ ports are never accepted. Project files may also list allowedDomains and
 deniedDomains. Domain entries are lower-case host names, optionally
 *.example.com (strict subdomains) and optionally :port (that port only;
 without one every port matches), e.g. "api.example.com:443".
-srt-agent project allow-host HOST:PORT... / deny-host HOST:PORT... add exact
-entries to the project's network.allowedDomains / deniedDomains through the
-approval prompt, keeping the file's comments. Nothing is written unless it
+srt-agent project allow-host / deny-host HOST:PORT... apply exact entries
+to the project's running sessions (networkApproval.live; all, or those
+named with --session ID from srt-agent project sessions) until they end,
+after a terminal confirmation; nothing is saved. With -w/--write they are
+also added to network.allowedDomains / deniedDomains through the approval
+prompt, keeping the file's comments. Nothing is written unless it
 is approved, and a project with other unapproved changes is refused (run
 project approve first). Giving back access the project's "remove" dropped
 is a HIGH change, also when edited by hand. The file is staged in
@@ -1988,27 +1993,26 @@ def approval_token(project=None, key=None):
         return "none"
 
 
-def change_project_hosts(project, settings, operation, arguments, allow_home=False):
-    # srt-agent project allow-host / deny-host HOST:PORT...: add exact
-    # host:port entries to the project's allowedDomains / deniedDomains,
-    # through the normal approval prompt. Nothing is written unless it is
-    # approved; the project must have no other unapproved changes.
+def change_project_hosts(project, settings, operation, arguments, allow_home=False, write=False, sessions=None):
+    # srt-agent project allow-host / deny-host HOST:PORT...
+    # Default (temporary): the exact host:port entries go to running
+    # sessions of the project until they end; nothing is saved. Without
+    # sessions the user picks them (default: all); with sessions (ids) just
+    # confirms. With write (-w/--write): they are also added
+    # to the project's allowedDomains / deniedDomains through the normal
+    # approval prompt, for every launch from now on. Either way the user
+    # confirms at the terminal first.
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project settings must be changed outside a running sandbox")
     entries = list(dict.fromkeys(parse_host_port(a) for a in arguments))
+    if len(entries) > LIVE_MAX_ENTRIES:
+        fail("At most " + str(LIVE_MAX_ENTRIES) + " hosts at a time")
     path, grants, data, raw = project_permissions(project, settings, allow_home=allow_home)
     base_policy = load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"])
-    try:
-        previous = json.loads(read_regular(approval_path(project)))
-    except FileNotFoundError:
-        previous = {}
-    identity = project_identity(project, path, raw, grants, base_policy)
-    if not isinstance(previous, dict) or previous.get("identity") != identity:
-        fail("This project has settings that are not approved yet. Run srt-agent project approve first, "
-             "then try again, so this change is approved on its own")
     network = base_policy["effective_configuration"].get("network", {})
     allowed = list(network.get("allowedDomains", []) or []) + list(grants.get("allowedDomains", []))
     denied = list(network.get("deniedDomains", []) or []) + list(grants.get("deniedDomains", []))
+    removed = grants["remove"].get("network", {}).get("allowedDomains", [])
     for entry in entries:
         host, port = split_domain_entry(entry)
         blocked = next((d for d in denied if domain_entry_covers(d, host, port)), None)
@@ -2022,30 +2026,154 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
         covered = next((a for a in allowed if domain_entry_covers(a, host, port)), None)
         if covered is not None:
             fail(entry + " is already allowed by allowedDomains " + json.dumps(covered, ensure_ascii=True))
-        # Restoring access the project's remove dropped is ranked HIGH by
-        # the approval diff itself (approval_changes), for this command and
-        # for hand edits alike.
-    key = "allowedDomains" if operation == "allow" else "deniedDomains"
-    candidate = jsonc_append(raw, ("network", key), entries, str(path))
-    _, candidate_grants, candidate_data, _ = project_permissions(project, settings, allow_home=allow_home,
-                                                                  raw_override=candidate)
-    if candidate_grants["remove"] != grants["remove"]:
-        fail("Internal error: adding hosts changed the project's remove")
+        dropped = next((r for r in removed if domain_entries_overlap(r, entry)), None)
+        if dropped is not None and not write:
+            # Running sessions refuse it; saving it is a HIGH change, ranked
+            # so by the approval diff itself (approval_changes).
+            fail(entry + " restores access this project's remove dropped (" + json.dumps(dropped, ensure_ascii=True)
+                 + "); that can only be saved, with --write, and applies at the next launch")
     wait = base_policy["launcher_options"].get("networkApproval", {}).get(
         "liveReplySeconds", NETWORK_APPROVAL_LIMITS["liveReplySeconds"][2])
-    # Save, approve and hand to running sessions under one lock, so a second
-    # change cannot reach a session before this one.
-    if len(entries) > LIVE_MAX_ENTRIES:
-        fail("At most " + str(LIVE_MAX_ENTRIES) + " hosts at a time")
+    if write and sessions is not None:
+        fail("--session is for temporary changes; a change saved with --write goes to every running session")
+    if write:
+        try:
+            previous = json.loads(read_regular(approval_path(project)))
+        except FileNotFoundError:
+            previous = {}
+        identity = project_identity(project, path, raw, grants, base_policy)
+        if not isinstance(previous, dict) or previous.get("identity") != identity:
+            fail("This project has settings that are not approved yet. Run srt-agent project approve first, "
+                 "then try again, so this change is approved on its own")
+        key = "allowedDomains" if operation == "allow" else "deniedDomains"
+        candidate = jsonc_append(raw, ("network", key), entries, str(path))
+        _, candidate_grants, candidate_data, _ = project_permissions(project, settings, allow_home=allow_home,
+                                                                      raw_override=candidate)
+        if candidate_grants["remove"] != grants["remove"]:
+            fail("Internal error: adding hosts changed the project's remove")
+    # Confirm, (save,) and hand to running sessions under one lock, so a
+    # second change cannot reach a session before this one.
     with project_lock(project):
-        old_digest = approval_token(project)
-        new_digest = approve_locked(project, path, candidate, candidate_data, candidate_grants, base_policy,
-                                    allow_home, None, "env", {"raw": raw, "grants": grants, "identity": identity})
-        verb = "Allowed" if operation == "allow" else "Blocked"
-        print(verb + " in " + str(path) + ": " + ", ".join(entries))
-        print("Saved and approved: applies to every launch from now on.")
-        for line in deliver_live(project, operation, entries, old_digest, new_digest, wait):
+        targets = select_live_sessions(project, sessions)
+        if write:
+            old_token = approval_token(project)
+            new_token = approve_locked(project, path, candidate, candidate_data, candidate_grants, base_policy,
+                                       allow_home, None, "env", {"raw": raw, "grants": grants, "identity": identity})
+            verb = "Allowed" if operation == "allow" else "Blocked"
+            print(verb + " in " + str(path) + ": " + ", ".join(entries))
+            print("Saved and approved: applies to every launch from now on.")
+        else:
+            if not targets:
+                fail("No running session of this project has live network changes on, so a temporary change has "
+                     "nowhere to go. Use --write to save it for future launches.")
+            old_token = new_token = approval_token(project)
+            if old_token == "none":
+                fail("This project is not approved; run srt-agent project approve first")
+            targets = confirm_temporary(project, operation, entries, targets, choose=sessions is None)
+        if not targets and sessions is None:
+            print("  No running session of this project has live network changes on; applies on next launch.")
+            return
+        for line in deliver_live(project, operation, entries, old_token, new_token, wait, targets):
             print("  " + line)
+        if not write:
+            print("Temporary: until those sessions end. Nothing was saved; add --write to keep it.")
+
+
+def select_live_sessions(project, names):
+    # The running sessions to change: all (names None), or those whose id
+    # starts with one of names (at least 4 characters, matching exactly one).
+    sessions = live_sessions(project)
+    if names is None:
+        return sessions
+    chosen = []
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f]{4,16}", name):
+            fail("--session takes a session id (at least 4 hex digits) from srt-agent project sessions")
+        found = [s for s in sessions if s[0].name.startswith(name)]
+        if len(found) != 1:
+            fail("No running session " + name if not found else "Session id " + name + " is ambiguous")
+        if found[0] not in chosen:
+            chosen.append(found[0])
+    return chosen
+
+
+def describe_session(project, directory, record):
+    return (directory.name + "  " + str(record.get("agent", "?")) + "  started "
+            + time.strftime("%Y-%m-%d %H:%M", time.localtime(record.get("started", 0) or 0)))
+
+
+def list_live_sessions(project):
+    sessions = live_sessions(project)
+    if not sessions:
+        print("No running session of this project has live network changes on.")
+        return
+    for directory, record in sessions:
+        print(describe_session(project, directory, record))
+
+
+def confirm_temporary(project, operation, entries, targets, choose):
+    # The terminal confirmation for a temporary change: what, and for which
+    # sessions; nothing is saved. choose: the user picks among targets
+    # (Enter: all of them); otherwise a plain yes/no for targets. Returns
+    # the sessions to change.
+    if not interactive_terminal():
+        fail("A temporary network change needs confirming in an interactive terminal")
+    color = not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
+    key = "allowedDomains" if operation == "allow" else "deniedDomains"
+    level, note = ("medium", None) if operation == "allow" else ("low", "tightens")
+    with terminal_handles() as (terminal_input, terminal):
+        try:
+            import termios
+            termios.tcflush(terminal_input.fileno(), termios.TCIFLUSH)
+        except (ImportError, OSError, ValueError):
+            pass
+        out = "\n" + paint("srt-agent: temporary network change for " + json.dumps(
+            short_path(str(project), None), ensure_ascii=True), "bold", color) + "\n"
+        for entry in entries:
+            out += render_change({"level": level, "sign": "+", "text": key + " " + json.dumps(entry),
+                                  "note": note, "source": None}, color)
+        if choose:
+            out += "  Until the chosen sessions end (nothing is saved):\n"
+            out += "     1)  all running sessions (default)\n"
+            for number, (directory, record) in enumerate(targets, 2):
+                out += "    " + str(number).rjust(2) + ")  " + describe_session(project, directory, record) + "\n"
+            out += "Apply it to which? Enter for all, numbers like 2,4 or 2-4, n to cancel: "
+        else:
+            out += "  Until these sessions end (nothing is saved):\n"
+            for directory, record in targets:
+                out += "    " + describe_session(project, directory, record) + "\n"
+            out += "Apply it to these sessions? [y/N] "
+        terminal.write(out)
+        terminal.flush()
+        answer = terminal_input.readline().strip().lower()
+    if not choose:
+        if answer not in ("y", "yes"):
+            fail("Not confirmed; nothing was changed")
+        return targets
+    if answer in ("n", "no"):
+        fail("Cancelled; nothing was changed")
+    if answer in ("y", "yes"):  # a yes, out of habit: the default, all
+        return targets
+    picked = []
+    for number in parse_choices(answer or "1", len(targets) + 1):
+        if number == 1:
+            return targets
+        if targets[number - 2] not in picked:
+            picked.append(targets[number - 2])
+    return picked
+
+
+def parse_choices(answer, highest):
+    # "2,4 6-8" -> [2, 4, 6, 7, 8]: numbers and ranges, separated by commas
+    # or spaces, each from 1 to highest; anything else fails.
+    numbers = []
+    for part in re.split(r"[\s,]+", answer.strip()):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
+        low, high = (int(match.group(1)), int(match.group(2) or match.group(1))) if match else (0, -1)
+        if not match or not 1 <= low <= high <= highest:
+            fail("Not a choice: " + json.dumps(part, ensure_ascii=True) + "; nothing was changed")
+        numbers.extend(range(low, high + 1))
+    return numbers
 
 
 def revoke_approval(project):
@@ -3196,11 +3324,12 @@ def live_sessions(project):
     return found
 
 
-def deliver_live(project, operation, entries, old_digest, new_digest, wait):
-    # After allow-host/deny-host saved and approved a change: hand it to
-    # every running session of the project and report what each did.
-    # Returns the lines to print.
-    sessions = live_sessions(project)
+def deliver_live(project, operation, entries, old_digest, new_digest, wait, sessions=None):
+    # After allow-host/deny-host confirmed a change (saved and approved, or
+    # temporary: old_digest == new_digest): hand it to the given running
+    # sessions (default: every one of the project) and report what each
+    # did. Returns the lines to print.
+    sessions = live_sessions(project) if sessions is None else sessions
     if not sessions:
         return ["No running session of this project has live network changes on; applies on next launch."]
     request = {"op": operation, "entries": list(entries), "from": old_digest, "to": new_digest}
@@ -5677,6 +5806,26 @@ def sandbox_python(child_env):
     return str(real)
 
 
+def add_host_arguments(parser):
+    parser.add_argument("hosts", nargs="+", metavar="HOST:PORT",
+                        help="An exact host name and port, e.g. api.example.com:443")
+    parser.add_argument("-w", "--write", action="store_true",
+                        help="Also save it to .srt-agent.jsonc for every future launch (after approval)")
+    parser.add_argument("--session", action="append", metavar="ID[,ID...]",
+                        help="Only these running sessions, without asking which (ids from srt-agent project "
+                             "sessions, comma-separated or repeated). Not with --write")
+
+
+def split_session_arguments(args):
+    # Returns (hosts, session ids or None). A saved change goes to every
+    # running session: one left out would then differ from the saved
+    # settings and take no further live changes until relaunched.
+    if args.session and args.write:
+        fail("--session is for temporary changes; a change saved with --write goes to every running session")
+    ids = [i for value in args.session for i in value.split(",") if i] if args.session else None
+    return list(args.hosts), ids
+
+
 def parse_cli(argv):
     # Establish the boundary before argparse can consume or discard it.
     # The right-hand side is opaque, even when it names launcher options.
@@ -5707,18 +5856,20 @@ def parse_cli(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     project_parser = commands.add_parser("project", parents=[common], allow_abbrev=False, help="Manage project configuration and approval")
     actions = project_parser.add_subparsers(dest="project_action", required=True,
-                                            metavar="{init,approve,revoke,allow-host,deny-host}")
+                                            metavar="{init,approve,revoke,allow-host,deny-host,sessions}")
     for action, description in (
         ("init", "Create the project override without replacing an existing file"),
         ("approve", "Review and approve this project's current configuration"),
         ("revoke", "Revoke this project's saved approval"),
-        ("allow-host", "Allow HOST:PORT in this project (adds it to network.allowedDomains, after approval)"),
-        ("deny-host", "Block HOST:PORT in this project (adds it to network.deniedDomains, after approval)"),
+        ("allow-host", "Allow HOST:PORT for this project's running sessions until they end; "
+                       "with -w, also save it to network.allowedDomains (after approval)"),
+        ("deny-host", "Block HOST:PORT for this project's running sessions until they end; "
+                      "with -w, also save it to network.deniedDomains (after approval)"),
+        ("sessions", "List this project's running sessions that take live network changes"),
     ):
         action_parser = actions.add_parser(action, parents=[common], allow_abbrev=False, help=description, description=description)
         if action in ("allow-host", "deny-host"):
-            action_parser.add_argument("hosts", nargs="+", metavar="HOST:PORT",
-                                       help="An exact host name and port, e.g. api.example.com:443")
+            add_host_arguments(action_parser)
         if action == "init":
             action_parser.add_argument("-e", "--extends", metavar="GROUP", action="append", default=[],
                                        help="Group from the global groups to extend (repeatable or "
@@ -5726,7 +5877,7 @@ def parse_cli(argv):
     # "allow-domain": a private alias of allow-host. Added without help=, so
     # argparse leaves it out of the help listing; main() maps it.
     alias = actions.add_parser("allow-domain", parents=[common], allow_abbrev=False)
-    alias.add_argument("hosts", nargs="+", metavar="HOST:PORT")
+    add_host_arguments(alias)
     group_parser = commands.add_parser("group", parents=[common], allow_abbrev=False,
                                        help="Generate group files for tools")
     group_actions = group_parser.add_subparsers(dest="group_action", required=True)
@@ -5864,8 +6015,11 @@ def main(argv=None):
         elif args.project_action == "revoke":
             revoke_approval(project)
         elif args.project_action in ("allow-host", "deny-host", "allow-domain"):
-            change_project_hosts(project, settings, "deny" if args.project_action == "deny-host" else "allow", args.hosts,
-                                 allow_home=args.allow_home)
+            hosts, ids = split_session_arguments(args)
+            change_project_hosts(project, settings, "deny" if args.project_action == "deny-host" else "allow", hosts,
+                                 allow_home=args.allow_home, write=args.write, sessions=ids)
+        elif args.project_action == "sessions":
+            list_live_sessions(project)
         else:
             path, grants, data, raw = project_permissions(project, settings, allow_home=args.allow_home)
             base_policy = load_base_policy(project, settings, allow_home=args.allow_home, removals=grants["remove"])

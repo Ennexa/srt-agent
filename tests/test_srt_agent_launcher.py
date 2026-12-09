@@ -529,10 +529,10 @@ class HostCommandTest(unittest.TestCase):
         finally:
             self.sa.interactive_terminal = lambda: True
 
-    def run_command(self, operation, *hosts, answers=("y",)):
+    def run_command(self, operation, *hosts, answers=("y",), write=True):
         self.answers = list(answers)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.sa.change_project_hosts(self.project, str(self.settings), operation, list(hosts))
+            self.sa.change_project_hosts(self.project, str(self.settings), operation, list(hosts), write=write)
 
     def project_file(self):
         return (self.project / ".srt-agent.jsonc").read_text()
@@ -618,7 +618,7 @@ class HostCommandTest(unittest.TestCase):
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):
             self.sa.main(["project", "--settings", str(self.settings), "--project", str(self.project),
-                          "allow-domain", "api.example.org:443"])
+                          "allow-domain", "-w", "api.example.org:443"])
         self.assertIn("api.example.org:443", self.project_file())
         help_text = io.StringIO()
         with contextlib.redirect_stdout(help_text), self.assertRaises(SystemExit):
@@ -1018,7 +1018,7 @@ class LiveDeliveryTest(unittest.TestCase):
         live = self.session(approval=self.sa.approval_token(self.project))
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):  # no helper polling: the request stays queued
-            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"])
+            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"], write=True)
         queued = list((live["dir"] / "in").iterdir())
         self.assertEqual(len(queued), 1)
         # The user removes it again by hand and approves that.
@@ -1068,7 +1068,7 @@ class LiveDeliveryTest(unittest.TestCase):
         live = self.sa.register_live_session(self.project, "claude", token)
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):  # a change committed before the launch registered
-            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"])
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"], write=True)
         self.assertFalse(self.sa.confirm_live_registration(self.project, live, os.getpid()))
         self.assertFalse(live["dir"].exists())
 
@@ -1125,6 +1125,118 @@ class LiveDeliveryTest(unittest.TestCase):
                                       lambda *a: None)
         self.assertFalse(old.exists())
 
+    def temporary(self, operation, entries, answers=("",), sessions=None):
+        # answers: "" picks the default (all sessions); with sessions, "y".
+        self.answers = list(answers)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.sa.change_project_hosts(self.project, str(self.settings), operation, entries, sessions=sessions)
+        return out.getvalue()
+
+    def test_a_temporary_change_reaches_sessions_and_saves_nothing(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        before = (self.project / ".srt-agent.jsonc").read_text()
+        live = self.session(approval=token)
+        channel = self.Channel()
+        state = self.serve(live, channel)
+        out = self.temporary("allow", ["a.example.org:443"])
+        self.assertIn("a.example.org:443: sent", out)
+        self.assertIn("Nothing was saved", out)
+        self.assertIn("temporary network change", self.output.getvalue())
+        self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
+        self.assertEqual((self.project / ".srt-agent.jsonc").read_text(), before)
+        self.assertEqual(self.sa.approval_token(self.project), token)
+        self.assertEqual(state["approval"], token)  # still in step with the saved settings
+        # ... so a later saved change still reaches it.
+        self.answers = ["y"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"], write=True)
+        self.assertEqual(channel.calls[-1], ("deny", "b.example.org:443"))
+
+    def test_a_temporary_change_needs_a_session_and_a_yes(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        with self.assertRaisesRegex(RuntimeError, "nowhere to go"):
+            self.temporary("allow", ["a.example.org:443"])
+        live = self.session(approval=self.sa.approval_token(self.project))
+        with self.assertRaisesRegex(RuntimeError, "Cancelled"):
+            self.temporary("allow", ["a.example.org:443"], answers=("n",))
+        with self.assertRaisesRegex(RuntimeError, "Not confirmed"):
+            self.temporary("allow", ["a.example.org:443"], answers=("",), sessions=[live["id"]])
+        self.assertEqual(list((live["dir"] / "in").iterdir()), [])
+
+    def test_a_temporary_change_can_target_one_session(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        first, second = self.session(approval=token), self.session(approval=token)
+        channel = self.Channel()
+        self.serve(second, channel)
+        out = self.temporary("deny", ["a.example.org:443"], answers=("y",), sessions=[second["id"][:6]])
+        self.assertIn("a.example.org:443: sent", out)
+        self.assertEqual(list((first["dir"] / "in").iterdir()), [])
+        with self.assertRaisesRegex(RuntimeError, "No running session"):
+            self.temporary("deny", ["a.example.org:443"], answers=("y",), sessions=["ffff0000"])
+        listing = io.StringIO()
+        with contextlib.redirect_stdout(listing):
+            self.sa.list_live_sessions(self.project)
+        self.assertIn(first["id"], listing.getvalue())
+        self.assertIn(second["id"], listing.getvalue())
+
+    def test_session_ids_are_only_for_temporary_changes(self):
+        args = self.sa.parse_cli(["project", "allow-host", "--session", "3f9a", "a.example.org:443"])
+        self.assertEqual(self.sa.split_session_arguments(args), (["a.example.org:443"], ["3f9a"]))
+        args = self.sa.parse_cli(["project", "allow-host", "--session", "3f9a,8e7d", "--session", "1c2b",
+                                  "a.example.org:443"])
+        self.assertEqual(self.sa.split_session_arguments(args)[1], ["3f9a", "8e7d", "1c2b"])
+        args = self.sa.parse_cli(["project", "allow-host", "-w", "--session", "3f9a", "a.example.org:443"])
+        with self.assertRaisesRegex(RuntimeError, "temporary"):
+            self.sa.split_session_arguments(args)
+
+    def test_the_picker_chooses_sessions(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        first, second = self.session(approval=token), self.session(approval=token)
+        order = [d for d, _ in self.sa.live_sessions(self.project)]
+        choice = str(order.index(second["dir"]) + 2)  # 1 is "all"
+        channel = self.Channel()
+        self.serve(second, channel)
+        out = self.temporary("deny", ["a.example.org:443"], answers=(choice,))
+        self.assertIn("1)  all running sessions (default)", self.output.getvalue())
+        self.assertIn("a.example.org:443: sent", out)
+        self.assertEqual(list((first["dir"] / "in").iterdir()), [])
+        self.assertEqual(self.sa.parse_choices("2,4 6-8", 9), [2, 4, 6, 7, 8])
+        for bad in ("0", "3-2", "2-", "-2", "10", "2,,x"):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.sa.parse_choices(bad, 9)
+        for answer in ("4", "x", "2 9", "2-4"):
+            with self.assertRaisesRegex(RuntimeError, "Not a choice"):
+                self.temporary("deny", ["b.example.org:443"], answers=(answer,))
+        # "yes", out of habit: every session, like Enter.
+        out = self.temporary("deny", ["c.example.org:443"], answers=("yes",))
+        self.assertIn("(session " + second["id"][:8] + "): c.example.org:443: sent", out)
+        self.assertIn("(session " + first["id"][:8] + "): no reply", out)
+        # Enter (or 1): every session.
+        out = self.temporary("deny", ["b.example.org:443"], answers=("",))
+        self.assertIn("(session " + second["id"][:8] + "): b.example.org:443: sent", out)
+        self.assertIn("(session " + first["id"][:8] + "): no reply", out)  # nobody serves it here
+
+    def test_restoring_a_removed_host_cannot_be_temporary(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        self.write_project({"remove": {"network": {"allowedDomains": ["example.com"]}}})
+        HostCommandTest.approve(self)
+        self.session(approval=self.sa.approval_token(self.project))
+        with self.assertRaisesRegex(RuntimeError, "with --write"):
+            self.temporary("allow", ["example.com:443"])
+
     def test_allow_host_hands_the_saved_change_to_running_sessions(self):
         self.current = None
         HostCommandTest.setUp(self)
@@ -1135,14 +1247,14 @@ class LiveDeliveryTest(unittest.TestCase):
         self.answers = ["y"]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"])
+            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"], write=True)
         self.assertIn("a.example.org:443: sent", out.getvalue())
         self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
         self.assertEqual(state["approval"], self.sa.approval_token(self.project))
         # A second change finds the session under the new approval.
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):
-            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"])
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"], write=True)
         self.assertEqual(channel.calls[-1], ("deny", "b.example.org:443"))
 
 
