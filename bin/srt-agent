@@ -286,9 +286,9 @@ commands on the host. A venv outside the project is read-only to the
 agent. Conda (CONDA_PREFIX) is not detected.
 
 Shared tools. Global "toolsVenv": "~/.local/share/srt-agent/tools"
-names one host-maintained venv (e.g. openpyxl, pandas) for every project:
-    /usr/bin/python3 -m venv ~/.local/share/srt-agent/tools
-    ~/.local/share/srt-agent/tools/bin/pip install openpyxl pandas
+names one host-maintained venv (e.g. openpyxl, pandas) for every project.
+Build and update it with srt-agent-update-tools: list packages in
+~/.local/share/srt-agent/requirements.in, then run the script; the venv has no pip.
 It is read-only to every agent and must lie outside the project. Its bin
 comes after the project venv but before system Pythons, so python3 has
 its packages in projects without a venv. The launcher also writes a

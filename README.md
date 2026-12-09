@@ -323,7 +323,7 @@ home/
   pi/.pi/agent/APPEND_SYSTEM.md    -> ../../../common/.srt-agent/sandbox.md
 ```
 
-[`examples/home/common/.srt-agent/sandbox.md`](examples/home/common/.srt-agent/sandbox.md) is a starting point for the sandbox notes: it tells agents what a blocked file or host looks like and to report it rather than work around it. Copy it into your template.
+[`examples/home/common/.srt-agent/sandbox.md`](examples/home/common/.srt-agent/sandbox.md) is a starting point for the sandbox notes: it tells agents what a blocked file or host looks like and to report it rather than work around it, and that `toolpy` runs the [shared tools venv](#python) (no pip; missing libraries are yours to add with `srt-agent-update-tools`). Copy it into your template.
 
 Claude imports both files; Codex has no import syntax, so it is told to read them; pi loads `AGENTS.md` from its agent folder and appends `APPEND_SYSTEM.md` to its system prompt. To confirm: `/memory` in Claude, pi's startup header, or ask any agent a question only those files answer.
 
