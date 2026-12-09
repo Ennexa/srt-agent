@@ -388,7 +388,8 @@ class NotifyTest(unittest.TestCase):
                payload(session_id="../x"), payload(session_id=1),
                payload("permission", "Stop"), payload("idle", "StopFailure"),
                payload(message="--sender x"), payload(message=""), payload(message="a\nb"),
-               payload(message=["x"]), payload(message="x" * 501), payload(cwd=None)]
+               payload(message=["x"]), payload(message="x" * 501), payload(cwd=None),
+               payload(["stop"], "Stop"), payload({"stop": 1}, "Stop")]
         bad.append(payload().replace('"agent": "claude"', '"agent": "-x"'))
         bad.append(payload().replace('"project": "/p/proj"', '"project": 1'))
         for stdin in bad:

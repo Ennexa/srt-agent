@@ -85,7 +85,7 @@ def parse(raw):
         return None
     event, agent, msg = s.get("event"), s.get("agent"), d.get("message")
     pane, session = s.get("tmux_pane") or "", d.get("session_id")
-    ok = (event in EVENTS and d.get("hook_event_name") == EVENTS[event]
+    ok = (isinstance(event, str) and event in EVENTS and d.get("hook_event_name") == EVENTS[event]
           and isinstance(agent, str) and AGENT_RE.fullmatch(agent)
           and isinstance(msg, str) and 0 < len(msg) <= 500 and msg.isprintable()
           and not msg.startswith("-")

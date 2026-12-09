@@ -549,6 +549,21 @@ class HostCommandTest(unittest.TestCase):
         self.assertIn('+ allowedDomains "api.example.org:443"', self.output.getvalue())
         self.assertTrue(self.approved())
 
+    def test_an_approval_record_too_large_to_read_back_is_not_written(self):
+        self.approve()
+        record = self.sa.approval_path(self.project)
+        before, approval = self.project_file(), record.read_bytes()
+        # The current record is just readable; one with another host is not.
+        self.sa.REGULAR_FILE_LIMIT = len(approval)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "exceed 1 MiB"):
+                self.run_command("allow", "api.example.org:443")
+        finally:
+            self.sa.REGULAR_FILE_LIMIT = 1024 * 1024
+        self.assertEqual(self.project_file(), before)
+        self.assertEqual(record.read_bytes(), approval)
+        self.assertTrue(self.approved())
+
     def test_a_declined_change_writes_nothing(self):
         self.approve()
         before = self.project_file()
@@ -967,6 +982,48 @@ class LiveDeliveryTest(unittest.TestCase):
         self.request(live)
         self.sa.process_live_requests(live["dir"], self.Channel("unknown"), state, lambda m: None, lambda *a: None)
         self.assertEqual(state["approval"], self.A)
+
+    def test_a_refused_temporary_change_does_not_diverge(self):
+        live = self.session(approval=self.B)
+        state = {"approval": self.B}
+        request_id = self.request(live, **{"from": self.B, "to": self.B})
+        self.sa.process_live_requests(live["dir"], self.Channel("refused: blocked"), state,
+                                      lambda m: None, lambda *a: None)
+        reply = json.loads((live["dir"] / "out" / (request_id + ".json")).read_text())
+        self.assertEqual(reply["results"], {"a.example.org:443": "refused: blocked"})
+        self.assertFalse(reply["diverged"])
+        self.assertEqual(state["approval"], self.B)
+
+    def test_a_refused_saved_change_diverges(self):
+        live = self.session()
+        state = {"approval": self.A}
+        request_id = self.request(live)
+        self.sa.process_live_requests(live["dir"], self.Channel("refused: blocked"), state,
+                                      lambda m: None, lambda *a: None)
+        self.assertTrue(json.loads((live["dir"] / "out" / (request_id + ".json")).read_text())["diverged"])
+
+    def test_a_temporary_change_never_says_next_launch(self):
+        self.session(approval=self.B)
+        lines = self.sa.deliver_live(self.project, "deny", ["a.example.org:443"], self.B, self.B, 0)
+        self.assertIn("no reply", lines[0])
+        self.assertNotIn("next launch", lines[0])
+
+    def test_a_session_ending_during_discovery_is_skipped(self):
+        live = self.session()
+        (live["dir"] / "session.json").unlink()
+        real = self.sa.read_regular
+
+        def vanish(path):
+            # The helper exits and removes its folder while being read.
+            if path.parent == live["dir"]:
+                shutil.rmtree(live["dir"])
+                raise FileNotFoundError(path)
+            return real(path)
+        self.sa.read_regular = vanish
+        try:
+            self.assertEqual(self.sa.live_sessions(self.project), [])
+        finally:
+            self.sa.read_regular = real
 
     def serve(self, live, channel, seconds=5):
         # A stand-in for the session helper's loop.

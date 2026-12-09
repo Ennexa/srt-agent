@@ -1288,14 +1288,18 @@ def approval_path(project):
     return approval_directory() / (project_key(project) + ".json")
 
 
+# The most read_regular accepts: settings, approval records, live replies.
+REGULAR_FILE_LIMIT = 1024 * 1024
+
+
 def read_regular(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         metadata = os.fstat(handle.fileno())
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
             fail("Settings/approval must be a regular file owned by you: " + str(path))
-        raw = handle.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
+        raw = handle.read(REGULAR_FILE_LIMIT + 1)
+        if len(raw) > REGULAR_FILE_LIMIT:
             fail("Settings/approval exceeds 1 MiB: " + str(path))
         return raw
 
@@ -1921,12 +1925,6 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
         fail("Virtualenv or its resolved paths changed during review; review again")
     if not venv_ok:
         approved_venvs = approved_venvs + [venv]
-    if commit is not None:
-        # The file first: if writing the record fails or is interrupted,
-        # the changed file is unapproved and the next launch asks again.
-        write_project_file(path, raw, commit["raw"])
-    directory = approval_directory(create=True)
-    fd, temporary = tempfile.mkstemp(prefix=".approval-", dir=directory)
     content = json.dumps({"identity": identity, "configuration": data,
                           "base_configuration": base_policy["configuration"],
                           "summary": approval_summary(base_policy, grants),
@@ -1935,6 +1933,17 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
                           # new even for identical settings: a live change
                           # made from an earlier approval never matches again.
                           "record": os.urandom(16).hex()}, indent=2, ensure_ascii=True) + "\n"
+    # Checked before anything is replaced: a record read_regular would refuse
+    # would let this launch run and block every later one.
+    if len(content) > REGULAR_FILE_LIMIT or (commit is not None and len(raw) > REGULAR_FILE_LIMIT):
+        fail("The approval record for these settings would exceed 1 MiB; nothing was changed. "
+             "Shorten the project or global settings.")
+    if commit is not None:
+        # The file first: if writing the record fails or is interrupted,
+        # the changed file is unapproved and the next launch asks again.
+        write_project_file(path, raw, commit["raw"])
+    directory = approval_directory(create=True)
+    fd, temporary = tempfile.mkstemp(prefix=".approval-", dir=directory)
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(content)
@@ -3278,26 +3287,30 @@ def process_live_requests(session_dir, channel, state, log, announce):
                 # to is still the current one: a later approval (allow-host,
                 # a hand edit, revoke) supersedes a change still queued.
                 current = approval_token(key=key)
+                saved = request["from"] != request["to"]  # temporary: from == to
                 if current != request["to"]:
                     reason = ("not sent: the project's approval was revoked since this change was made"
                               if current == "none" else
-                              "not sent: the saved settings changed again since this change was made; "
-                              "applies on next launch")
+                              "not sent: the saved settings changed again since this change was made"
+                              + ("; applies on next launch" if saved else ""))
                     results = {entry: reason for entry in request["entries"]}
-                elif request["from"] != request["to"] and state["approval"] == request["to"]:
+                elif saved and state["approval"] == request["to"]:
                     # Launched after this saved change: its policy has it.
                     results = {entry: "skipped: already running under the saved approval"
                                for entry in request["entries"]}
                 elif request["from"] != state["approval"]:
-                    reason = "not sent: this session runs under other approved settings; applies on its next launch"
+                    reason = ("not sent: this session runs under other approved settings"
+                              + ("; applies on its next launch" if saved else ""))
                     results = {entry: reason for entry in request["entries"]}
                 else:
                     results = channel.apply_batch(request["op"], request["entries"])
                     if all(r == "sent" or r.startswith("skipped") for r in results.values()):
                         state["approval"] = request["to"]
-                    else:
-                        # This session now differs from the saved settings:
-                        # later changes are made from settings it lacks.
+                    elif saved:
+                        # This session missed a saved change, so it now
+                        # differs from the saved settings: later changes are
+                        # made from settings it lacks. A temporary change
+                        # refused leaves it as it was.
                         state["diverged"] = True
             log("live request " + request["id"] + ": " + request["op"] + " "
                 + ", ".join(e + " " + r for e, r in results.items()))
@@ -3328,8 +3341,11 @@ def live_sessions(project):
         except FileNotFoundError:
             # Being set up, or left by a launch that failed before its helper
             # registered: cleaned up once it is clearly stale.
-            if time.time() - directory.stat().st_mtime > 60:
-                shutil.rmtree(directory, ignore_errors=True)
+            try:
+                if time.time() - directory.stat().st_mtime > 60:
+                    shutil.rmtree(directory, ignore_errors=True)
+            except FileNotFoundError:
+                pass  # its helper ended and removed it meanwhile
             continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             alive, record = False, None
@@ -3346,11 +3362,12 @@ def deliver_live(project, operation, entries, old_digest, new_digest, wait, sess
     # sessions (default: every one of the project) and report what each
     # did. Returns the lines to print.
     sessions = live_sessions(project) if sessions is None else sessions
+    later = "; applies on next launch" if old_digest != new_digest else "; nothing was changed"
     if not sessions:
-        return ["No running session of this project has live network changes on; applies on next launch."]
+        return ["No running session of this project has live network changes on" + later + "."]
     request = {"op": operation, "entries": list(entries), "from": old_digest, "to": new_digest}
     if len(json.dumps({"id": "0" * 16, **request})) > LIVE_MAX_REQUEST:
-        return ["Too large to hand to running sessions; applies on next launch."]
+        return ["Too large to hand to running sessions" + later + "."]
     pending, lines = {}, []
     for directory, record in sessions:
         label = str(record.get("agent", "agent")) + " (session " + directory.name[:8] + ")"
@@ -3392,7 +3409,8 @@ def deliver_live(project, operation, entries, old_digest, new_digest, wait, sess
         time.sleep(0.1)
     for request_id, (directory, record) in pending.items():
         lines.append(str(record.get("agent", "agent")) + " (session " + directory.name[:8] + "): no reply within "
-                     + str(wait) + "s; it may still apply it, or applies on next launch")
+                     + str(wait) + "s; it may still apply it"
+                     + (", or applies on next launch" if old_digest != new_digest else ""))
     return lines
 
 

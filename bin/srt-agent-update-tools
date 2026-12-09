@@ -47,24 +47,57 @@ case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     --recreate) recreate=true; shift ;;
 esac
+# One run at a time: another run could otherwise change tools/ or
+# requirements.txt while this one waits for confirmation. mkdir is atomic.
+lock=.update-tools.lock
+if ! mkdir "$lock" 2>/dev/null; then
+    holder=$(cat "$lock/pid" 2>/dev/null || :)
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+        echo "srt-agent-update-tools is already running (pid $holder)." >&2
+    else
+        echo "Another run holds $PWD/$lock, or an interrupted one left it." >&2
+        echo "If no update is running, remove it: rm -r \"$PWD/$lock\"" >&2
+    fi
+    exit 1
+fi
+new=
+trap 'rm -f "$new"; rm -f "$lock/pid"; rmdir "$lock"' EXIT
+trap 'exit 130' INT TERM HUP
+echo $$ > "$lock/pid"
+
+# Checked under the lock: another run may have just built tools/.
 [ -d tools ] || recreate=true
 # Resolve for the interpreter the venv will actually use.
 if $recreate; then target="--python-version $PYTHON"; else target="--python tools/bin/python"; fi
 
-[ -f requirements.txt ] && cp requirements.txt requirements.txt.old || : > requirements.txt.old
+# Pins are compiled into this run's own staging file and become
+# requirements.txt only once tools/ has been synced to them:
+# requirements.txt always names pins that were installed successfully.
+new=$(mktemp requirements.txt.XXXXXX)
+rm -f requirements.txt.old  # left by older versions of this script
+# Start from the current pins: uv pip compile keeps an output file's
+# versions unless asked to upgrade.
+if [ -f requirements.txt ]; then cp requirements.txt "$new"; old=requirements.txt; else : > "$new"; old=/dev/null; fi
 uv pip compile --quiet --generate-hashes --only-binary :all: \
-    $target "$@" requirements.in -o requirements.txt
+    $target "$@" requirements.in -o "$new"
 
-if diff -u requirements.txt.old requirements.txt; then
-    if ! $recreate; then echo "No changes."; rm requirements.txt.old; exit 0; fi
+if diff -u "$old" "$new"; then
+    if ! $recreate; then
+        # Same pins: still make tools/ match them, in case an earlier
+        # sync failed or was cancelled part way.
+        uv pip sync --quiet --python tools --require-hashes --only-binary :all: requirements.txt
+        echo "No changes."
+        exit 0
+    fi
     echo "No version changes."
 fi
 if $recreate; then echo "tools/ will be rebuilt with uv-managed Python $PYTHON."; fi
 printf 'Proceed? [y/N] '
-read -r answer
+answer=
+read -r answer || :  # end of input: no answer, so no
 case "$answer" in
     y|Y|yes) ;;
-    *) mv requirements.txt.old requirements.txt; echo "Cancelled."; exit 1 ;;
+    *) echo "Cancelled."; exit 1 ;;
 esac
 
 if $recreate; then
@@ -73,5 +106,6 @@ if $recreate; then
     uv venv --quiet --python "$PYTHON" --python-preference only-managed tools
 fi
 # sync makes the venv match exactly, removing packages you dropped.
-uv pip sync --python tools --require-hashes --only-binary :all: requirements.txt
-rm requirements.txt.old
+uv pip sync --python tools --require-hashes --only-binary :all: "$new"
+chmod 644 "$new"  # mktemp's 0600 would carry over to requirements.txt
+mv "$new" requirements.txt
