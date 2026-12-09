@@ -79,6 +79,7 @@ rm -f requirements.txt.old  # left by older versions of this script
 # versions unless asked to upgrade.
 if [ -f requirements.txt ]; then cp requirements.txt "$new"; old=requirements.txt; else : > "$new"; old=/dev/null; fi
 uv pip compile --quiet --generate-hashes --only-binary :all: \
+    --custom-compile-command srt-agent-update-tools \
     $target "$@" requirements.in -o "$new"
 
 if diff -u "$old" "$new"; then
