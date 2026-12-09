@@ -880,6 +880,12 @@ class LiveDeliveryTest(unittest.TestCase):
 
     def setUp(self):
         LauncherTest.setUp(self)
+        # Unless a test approves for real (self.current = None), the
+        # project's current approval is B: changes from A to B are current.
+        self.current = self.B
+        real_token = self.sa.approval_token
+        self.sa.approval_token = lambda project=None, key=None: (
+            self.current if self.current is not None else real_token(project, key))
         saved = os.environ.pop("SANDBOX_RUNTIME", None)
         if saved is not None:
             self.addCleanup(os.environ.__setitem__, "SANDBOX_RUNTIME", saved)
@@ -985,34 +991,89 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertTrue(any((live["dir"] / "in").iterdir()))
 
     def test_a_revocation_stops_queued_changes_and_reapproval_gets_a_new_token(self):
+        self.current = None
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
         token = self.sa.approval_token(self.project)
         live = self.session(approval=token)
-        self.request(live, **{"from": token})
+        # A change from this approval, queued; its target is this approval
+        # again (as if nothing else changed), to isolate the revocation.
+        self.request(live, **{"from": token, "to": token})
         with contextlib.redirect_stdout(io.StringIO()):
             self.sa.revoke_approval(self.project)
-        HostCommandTest.approve(self)  # identical settings again
-        self.assertNotEqual(self.sa.approval_token(self.project), token)
         channel = self.Channel()
         self.sa.process_live_requests(live["dir"], channel, {"approval": token}, lambda m: None, lambda *a: None)
-        self.assertEqual(channel.calls, [])
         reply = json.loads(next((live["dir"] / "out").iterdir()).read_text())
         self.assertIn("revoked", reply["results"]["a.example.org:443"])
+        HostCommandTest.approve(self)  # identical settings again: a new token
+        self.assertNotEqual(self.sa.approval_token(self.project), token)
+        self.request(live, **{"from": token, "to": token})
+        self.sa.process_live_requests(live["dir"], channel, {"approval": token}, lambda m: None, lambda *a: None)
+        self.assertEqual(channel.calls, [])
+
+    def test_a_queued_allow_is_superseded_by_a_later_approval(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_token(self.project))
+        self.answers = ["y"]
+        with contextlib.redirect_stdout(io.StringIO()):  # no helper polling: the request stays queued
+            self.sa.change_project_hosts(self.project, str(self.settings), "allow", ["a.example.org:443"])
+        queued = list((live["dir"] / "in").iterdir())
+        self.assertEqual(len(queued), 1)
+        # The user removes it again by hand and approves that.
+        self.write_project({})
+        HostCommandTest.approve(self)
+        channel = self.Channel()
+        self.sa.process_live_requests(live["dir"], channel, {"approval": live["approval"]}, lambda m: None,
+                                      lambda *a: None)
+        self.assertEqual(channel.calls, [])
+        reply = json.loads(next((live["dir"] / "out").iterdir()).read_text())
+        self.assertIn("changed again", reply["results"]["a.example.org:443"])
+
+    def test_an_interrupted_revocation_leaves_the_project_unapproved(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        epoch = self.sa.read_epoch(self.project)
+        real_write = self.sa.write_private_text
+
+        def stop(*args):
+            raise KeyboardInterrupt  # interrupted between the record and the epoch
+        self.sa.write_private_text = stop
+        try:
+            with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+                self.sa.revoke_approval(self.project)
+        finally:
+            self.sa.write_private_text = real_write
+        self.assertEqual(self.sa.read_epoch(self.project), epoch)
+        # No record left to pair with a later epoch: launches must ask again.
+        self.assertEqual(self.sa.approval_token(self.project), "none")
+        self.assertFalse(self.sa.approval_path(self.project).exists())
+
+    def test_a_session_is_findable_only_once_confirmed(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.sa.register_live_session(self.project, "claude", self.sa.approval_token(self.project))
+        self.assertEqual(self.sa.live_sessions(self.project), [])  # set up, not yet published
+        self.assertTrue(self.sa.confirm_live_registration(self.project, live, os.getpid()))
+        self.assertEqual(len(self.sa.live_sessions(self.project)), 1)
 
     def test_a_launch_that_raced_a_change_is_not_registered(self):
+        self.current = None
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
         token = self.sa.approval_token(self.project)
-        live = self.session(approval=token)
-        self.assertTrue(self.sa.confirm_live_registration(self.project, live))
+        live = self.sa.register_live_session(self.project, "claude", token)
         self.answers = ["y"]
         with contextlib.redirect_stdout(io.StringIO()):  # a change committed before the launch registered
             self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"])
-        self.assertFalse(self.sa.confirm_live_registration(self.project, live))
+        self.assertFalse(self.sa.confirm_live_registration(self.project, live, os.getpid()))
         self.assertFalse(live["dir"].exists())
 
     def test_the_fast_path_token_names_the_record_it_checked(self):
+        self.current = None
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
         path, grants, data, raw = self.sa.project_permissions(self.project, self.settings)
@@ -1034,6 +1095,7 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertEqual(token, self.sa.approval_token_of(0, record))
 
     def test_more_than_sixteen_hosts_are_refused(self):
+        self.current = None
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
         with self.assertRaisesRegex(RuntimeError, "At most 16"):
@@ -1064,6 +1126,7 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertFalse(old.exists())
 
     def test_allow_host_hands_the_saved_change_to_running_sessions(self):
+        self.current = None
         HostCommandTest.setUp(self)
         HostCommandTest.approve(self)
         live = self.session(approval=self.sa.approval_token(self.project))

@@ -1929,17 +1929,24 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(content)
-        os.replace(temporary, record_path)
+        # Under the approval lock: a session helper checking a live change
+        # against the current approval sees either the old record or this one.
+        with epoch_lock(project_key(project), shared=False):
+            os.replace(temporary, record_path)
+            token = approval_token_of(read_epoch(project), content.encode("ascii"))
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return approval_token_of(read_epoch(project), content.encode("ascii"))
+    return token
 
 
 # An approval token names the approval a session was launched under, or a
-# live change was made from: "<epoch>:<SHA-256 of the approval record>".
-# The epoch is a per-project counter that project revoke increments, so a
-# re-approval with identical settings still gets a new token.
+# live change was made from or to: "<epoch>:<SHA-256 of the approval
+# record>", or "none". The epoch is a per-project counter that project
+# revoke increments, so a re-approval with identical settings still gets a
+# new token. The approval lock (epoch_lock) is held exclusively whenever the
+# record or the epoch changes, and shared by a session helper from its check
+# of the current token through its send.
 def epoch_path(key):
     return approval_directory().parent / "epochs" / key
 
@@ -1972,10 +1979,11 @@ def approval_token_of(epoch, record):
     return str(epoch) + ":" + hashlib.sha256(record).hexdigest()
 
 
-def approval_token(project):
-    epoch = read_epoch(project)
+def approval_token(project=None, key=None):
+    key = key or project_key(project)
+    epoch = read_epoch(key=key)
     try:
-        return approval_token_of(epoch, read_regular(approval_path(project)))
+        return approval_token_of(epoch, read_regular(approval_directory() / (key + ".json")))
     except FileNotFoundError:
         return "none"
 
@@ -2046,14 +2054,17 @@ def revoke_approval(project):
     with project_lock(project):
         key = project_key(project)
         with epoch_lock(key, shared=False):
-            # Running sessions refuse every live change made before this.
+            # The record first: if this stops before the epoch is bumped, the
+            # project is simply unapproved; an old record can never be read
+            # together with the new epoch. Then running sessions refuse every
+            # live change made before this, even after an identical re-approval.
+            approval_path(project).unlink(missing_ok=True)
             directory = private_dir(approval_directory(create=True).parent, "epochs")
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 write_private_text(fd, key, str(read_epoch(key=key) + 1) + "\n")
             finally:
                 os.close(fd)
-            approval_path(project).unlink(missing_ok=True)
     print("Revoked project approval:", project)
     print("Running sessions keep what was already sent to them; they take no further live changes.")
 
@@ -3120,12 +3131,18 @@ def process_live_requests(session_dir, channel, state, log, announce):
             if request is None:
                 log("live request dropped: malformed")
                 continue
-            session_epoch = int(state["approval"].split(":")[0]) if ":" in state["approval"] else 0
             with epoch_lock(key, shared=True):
-                # Held through the send: a revocation cannot complete between
-                # this check and the write.
-                if read_epoch(key=key) != session_epoch:
-                    reason = "not sent: the project's approval was revoked since this session started"
+                # Held through the send: no approval, revocation or other
+                # change of the record can complete between this check and
+                # the write. A change is only sent while the approval it led
+                # to is still the current one: a later approval (allow-host,
+                # a hand edit, revoke) supersedes a change still queued.
+                current = approval_token(key=key)
+                if current != request["to"]:
+                    reason = ("not sent: the project's approval was revoked since this change was made"
+                              if current == "none" else
+                              "not sent: the saved settings changed again since this change was made; "
+                              "applies on next launch")
                     results = {entry: reason for entry in request["entries"]}
                 elif request["from"] != state["approval"]:
                     reason = "not sent: this session runs under other approved settings; applies on its next launch"
@@ -3245,15 +3262,26 @@ def register_live_session(project, agent, approval):
     return {"dir": directory, "id": session_id, "agent": agent, "approval": approval}
 
 
-def confirm_live_registration(project, live):
-    # After the session is findable (session.json written): any change
-    # committed from now on is delivered to it, so it is only consistent if
-    # the approval is still the one it was launched under. Otherwise it is
-    # unregistered (its helper then just never gets requests).
-    if approval_token(project) == live["approval"]:
-        return True
-    shutil.rmtree(live["dir"], ignore_errors=True)
-    return False
+def confirm_live_registration(project, live, helper_pid):
+    # Publish the session (session.json: allow-host/deny-host find it, and
+    # only then can requests arrive) if, and only if, the approval is still
+    # the one it was launched under. Under the approval lock, so no
+    # approval completes between the check and the publication: one
+    # committed earlier makes this refuse; one committed later finds the
+    # session. A refused session's folder is removed; its helper never gets
+    # a request.
+    with epoch_lock(project_key(project), shared=True):  # writers hold it exclusively
+        if approval_token(project) != live["approval"]:
+            shutil.rmtree(live["dir"], ignore_errors=True)
+            return False
+        directory = os.open(live["dir"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            write_private_json(directory, "session.json", {
+                "helper": helper_pid, "helper_start": process_start(helper_pid), "agent": live["agent"],
+                "started": int(time.time())})
+        finally:
+            os.close(directory)
+    return True
 
 
 def start_notify_relay(command, temp, agent, project, control=None):
@@ -3322,15 +3350,8 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
         for descriptor in (reader, keeper, fd, control["writer"] if control else None):
             if descriptor is not None:
                 os.close(descriptor)
-        live = control.get("session") if control else None
-        if live:
-            directory = os.open(live["dir"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                write_private_json(directory, "session.json", {
-                    "helper": pid, "helper_start": process_start(pid), "agent": agent,
-                    "project": str(project), "started": int(time.time())})
-            finally:
-                os.close(directory)
+        if control:
+            control["helper_pid"] = pid
         return fifo_path
     # Relay child: detached from the terminal, never touches it. srt's end
     # of the control pipe is closed first, so only srt can read it.
@@ -5965,7 +5986,7 @@ def main(argv=None):
             child = json.loads(env["SRT_AGENT_CHILD_ENV"])
             child["SRT_AGENT_NOTIFY"] = fifo
             env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
-    if control and not confirm_live_registration(project, control["session"]):
+    if control and not confirm_live_registration(project, control["session"], control["helper_pid"]):
         # The approval changed after this launch checked it and before the
         # session could be found: a change made in between may have missed
         # it. It runs on without live changes rather than drift.
