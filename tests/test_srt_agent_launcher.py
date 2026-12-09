@@ -1182,7 +1182,7 @@ class LiveDeliveryTest(unittest.TestCase):
         live = self.session(approval=token)
         channel = self.Channel()
         state = self.serve(live, channel)
-        out = self.temporary("allow", ["a.example.org:443"])
+        out = self.temporary("allow", ["a.example.org:443"], answers=("y",))  # one session: a yes/no
         self.assertIn("a.example.org:443: sent", out)
         self.assertIn("Nothing was saved", out)
         self.assertIn("temporary network change", self.output.getvalue())
@@ -1203,6 +1203,15 @@ class LiveDeliveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "nowhere to go"):
             self.temporary("allow", ["a.example.org:443"])
         live = self.session(approval=self.sa.approval_token(self.project))
+        # One session: a yes/no that names it, no list; only y or yes sends.
+        for answer in ("n", "", "all", "1"):
+            with self.assertRaisesRegex(RuntimeError, "Not confirmed"):
+                self.temporary("allow", ["a.example.org:443"], answers=(answer,))
+        self.assertIn("Apply it to these sessions? [y/N]", self.output.getvalue())
+        self.assertIn(live["id"], self.output.getvalue())
+        self.assertNotIn("Type all", self.output.getvalue())
+        # Two sessions: the picker; only "all" or numbers choose.
+        self.session(approval=self.sa.approval_token(self.project))
         for answer in ("n", "", "y", "yes", "al"):
             with self.assertRaisesRegex(RuntimeError, "No sessions chosen"):
                 self.temporary("allow", ["a.example.org:443"], answers=(answer,))

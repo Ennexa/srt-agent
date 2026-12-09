@@ -2077,7 +2077,9 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
             old_token = new_token = approval_token(project)
             if old_token == "none":
                 fail("This project is not approved; run srt-agent project approve first")
-            targets = confirm_temporary(project, operation, entries, targets, choose=sessions is None)
+            # One session: nothing to choose, just a yes/no naming it.
+            targets = confirm_temporary(project, operation, entries, targets,
+                                        choose=sessions is None and len(targets) > 1)
         if not targets and sessions is None:
             print("  No running session of this project has live network changes on; applies on next launch.")
             return

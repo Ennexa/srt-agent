@@ -533,9 +533,9 @@ class SeatbeltTest(unittest.TestCase):
         # srt-agent project allow-host/deny-host [-w], as run in another terminal.
         def step():
             output = io.StringIO()
-            # Saved: the approval prompt's "y"; temporary: "all" in the
-            # session picker.
-            with self.terminal(["y" if write else "all"]), contextlib.redirect_stdout(output):
+            # Saved: the approval prompt's "y". Temporary, with this one
+            # session running: no picker, a yes/no naming it.
+            with self.terminal(["y"]), contextlib.redirect_stdout(output):
                 self.sa.change_project_hosts(self.project, str(self.live_settings()), operation, [entry],
                                              write=write)
             self.outputs.append(output.getvalue())
