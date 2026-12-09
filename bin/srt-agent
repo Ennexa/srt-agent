@@ -1930,7 +1930,11 @@ def approve_locked(project, path, raw, data, grants, base_policy, allow_home, ve
     content = json.dumps({"identity": identity, "configuration": data,
                           "base_configuration": base_policy["configuration"],
                           "summary": approval_summary(base_policy, grants),
-                          "virtual_envs": approved_venvs}, indent=2, ensure_ascii=True) + "\n"
+                          "virtual_envs": approved_venvs,
+                          # Every record written is distinct, so its token is
+                          # new even for identical settings: a live change
+                          # made from an earlier approval never matches again.
+                          "record": os.urandom(16).hex()}, indent=2, ensure_ascii=True) + "\n"
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(content)
@@ -2054,7 +2058,6 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
     # Confirm, (save,) and hand to running sessions under one lock, so a
     # second change cannot reach a session before this one.
     with project_lock(project):
-        targets = select_live_sessions(project, sessions)
         if write:
             old_token = approval_token(project)
             new_token = approve_locked(project, path, candidate, candidate_data, candidate_grants, base_policy,
@@ -2062,7 +2065,12 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
             verb = "Allowed" if operation == "allow" else "Blocked"
             print(verb + " in " + str(path) + ": " + ", ".join(entries))
             print("Saved and approved: applies to every launch from now on.")
+            # Looked up after the commit: a session that registered while the
+            # prompt was open (under the old approval) is included; one that
+            # registers from now on was launched under the new one.
+            targets = live_sessions(project)
         else:
+            targets = select_live_sessions(project, sessions)
             if not targets:
                 fail("No running session of this project has live network changes on, so a temporary change has "
                      "nowhere to go. Use --write to save it for future launches.")
@@ -2134,10 +2142,9 @@ def confirm_temporary(project, operation, entries, targets, choose):
                                   "note": note, "source": None}, color)
         if choose:
             out += "  Until the chosen sessions end (nothing is saved):\n"
-            out += "     1)  all running sessions (default)\n"
-            for number, (directory, record) in enumerate(targets, 2):
+            for number, (directory, record) in enumerate(targets, 1):
                 out += "    " + str(number).rjust(2) + ")  " + describe_session(project, directory, record) + "\n"
-            out += "Apply it to which? Enter for all, numbers like 2,4 or 2-4, n to cancel: "
+            out += "Apply it to which? Type all, or numbers like 1,3 or 1-3; anything else cancels: "
         else:
             out += "  Until these sessions end (nothing is saved):\n"
             for directory, record in targets:
@@ -2145,21 +2152,24 @@ def confirm_temporary(project, operation, entries, targets, choose):
             out += "Apply it to these sessions? [y/N] "
         terminal.write(out)
         terminal.flush()
-        answer = terminal_input.readline().strip().lower()
+        line = terminal_input.readline()
+    if line == "":  # end of input, not Enter: no answer is no consent
+        fail("No answer; nothing was changed")
+    answer = line.strip().lower()
     if not choose:
         if answer not in ("y", "yes"):
             fail("Not confirmed; nothing was changed")
         return targets
-    if answer in ("n", "no"):
-        fail("Cancelled; nothing was changed")
-    if answer in ("y", "yes"):  # a yes, out of habit: the default, all
+    # Every session only when asked for by name: Enter, y or yes is no
+    # choice, so a reflex cannot widen access everywhere.
+    if answer == "all":
         return targets
+    if not answer or not re.fullmatch(r"[0-9,\s-]+", answer):
+        fail("No sessions chosen; nothing was changed")
     picked = []
-    for number in parse_choices(answer or "1", len(targets) + 1):
-        if number == 1:
-            return targets
-        if targets[number - 2] not in picked:
-            picked.append(targets[number - 2])
+    for number in parse_choices(answer, len(targets)):
+        if targets[number - 1] not in picked:
+            picked.append(targets[number - 1])
     return picked
 
 
@@ -3272,6 +3282,10 @@ def process_live_requests(session_dir, channel, state, log, announce):
                               "not sent: the saved settings changed again since this change was made; "
                               "applies on next launch")
                     results = {entry: reason for entry in request["entries"]}
+                elif request["from"] != request["to"] and state["approval"] == request["to"]:
+                    # Launched after this saved change: its policy has it.
+                    results = {entry: "skipped: already running under the saved approval"
+                               for entry in request["entries"]}
                 elif request["from"] != state["approval"]:
                     reason = "not sent: this session runs under other approved settings; applies on its next launch"
                     results = {entry: reason for entry in request["entries"]}

@@ -504,7 +504,10 @@ class HostCommandTest(unittest.TestCase):
 
         class Terminal(io.StringIO):
             def readline(self):
+                # An answer of None is end of input (readline returns "").
                 answer = test.answers.pop(0) if test.answers else ""
+                if answer is None:
+                    return ""
                 return answer() if callable(answer) else answer + "\n"
 
         @contextlib.contextmanager
@@ -932,7 +935,8 @@ class LiveDeliveryTest(unittest.TestCase):
         live = self.session()
         channel, state, announced, logged = self.Channel(), {"approval": self.A}, [], []
         first = self.request(live)
-        stale = self.request(live, entries=["b.example.org:443"])  # from A, but the session moves to B first
+        # From A to another approval C, but the session moves to B first.
+        stale = self.request(live, entries=["b.example.org:443"], to="0:" + "c" * 64)
         planted = live["dir"] / "in" / (str(time.time_ns()).zfill(19) + "-" + "f" * 16 + ".json")
         planted.write_text("{not json")
         self.sa.process_live_requests(live["dir"], channel, state, logged.append,
@@ -942,10 +946,20 @@ class LiveDeliveryTest(unittest.TestCase):
         reply = json.loads((live["dir"] / "out" / (first + ".json")).read_text())
         self.assertEqual(reply["results"], {"a.example.org:443": "sent"})
         other = json.loads((live["dir"] / "out" / (stale + ".json")).read_text())
-        self.assertIn("other approved settings", other["results"]["b.example.org:443"])
+        self.assertTrue(other["results"]["b.example.org:443"].startswith("not sent"))
         self.assertEqual(list((live["dir"] / "in").iterdir()), [])
         self.assertIn("live request dropped: malformed", logged)
         self.assertEqual(announced[0], ("allow", {"a.example.org:443": "sent"}))
+
+    def test_a_session_launched_after_a_saved_change_skips_it(self):
+        live = self.session(approval=self.B)
+        channel, state = self.Channel(), {"approval": self.B}
+        request_id = self.request(live)  # A -> B, B being current
+        self.sa.process_live_requests(live["dir"], channel, state, lambda m: None, lambda *a: None)
+        self.assertEqual(channel.calls, [])
+        reply = json.loads((live["dir"] / "out" / (request_id + ".json")).read_text())
+        self.assertEqual(reply["results"], {"a.example.org:443": "skipped: already running under the saved approval"})
+        self.assertFalse(reply["diverged"])
 
     def test_an_unconfirmed_change_keeps_the_old_approval(self):
         live = self.session()
@@ -1051,6 +1065,32 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertEqual(self.sa.approval_token(self.project), "none")
         self.assertFalse(self.sa.approval_path(self.project).exists())
 
+    def test_an_interrupted_revocation_still_ends_queued_changes(self):
+        # Revoke stops before its epoch is bumped; the identical settings are
+        # approved again: a change queued under the first approval must not
+        # become sendable.
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        live = self.session(approval=token)
+        self.request(live, **{"from": token, "to": token})  # e.g. a queued temporary allow
+        real_write = self.sa.write_private_text
+
+        def stop(*args):
+            raise KeyboardInterrupt
+        self.sa.write_private_text = stop
+        try:
+            with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+                self.sa.revoke_approval(self.project)
+        finally:
+            self.sa.write_private_text = real_write
+        HostCommandTest.approve(self)
+        self.assertNotEqual(self.sa.approval_token(self.project), token)
+        channel = self.Channel()
+        self.sa.process_live_requests(live["dir"], channel, {"approval": token}, lambda m: None, lambda *a: None)
+        self.assertEqual(channel.calls, [])
+
     def test_a_session_is_findable_only_once_confirmed(self):
         self.current = None
         HostCommandTest.setUp(self)
@@ -1125,8 +1165,8 @@ class LiveDeliveryTest(unittest.TestCase):
                                       lambda *a: None)
         self.assertFalse(old.exists())
 
-    def temporary(self, operation, entries, answers=("",), sessions=None):
-        # answers: "" picks the default (all sessions); with sessions, "y".
+    def temporary(self, operation, entries, answers=("all",), sessions=None):
+        # answers: the picker's "all"; with sessions, "y".
         self.answers = list(answers)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -1163,8 +1203,9 @@ class LiveDeliveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "nowhere to go"):
             self.temporary("allow", ["a.example.org:443"])
         live = self.session(approval=self.sa.approval_token(self.project))
-        with self.assertRaisesRegex(RuntimeError, "Cancelled"):
-            self.temporary("allow", ["a.example.org:443"], answers=("n",))
+        for answer in ("n", "", "y", "yes", "al"):
+            with self.assertRaisesRegex(RuntimeError, "No sessions chosen"):
+                self.temporary("allow", ["a.example.org:443"], answers=(answer,))
         with self.assertRaisesRegex(RuntimeError, "Not confirmed"):
             self.temporary("allow", ["a.example.org:443"], answers=("",), sessions=[live["id"]])
         self.assertEqual(list((live["dir"] / "in").iterdir()), [])
@@ -1188,6 +1229,34 @@ class LiveDeliveryTest(unittest.TestCase):
         self.assertIn(first["id"], listing.getvalue())
         self.assertIn(second["id"], listing.getvalue())
 
+    def test_end_of_input_at_the_picker_changes_nothing(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_token(self.project))
+        for sessions in (None, [live["id"]]):
+            with self.assertRaisesRegex(RuntimeError, "No answer"):
+                self.temporary("allow", ["a.example.org:443"], answers=(None,), sessions=sessions)
+        self.assertEqual(list((live["dir"] / "in").iterdir()), [])
+
+    def test_a_saved_change_reaches_a_session_that_registered_during_the_prompt(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        late = []
+
+        def register_then_approve():
+            late.append(self.session(approval=token))  # launched under the still-current approval
+            return "y\n"
+        self.answers = [register_then_approve]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["a.example.org:443"],
+                                         write=True)
+        queued = list((late[0]["dir"] / "in").iterdir())
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(json.loads(queued[0].read_text())["from"], token)
+
     def test_session_ids_are_only_for_temporary_changes(self):
         args = self.sa.parse_cli(["project", "allow-host", "--session", "3f9a", "a.example.org:443"])
         self.assertEqual(self.sa.split_session_arguments(args), (["a.example.org:443"], ["3f9a"]))
@@ -1205,26 +1274,23 @@ class LiveDeliveryTest(unittest.TestCase):
         token = self.sa.approval_token(self.project)
         first, second = self.session(approval=token), self.session(approval=token)
         order = [d for d, _ in self.sa.live_sessions(self.project)]
-        choice = str(order.index(second["dir"]) + 2)  # 1 is "all"
+        choice = str(order.index(second["dir"]) + 1)
         channel = self.Channel()
         self.serve(second, channel)
         out = self.temporary("deny", ["a.example.org:443"], answers=(choice,))
-        self.assertIn("1)  all running sessions (default)", self.output.getvalue())
+        self.assertIn("Type all, or numbers", self.output.getvalue())
+        self.assertNotIn("default", self.output.getvalue())
         self.assertIn("a.example.org:443: sent", out)
         self.assertEqual(list((first["dir"] / "in").iterdir()), [])
         self.assertEqual(self.sa.parse_choices("2,4 6-8", 9), [2, 4, 6, 7, 8])
         for bad in ("0", "3-2", "2-", "-2", "10", "2,,x"):
             with self.assertRaises(RuntimeError, msg=bad):
                 self.sa.parse_choices(bad, 9)
-        for answer in ("4", "x", "2 9", "2-4"):
+        for answer in ("3", "0", "1 9", "1-3"):
             with self.assertRaisesRegex(RuntimeError, "Not a choice"):
                 self.temporary("deny", ["b.example.org:443"], answers=(answer,))
-        # "yes", out of habit: every session, like Enter.
-        out = self.temporary("deny", ["c.example.org:443"], answers=("yes",))
-        self.assertIn("(session " + second["id"][:8] + "): c.example.org:443: sent", out)
-        self.assertIn("(session " + first["id"][:8] + "): no reply", out)
-        # Enter (or 1): every session.
-        out = self.temporary("deny", ["b.example.org:443"], answers=("",))
+        # "all", typed: every session.
+        out = self.temporary("deny", ["b.example.org:443"], answers=("all",))
         self.assertIn("(session " + second["id"][:8] + "): b.example.org:443: sent", out)
         self.assertIn("(session " + first["id"][:8] + "): no reply", out)  # nobody serves it here
 
