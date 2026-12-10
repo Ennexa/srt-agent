@@ -73,7 +73,12 @@ if $recreate; then target="--python-version $PYTHON"; else target="--python tool
 # Pins are compiled into this run's own staging file and become
 # requirements.txt only once tools/ has been synced to them:
 # requirements.txt always names pins that were installed successfully.
-new=$(mktemp requirements.txt.XXXXXX)
+# requirements.txt may be a symlink, e.g. into a dotfiles repo managed
+# by stow: stage next to the file it points to and replace that file, so
+# the link survives and the rename stays on one file system.
+dest=requirements.txt
+if [ -L "$dest" ]; then dest=$(realpath "$dest"); fi
+new=$(mktemp "$dest.XXXXXX")
 rm -f requirements.txt.old  # left by older versions of this script
 # Start from the current pins: uv pip compile keeps an output file's
 # versions unless asked to upgrade.
@@ -109,4 +114,4 @@ fi
 # sync makes the venv match exactly, removing packages you dropped.
 uv pip sync --python tools --require-hashes --only-binary :all: "$new"
 chmod 644 "$new"  # mktemp's 0600 would carry over to requirements.txt
-mv "$new" requirements.txt
+mv "$new" "$dest"
