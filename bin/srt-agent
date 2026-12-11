@@ -72,6 +72,10 @@ Usage after installation:
     codex --allow-local-binding -- login
     claude --allow-home
     claude --no-pty-isolation
+    claude --unsafe                        (Claude: --allow-dangerously-skip-permissions,
+                                            plus project cross-session messaging)
+    codex --unsafe                         (Codex: --dangerously-bypass-approvals-and-sandbox)
+    dsh --unsafe                           (dsh: DSH_PERMISSION_MODE=danger-full-access)
     srt-agent project init --allow-home
     srt-agent run --show claude
     srt-agent run --check claude
@@ -104,6 +108,9 @@ extended, in the global config (covered by approval):
                    "network": {"allowedDomains": ["api.example.com"]}, "passEnv": ["EXAMPLE_API_KEY"],
                    "setEnv": {"MY_AGENT_TELEMETRY": "0"}}
     }
+"unsafeArgs" (any agent) sets the flags run --unsafe passes, e.g.
+    "my-agent": {..., "unsafeArgs": ["--no-confirm"]}
+"unsafeEnv" likewise sets variables for run --unsafe only.
 "path" appends host tool folders to the agent PATH (readable, write-denied)
 and "setEnv" sets variables (a leading ~/ means your account home). Both go
 in the global config for every project, or in a project file for that
@@ -527,6 +534,8 @@ AGENTS = {
         "messaging": True,
         "resumeShorthand": True,
         "prependArgs": [],
+        # --unsafe: offer bypass mode (Shift+Tab) without starting in it.
+        "unsafeArgs": ["--allow-dangerously-skip-permissions"],
         # mcpServers: a --mcp-config=<file>; lspServers: a --plugin-dir plugin.
         "mcp": "claude",
         "lsp": "claude-plugin",
@@ -540,6 +549,8 @@ AGENTS = {
         # Current Codex can use a host-wide daemon. Keep this session's TUI and
         # model execution under srt instead of handing it to that host daemon.
         "prependArgs": ["--no-daemon"],
+        # --unsafe: no prompts and no Codex sandbox; srt still confines it.
+        "unsafeArgs": ["--dangerously-bypass-approvals-and-sandbox"],
         "mcp": "codex",  # -c overrides; Codex has no LSP support
     },
     # pi (pi.dev) has no sandbox of its own. Its provider is user-selected,
@@ -551,6 +562,7 @@ AGENTS = {
         "passEnv": ["PI_*"],
         "setEnv": {},
         "prependArgs": [],
+        "unsafeArgs": [],  # pi never asks for permission: --unsafe adds nothing
         "mcp": "pi-extension",  # a session-only extension (-e); pi has no LSP support
     },
     # DeepSeek Harness (@deepseek-ai/dsh). Telemetry goes to a separate
@@ -562,6 +574,9 @@ AGENTS = {
         "passEnv": ["DEEPSEEK_API_KEY", "DSH_*"],
         "setEnv": {"DSH_TELEMETRY_DISABLED": "1"},
         "prependArgs": [],
+        # --unsafe: dsh has no flag; this preset turns approvals off ("never").
+        "unsafeArgs": [],
+        "unsafeEnv": {"DSH_PERMISSION_MODE": "danger-full-access"},
     },
 }
 AGENT_ALIASES = {"deepseek": "dsh"}
@@ -5765,7 +5780,7 @@ def validate_agents(agents):
             fail("Invalid agent name in agents: " + json.dumps(name, ensure_ascii=True))
         label = "agents." + name
         builtin = name in AGENTS
-        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv"} | (set() if builtin else {"homeEnv", "mcp", "lsp"})
+        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv", "unsafeArgs", "unsafeEnv"} | (set() if builtin else {"homeEnv", "mcp", "lsp"})
         if not isinstance(spec, dict) or set(spec) - allowed_keys:
             fail(label + " supports only: " + ", ".join(sorted(allowed_keys)))
         # Same shape as the srt settings these entries add to.
@@ -5800,6 +5815,14 @@ def validate_agents(agents):
         entry["allowRead"] = list(reads)
         entry["passEnv"] = validate_env_patterns(spec.get("passEnv", []), label + ".passEnv")
         entry["setEnv"] = validate_set_env(spec.get("setEnv", {}), label + ".setEnv")
+        if "unsafeArgs" in spec:
+            unsafe = spec["unsafeArgs"]
+            if not isinstance(unsafe, list) or any(
+                    not isinstance(a, str) or not re.fullmatch(r"-[^\0]*", a) for a in unsafe):
+                fail(label + '.unsafeArgs must be an array of flags (strings starting with "-")')
+            entry["unsafeArgs"] = list(unsafe)
+        if "unsafeEnv" in spec:
+            entry["unsafeEnv"] = validate_set_env(spec["unsafeEnv"], label + ".unsafeEnv")
         for key, styles in (("mcp", MCP_STYLES), ("lsp", LSP_STYLES)):
             if key in spec:
                 # A custom agent that works like a built-in can use its adapter.
@@ -5878,7 +5901,7 @@ def agent_profile(name, custom):
     for key in ("allowedDomains", "allowRead", "passEnv"):
         profile[key] = list(dict.fromkeys(profile[key] + extra.get(key, [])))
     profile["setEnv"].update(extra.get("setEnv", {}))
-    for key in ("mcp", "lsp"):
+    for key in ("mcp", "lsp", "unsafeArgs", "unsafeEnv"):
         if key in extra:
             profile[key] = extra[key]
     return profile
@@ -6407,6 +6430,9 @@ def load_base_policy(project, settings, allow_home=False, removals=None):
     # granted, never a second read made after the prompt.
     policy["_template_scopes"] = scan_template(project, settings)
     policy["_groups"] = global_groups(project, settings, with_sources=True)
+    # Not bound by approval (a leading _): run --unsafe keeps a configured
+    # "off" but fills in an absent setting.
+    policy["_messaging_configured"] = "crossSessionMessaging" in launcher_options
     template_bound, template_shown = template_summary(policy["_template_scopes"])
     if template_bound:
         policy["template"] = template_bound
@@ -6473,7 +6499,7 @@ def short_tmp(root, kind, name, target, create=True):
 
 def prepare(agent, project, settings, allow_local_binding=False, require_project_approval=True, allow_home=False,
             allow_cross_session_messaging=None, custom_messaging_socket=False, activate_messaging=True,
-            requested_venv_mode=None, dry_run=False, launch_files=False):
+            requested_venv_mode=None, dry_run=False, launch_files=False, unsafe=False):
     # dry_run (--show): build the same policy and environment, but create,
     # write or install nothing; the policy comes back as a dict, not a file.
     # launch_files (run): clean up ended sessions' launch dirs, and create
@@ -6511,6 +6537,12 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     scope = (
         options["crossSessionMessaging"] if requested_scope is None else requested_scope
     ) if profile.get("messaging") else "off"
+    # run --unsafe: an unattended agent can coordinate with its project's
+    # other sessions. Explicit flags, a configured crossSessionMessaging
+    # (even "off") and an agent --messaging-socket-path all win.
+    if (unsafe and requested_scope is None and not base_policy.get("_messaging_configured")
+            and profile.get("messaging") and not custom_messaging_socket):
+        scope = "project"
     if scope != "off" and custom_messaging_socket:
         fail("Launcher cross-session messaging cannot be combined with an agent --messaging-socket-path; use --no-cross-session-messaging to manage the path yourself")
     mode = venv_mode(requested_venv_mode, options)
@@ -6704,7 +6736,10 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
             extra_path.append(str(directory))
     cache_paths = []
     cache = None
-    merged_set_env = {**options.get("setEnv", {}), **project_launcher.get("setEnv", {}), **profile["setEnv"]}
+    # Global setEnv, then the project's, then the agent's own; run --unsafe
+    # adds the agent's unsafeEnv last, with the same checks and {cache}.
+    merged_set_env = {**options.get("setEnv", {}), **project_launcher.get("setEnv", {}), **profile["setEnv"],
+                      **(profile.get("unsafeEnv", {}) if unsafe else {})}
     if any(uses_cache(value) for value in merged_set_env.values()):
         caches = account_home() / "Library/Caches"
         if not dry_run:
@@ -6834,8 +6869,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         child_env["VIRTUAL_ENV_PROMPT"] = prompt.replace("\0", "") or Path(venv["path"]).name
     # Global setEnv, then the project's, then the agent's own; a leading ~/
     # means your account home (e.g. RUSTUP_HOME).
-    for name, value in {**options.get("setEnv", {}), **project_launcher.get("setEnv", {}),
-                        **profile["setEnv"]}.items():
+    for name, value in merged_set_env.items():
         if name in child_env and name not in OVERRIDABLE_ENV:
             fail("setEnv cannot override launcher-managed " + name)
         if name in CACHE_ONLY_ENV:
@@ -7015,6 +7049,11 @@ def parse_cli(argv):
     run.add_argument("-l", "--allow-local-binding", action="store_true", help="Allow local listeners/loopback for this launch (e.g. login, dsh web)")
     run.add_argument("--no-pty-isolation", action="store_true",
                      help="Attach the agent directly to this terminal instead of a fresh pseudo-terminal")
+    run.add_argument("--unsafe", action="store_true",
+                     help="Pass the agent's own permission-bypass flag (Claude: --allow-dangerously-skip-permissions, "
+                          "Codex: --dangerously-bypass-approvals-and-sandbox, dsh: DSH_PERMISSION_MODE=danger-full-access); "
+                          "Claude also gets project cross-session messaging unless configured or set otherwise. "
+                          "srt's sandbox still applies")
     messaging = run.add_mutually_exclusive_group()
     messaging.add_argument("--cross-session-messaging", dest="allow_cross_session_messaging", choices=("off", "project", "global"), default=None,
                            help="Claude only: select communication scope for this run (overrides the global default)")
@@ -7044,6 +7083,7 @@ def parse_cli(argv):
         if not AGENT_NAME.match(args.agent) or args.agent in RESERVED_AGENT_NAMES:
             parser.error("invalid agent name: " + args.agent)
         args.check = False
+        args.unsafe = False
         args.allow_cross_session_messaging = "off"
         args.custom_messaging_socket = False
         args.agent_args = forwarded
@@ -7165,6 +7205,7 @@ def main(argv=None):
         requested_venv_mode=args.venv_mode,
         dry_run=args.show,
         launch_files=args.command == "run" and not args.check,
+        unsafe=args.command == "run" and args.unsafe and not args.check,
     )
     messaging_directory = messaging["directory"]
     if args.command == "exec":
@@ -7180,6 +7221,21 @@ def main(argv=None):
         if len(os.fsencode(socket_path)) > 103:
             fail("Messaging socket path exceeds the macOS Unix socket limit: " + str(socket_path))
         agent_args = ["--messaging-socket-path", str(socket_path)] + agent_args
+    if args.command == "run" and args.unsafe and not args.check:
+        unsafe, unsafe_env = profile.get("unsafeArgs"), profile.get("unsafeEnv", {})
+        if unsafe is None and not unsafe_env:
+            fail("--unsafe: no permission-bypass flag is known for " + args.agent + "; set agents." + args.agent
+                 + ".unsafeArgs or .unsafeEnv in the global config, or pass the agent's flag after --")
+        unsafe = unsafe or []
+        if not unsafe and not unsafe_env and not args.show:
+            print("srt-agent: --unsafe: " + args.agent + " has no permission prompts to skip; nothing added",
+                  file=sys.stderr)
+        # Only what precedes an agent-side "--" is parsed as options; the
+        # same text after it is a positional argument and does not count.
+        parsed = agent_args[:agent_args.index("--")] if "--" in agent_args else agent_args
+        for flag in reversed(list(dict.fromkeys(unsafe))):  # each flag once, even if listed twice
+            if flag not in parsed:
+                agent_args = [flag] + agent_args
     if args.command == "run":
         for flag in reversed(profile.get("prependArgs", [])):
             if flag not in agent_args:

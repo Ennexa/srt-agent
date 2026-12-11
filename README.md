@@ -566,6 +566,7 @@ srt-agent group update NAME
 | `--settings PATH` | use another global config |
 | `--auto-venv`, `--no-auto-venv`, `--no-venv` | virtualenv handling for this launch |
 | `--no-pty-isolation` | attach the agent directly to this terminal |
+| `--unsafe` | `run` only: pass the agent's own permission-bypass flag — Claude `--allow-dangerously-skip-permissions` (bypass mode becomes available, not on at start) and project cross-session messaging, unless a messaging option or a configured `crossSessionMessaging` (even `"off"`) says otherwise, Codex `--dangerously-bypass-approvals-and-sandbox`, dsh `DSH_PERMISSION_MODE=danger-full-access` (only new dsh sessions: a resumed one keeps its preset; use `/permission` there); pi has no prompts, so nothing is added. Other agents need `agents.<name>.unsafeArgs` (flags) or `unsafeEnv` (variables) in the global config. srt's sandbox still applies |
 | `--resume [ID]` | Claude only, before `--` |
 | `--cross-session-messaging off\|project\|global` | Claude only |
 

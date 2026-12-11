@@ -82,6 +82,96 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(result["template_files"], [".config/x.txt"])
         self.assertEqual(result["command"][2], "<policy file written at launch>")
 
+    def show_command(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.sa.main(argv)
+        return json.loads(out.getvalue())["command"], err.getvalue()
+
+    def test_unsafe_passes_the_agents_bypass_flag(self):
+        command, _ = self.show_command(["run", "--show", "--unsafe", "claude", "--", "--model", "x"])
+        self.assertEqual(command[-2:], ["--model", "x"])
+        self.assertIn("--allow-dangerously-skip-permissions", command)
+        self.assertNotIn("--allow-dangerously-skip-permissions", self.show()["command"])
+        # Already forwarded: not added twice.
+        command, _ = self.show_command(["run", "--show", "--unsafe", "claude", "--",
+                                        "--allow-dangerously-skip-permissions"])
+        self.assertEqual(command.count("--allow-dangerously-skip-permissions"), 1)
+
+    def messaging_scope_for(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(argv)
+        return json.loads(out.getvalue())["cross_session_messaging"]["scope"]
+
+    def test_unsafe_turns_on_project_messaging_for_claude(self):
+        self.assertEqual(self.messaging_scope_for(["run", "--show", "claude"]), "off")
+        self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "claude"]), "project")
+        self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "--no-cross-session-messaging",
+                                                   "claude"]), "off")
+        self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "--cross-session-messaging",
+                                                   "global", "claude"]), "global")
+        self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "claude", "--",
+                                                   "--messaging-socket-path", "/x.sock"]), "off")
+        for configured in ("off", "global"):
+            (self.config / "config.jsonc").write_text(json.dumps(
+                {"network": {}, "crossSessionMessaging": configured}))
+            self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "claude"]), configured)
+
+    def test_unsafe_flag_after_agent_separator_does_not_count(self):
+        command, _ = self.show_command(["run", "--show", "--unsafe", "claude", "--",
+                                        "-p", "--", "--allow-dangerously-skip-permissions"])
+        self.assertEqual(command.count("--allow-dangerously-skip-permissions"), 2)
+        self.assertLess(command.index("--allow-dangerously-skip-permissions"), command.index("-p"))
+
+    def test_unsafe_env_uses_set_env_handling(self):
+        (self.base / "bin/mine").write_text("#!/bin/sh\n")
+        (self.base / "bin/mine").chmod(0o755)
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "agents": {"mine": {
+            "binary": "mine", "unsafeEnv": {"TMPDIR": "{cache}/tmp", "MINE_HOME": "~/x"}}}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "--unsafe", "mine"])
+        environment = json.loads(out.getvalue())["environment"]
+        self.assertNotIn("{cache}", environment["TMPDIR"])
+        self.assertEqual(environment["TMP"], environment["TMPDIR"])
+        self.assertEqual(environment["MINE_HOME"], str(self.home / "x"))
+
+    def test_unsafe_for_codex_pi_and_custom_agents(self):
+        bindir = self.base / "bin"
+        for name in ("codex", "pi", "dsh", "mine"):
+            (bindir / name).write_text("#!/bin/sh\n")
+            (bindir / name).chmod(0o755)
+        command, _ = self.show_command(["run", "--show", "--unsafe", "codex"])
+        self.assertEqual(command[-2:], ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "--unsafe", "dsh"])
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown["environment"]["DSH_PERMISSION_MODE"], "danger-full-access")
+        self.assertFalse([part for part in shown["command"] if "danger" in part])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "dsh"])
+        self.assertNotIn("DSH_PERMISSION_MODE", json.loads(out.getvalue())["environment"])
+        command, _ = self.show_command(["run", "--show", "--unsafe", "pi"])
+        self.assertFalse([part for part in command if "danger" in part])
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "agents": {"mine": {"binary": "mine"}}}))
+        with self.assertRaisesRegex(RuntimeError, "unsafeArgs"):
+            self.show_command(["run", "--show", "--unsafe", "mine"])
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "agents": {"mine": {"binary": "mine", "unsafeArgs": ["--yolo", "--yolo"]}}}))
+        command = self.show_command(["run", "--show", "--unsafe", "mine"])[0]
+        self.assertEqual((command[-1], command.count("--yolo")), ("--yolo", 1))
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "agents": {"mine": {"binary": "mine", "unsafeArgs": ["yolo"]}}}))
+        with self.assertRaisesRegex(RuntimeError, "unsafeArgs must be"):
+            self.show_command(["run", "--show", "mine"])
+
+    def test_unsafe_is_for_run_only(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.parse_cli(["exec", "--unsafe", "claude"])
+
     def test_launch_writes_the_policy_show_printed(self):
         shown = self.show()["policy"]
         values = self.launch()
