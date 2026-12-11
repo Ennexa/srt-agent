@@ -60,6 +60,7 @@ Usage after installation:
     srt-agent run dsh                      (alias: deepseek)
     srt-agent run dsh -- --profile headless "run the tests"
     srt-agent run -l dsh -- web            (-l = --allow-local-binding)
+    srt-agent run agy
     claude [Launcher options...] -- [Claude arguments...]
     codex [Launcher options...] -- [Codex arguments...]
     claude --resume [SESSION_ID]
@@ -76,6 +77,7 @@ Usage after installation:
                                             plus project cross-session messaging)
     codex --unsafe                         (Codex: --dangerously-bypass-approvals-and-sandbox)
     dsh --unsafe                           (dsh: DSH_PERMISSION_MODE=danger-full-access)
+    agy --unsafe                           (agy: --dangerously-skip-permissions)
     srt-agent project init --allow-home
     srt-agent run --show claude
     srt-agent run --check claude
@@ -91,12 +93,14 @@ Aliases (use the literal installed path, not $HOME):
     alias codex='/usr/local/bin/srt-agent run codex'
     alias pi='/usr/local/bin/srt-agent run pi'
     alias dsh='/usr/local/bin/srt-agent run dsh'
+    alias agy='/usr/local/bin/srt-agent run agy'
 
 Built-in agents (binary, private config location, extra network domains):
     claude  claude  CLAUDE_CONFIG_DIR=<agent home>/.claude       (none)
     codex   codex   CODEX_HOME=<agent home>/.codex               OpenAI domains
     pi      pi      PI_CODING_AGENT_DIR=<agent home>/.pi/agent   (none: provider-specific)
     dsh     dsh     DSH_HOME=<agent home>/.dsh                   api.deepseek.com
+    agy     agy     <agent home>/.gemini (fixed, no variable)    Google sign-in, Code Assist, Gemini API
 Every agent's config variables are set for every launch, all inside the
 running agent's own home. Other agents can be defined, or the built-ins
 extended, in the global config (covered by approval):
@@ -104,6 +108,7 @@ extended, in the global config (covered by approval):
     "agents": {
       "pi":    {"network": {"allowedDomains": ["api.anthropic.com"]}, "passEnv": ["ANTHROPIC_API_KEY"]},
       "codex": {"filesystem": {"allowRead": ["/opt/homebrew/Caskroom/codex"]}},
+      "agy":   {"filesystem": {"allowRead": ["/opt/homebrew/Caskroom/antigravity-cli"]}},
       "my-agent": {"binary": "my-agent", "homeEnv": {"MY_AGENT_HOME": ".my-agent"},
                    "network": {"allowedDomains": ["api.example.com"]}, "passEnv": ["EXAMPLE_API_KEY"],
                    "setEnv": {"MY_AGENT_TELEMETRY": "0"}}
@@ -258,7 +263,8 @@ replaced. SRT_AGENT_<AGENT> (upper-case, - as _) overrides the executable.
 
 Environment is deny-by-default. Only terminal/locale variables, each
 agent's documented settings (Claude: ANTHROPIC_*, CLAUDE_CODE_*; Codex:
-OPENAI_*; dsh: DEEPSEEK_API_KEY, DSH_*; pi: PI_*) and names listed in
+OPENAI_*; dsh: DEEPSEEK_API_KEY, DSH_*; pi: PI_*; agy: AGY_*,
+GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL) and names listed in
 passEnv reach the sandbox. A trailing * matches a prefix. Cloud, GitHub,
 SSH-agent and other host credentials are NOT inherited unless listed.
 Launcher-managed names (PATH, HOME, TMPDIR, XDG_*, proxies, DYLD_*, LD_*,
@@ -523,6 +529,11 @@ OPENAI_DOMAINS = [
     "chatgpt.com", "*.chatgpt.com", "openai.com", "*.openai.com",
     "*.oaistatic.com", "*.oaiusercontent.com",
 ]
+GOOGLE_AGY_DOMAINS = [
+    "accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com",
+    "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+]
 # Built-in agent profiles. homeEnv paths are relative to the private HOME.
 # passEnv names the host variables this agent documents for its own use.
 AGENTS = {
@@ -578,6 +589,27 @@ AGENTS = {
         # --unsafe: dsh has no flag; this preset turns approvals off ("never").
         "unsafeArgs": [],
         "unsafeEnv": {"DSH_PERMISSION_MODE": "danger-full-access"},
+    },
+    # Google Antigravity CLI. Its config is fixed at ~/.gemini (no variable
+    # relocates it), so the private HOME alone keeps it apart. Sign-in tokens
+    # go to the macOS Keychain, which HOME does not isolate. Hosts: Google
+    # sign-in, the Code Assist backend, and the Gemini API for API-key use;
+    # enterprise (businessaicode/aiplatform) hosts are left to the config.
+    "agy": {
+        "binary": "agy",
+        "homeEnv": {},
+        "allowedDomains": GOOGLE_AGY_DOMAINS,
+        "passEnv": ["AGY_*", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+        # The install folder is read-only to the agent; never self-update.
+        "setEnv": {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+        "prependArgs": [],
+        "unsafeArgs": ["--dangerously-skip-permissions"],
+        # agy was a valid custom agent name before this built-in existed. An
+        # agents.agy entry naming another binary stays that custom agent: it
+        # gets none of the defaults here (key, Google hosts, bypass flag).
+        "customIfOtherBinary": True,
+        # MCP servers come only from ~/.gemini/config/mcp_config.json or the
+        # workspace .agents/mcp_config.json: no per-session flag to add them.
     },
 }
 AGENT_ALIASES = {"deepseek": "dsh"}
@@ -5813,7 +5845,11 @@ def validate_agents(agents):
             fail("Invalid agent name in agents: " + json.dumps(name, ensure_ascii=True))
         label = "agents." + name
         builtin = name in AGENTS
-        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv", "unsafeArgs", "unsafeEnv"} | (set() if builtin else {"homeEnv", "mcp", "lsp"})
+        # A built-in takes homeEnv, mcp or lsp from here only where it has
+        # none of its own, so a custom agent defined before a built-in of the
+        # same name was added (agy) stays valid.
+        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv", "unsafeArgs", "unsafeEnv"} | {
+            key for key in ("homeEnv", "mcp", "lsp") if not builtin or not AGENTS[name].get(key)}
         if not isinstance(spec, dict) or set(spec) - allowed_keys:
             fail(label + " supports only: " + ", ".join(sorted(allowed_keys)))
         # Same shape as the srt settings these entries add to.
@@ -5923,11 +5959,15 @@ def agent_profile(name, custom):
     if name not in AGENTS and name not in custom:
         fail("Unknown agent " + json.dumps(name, ensure_ascii=True) + "; built-ins are "
              + ", ".join(sorted(AGENTS)) + " (define others under agents)")
-    profile = copy.deepcopy(AGENTS.get(name, {
-        "homeEnv": {}, "allowedDomains": [], "passEnv": [], "setEnv": {}, "prependArgs": [],
-    }))
-    profile.setdefault("allowRead", [])
     extra = custom.get(name, {})
+    builtin = AGENTS.get(name)
+    if builtin and builtin.get("customIfOtherBinary") and extra.get("binary", builtin["binary"]) != builtin["binary"]:
+        builtin = None
+    profile = copy.deepcopy(builtin or {
+        "homeEnv": {}, "allowedDomains": [], "passEnv": [], "setEnv": {}, "prependArgs": [],
+    })
+    profile.pop("customIfOtherBinary", None)
+    profile.setdefault("allowRead", [])
     if "binary" in extra:
         profile["binary"] = extra["binary"]
     profile["homeEnv"].update(extra.get("homeEnv", {}))
@@ -7091,7 +7131,8 @@ def parse_cli(argv):
                      help="Attach the agent directly to this terminal instead of a fresh pseudo-terminal")
     run.add_argument("--unsafe", action="store_true",
                      help="Pass the agent's own permission-bypass flag (Claude: --allow-dangerously-skip-permissions, "
-                          "Codex: --dangerously-bypass-approvals-and-sandbox, dsh: DSH_PERMISSION_MODE=danger-full-access); "
+                          "Codex: --dangerously-bypass-approvals-and-sandbox, dsh: DSH_PERMISSION_MODE=danger-full-access, "
+                          "agy: --dangerously-skip-permissions); "
                           "Claude also gets project cross-session messaging unless configured or set otherwise. "
                           "srt's sandbox still applies")
     messaging = run.add_mutually_exclusive_group()

@@ -88,6 +88,12 @@
         "allowRead": ["/opt/homebrew/Caskroom/codex"],
       },
     },
+    "agy": {
+      // Homebrew's agy wrapper runs the real binary from here.
+      "filesystem": {
+        "allowRead": ["/opt/homebrew/Caskroom/antigravity-cli"],
+      },
+    },
     "pi": {
       "setEnv": {
         "NODE_USE_ENV_PROXY": "1",

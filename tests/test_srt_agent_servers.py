@@ -43,7 +43,7 @@ class ServersTest(unittest.TestCase):
         self.write_global()
         self.bindir = self.base / "bin"
         self.bindir.mkdir()
-        for name in ("srt", "claude", "codex", "pi", "dsh"):
+        for name in ("srt", "claude", "codex", "pi", "dsh", "agy"):
             (self.bindir / name).write_text("#!/bin/sh\n")
             (self.bindir / name).chmod(0o755)
         self.project = self.base / "proj"
@@ -200,6 +200,23 @@ class ValidationTest(ServersTest):
         self.write_global(agents={"claude": {"mcp": {"style": "codex"}}})
         with self.assertRaisesRegex(RuntimeError, "supports only"):
             self.state()
+        self.write_global(agents={"dsh": {"homeEnv": {"OTHER_HOME": ".other"}}})
+        with self.assertRaisesRegex(RuntimeError, "supports only"):
+            self.state()
+
+    def test_custom_agent_predating_a_builtin_stays_valid(self):
+        # agents.agy and agents.antigravity were valid custom agents before
+        # agy became a built-in; they must not block every launch.
+        agents = {"agy": {"binary": "agy", "homeEnv": {"AGY_HOME": ".agy"}, "mcp": {"style": "claude"}},
+                  "antigravity": {"binary": "agy"}}
+        self.write_global(agents=agents)
+        self.write_project({"mcpServers": {"x": {"command": "x"}}})
+        grants, _, _, policy = self.state()
+        self.assertEqual(self.sa.server_plan(self.project, policy, grants, "agy")["load"]["mcpServers"][0]["name"], "x")
+        profile = self.sa.agent_profile("agy", self.sa.validate_agents(agents))
+        self.assertEqual(profile["homeEnv"], {"AGY_HOME": ".agy"})
+        self.assertIn("cloudcode-pa.googleapis.com", profile["allowedDomains"])
+        self.assertEqual(self.sa.canonical_agent("antigravity"), "antigravity")
 
 
 class RefusedValuesTest(ServersTest):
@@ -251,6 +268,7 @@ class RefusedValuesTest(ServersTest):
     def test_dsh_has_no_adapter(self):
         self.write_project({"mcpServers": {"x": {"command": "s"}}})
         self.assertEqual(self.plan("dsh")["notices"], ['mcpServers "x" skipped for dsh: dsh has no MCP support in srt-agent'])
+        self.assertEqual(self.plan("agy")["notices"], ['mcpServers "x" skipped for agy: agy has no MCP support in srt-agent'])
 
 
 class MergeTest(ServersTest):
@@ -399,7 +417,8 @@ class ShowTest(ServersTest):
                                            "local": {"command": "s", "cwd": "/tmp"}}})
         result = self.show("claude")
         web, local = result["mcp_servers"]
-        self.assertEqual(web["agents"], {"claude": "passed", "codex": "passed", "dsh": "skipped: dsh has no MCP support "
+        self.assertEqual(web["agents"], {"agy": "skipped: agy has no MCP support in srt-agent",
+                                         "claude": "passed", "codex": "passed", "dsh": "skipped: dsh has no MCP support "
                                          "in srt-agent", "pi": "passed"})
         self.assertEqual(web["translation"], {"type": "http", "url": "https://mcp.example.com/",
                                               "headers": {"Authorization": "Bearer ${WEB_TOKEN}"}})

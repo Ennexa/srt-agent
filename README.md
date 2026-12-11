@@ -1,6 +1,6 @@
 # srt-agent
 
-`srt-agent` runs AI coding agents — Claude Code, Codex, pi, dsh, or any agent you define — inside Anthropic's [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) (`srt`) on macOS. Each launch builds one complete sandbox policy from your configuration, asks you to approve anything new or looser, and starts the agent with its own private home, temp folder and environment.
+`srt-agent` runs AI coding agents — Claude Code, Codex, pi, dsh, Antigravity CLI (`agy`), or any agent you define — inside Anthropic's [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) (`srt`) on macOS. Each launch builds one complete sandbox policy from your configuration, asks you to approve anything new or looser, and starts the agent with its own private home, temp folder and environment.
 
 It is a single Python file, run by Apple's `/usr/bin/python3` in isolated mode (`-I`), using only the standard library.
 
@@ -43,7 +43,7 @@ Coding agents run shell commands. Running them unsandboxed gives every command y
 
 - macOS (Apple Silicon or Intel).
 - `srt` on your `PATH` (or `SRT_AGENT_SRT=/path/to/srt`).
-- The agents you want to run (`claude`, `codex`, `pi`, `dsh`, …).
+- The agents you want to run (`claude`, `codex`, `pi`, `dsh`, `agy`, …).
 - Apple's Command Line Tools (for `/usr/bin/python3` and `otool`).
 
 This repository holds only programs:
@@ -76,6 +76,7 @@ alias claude='/usr/local/bin/srt-agent run claude'
 alias codex='/usr/local/bin/srt-agent run codex'
 alias pi='/usr/local/bin/srt-agent run pi'
 alias dsh='/usr/local/bin/srt-agent run dsh'
+alias agy='/usr/local/bin/srt-agent run agy'
 ```
 
 `SRT_AGENT_<AGENT>` (upper case, `-` as `_`) overrides where an agent's executable is found, e.g. `SRT_AGENT_CLAUDE=/path/to/claude`.
@@ -320,7 +321,7 @@ A group can bring its MCP and LSP servers with it. Write them once, in an agent-
 | claude | `--mcp-config=<file>` | a plugin, passed with `--plugin-dir <folder>`; Claude starts the server when its LSP tool is used on a matching file |
 | codex | `-c mcp_servers.<name>.<key>=…` per field | not supported: skipped with a notice |
 | pi | a session-only extension, passed with `-e <file>`, that registers them | not supported: skipped with a notice |
-| dsh, custom agents | not supported unless a custom agent names a style: `"agents": {"mine": {"binary": "mine", "mcp": {"style": "claude"}, "lsp": {"style": "claude-plugin"}}}` (`claude`, `codex` or `pi-extension`) | |
+| dsh, agy, custom agents | not supported unless a custom agent names a style: `"agents": {"mine": {"binary": "mine", "mcp": {"style": "claude"}, "lsp": {"style": "claude-plugin"}}}` (`claude`, `codex` or `pi-extension`) | |
 
 An entry an agent can't load is skipped for that agent with one line at launch, so one group can serve every agent. When `agents` names the agent, it's a configuration error instead, at approval and at every launch. `run --show` lists `mcp_servers` and `lsp_servers`: each entry, which agents get it, and how this agent would receive it.
 
@@ -498,7 +499,7 @@ The file must be strict JSON (no comments) with srt's lists and switches only; a
 
 ## Environment variables
 
-The environment is deny-by-default. Only terminal and locale variables, each agent's own documented settings (Claude: `ANTHROPIC_*`, `CLAUDE_CODE_*`; Codex: `OPENAI_*`; dsh: `DEEPSEEK_API_KEY`, `DSH_*`; pi: `PI_*`) and names listed in `passEnv` reach the sandbox. Cloud, GitHub and SSH-agent credentials are not inherited unless listed. `srt` runs outside the sandbox, and of your variables it gets only the terminal and locale ones as real environment variables. Agent settings and `passEnv` values travel inside a single variable, `SRT_AGENT_CHILD_ENV`, and only the launcher's wrapper inside the sandbox turns them back into variables. So host-side tools never run with them (a passed `NODE_OPTIONS`, for example, doesn't affect `srt`'s own Node). They do still pass through `srt` and its host-side children as that one variable, so you're trusting the installed `srt` with your provider keys, as you would with any launcher.
+The environment is deny-by-default. Only terminal and locale variables, each agent's own documented settings (Claude: `ANTHROPIC_*`, `CLAUDE_CODE_*`; Codex: `OPENAI_*`; dsh: `DEEPSEEK_API_KEY`, `DSH_*`; pi: `PI_*`; agy: `AGY_*`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`) and names listed in `passEnv` reach the sandbox. Cloud, GitHub and SSH-agent credentials are not inherited unless listed. `srt` runs outside the sandbox, and of your variables it gets only the terminal and locale ones as real environment variables. Agent settings and `passEnv` values travel inside a single variable, `SRT_AGENT_CHILD_ENV`, and only the launcher's wrapper inside the sandbox turns them back into variables. So host-side tools never run with them (a passed `NODE_OPTIONS`, for example, doesn't affect `srt`'s own Node). They do still pass through `srt` and its host-side children as that one variable, so you're trusting the installed `srt` with your provider keys, as you would with any launcher.
 
 `setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `{cache}`.
 
@@ -523,12 +524,14 @@ The environment is deny-by-default. Only terminal and locale variables, each age
 | `codex` | `codex` | `CODEX_HOME=<agent home>/.codex` | OpenAI domains |
 | `pi` | `pi` | `PI_CODING_AGENT_DIR=<agent home>/.pi/agent` | — (provider-specific) |
 | `dsh` (alias `deepseek`) | `dsh` | `DSH_HOME=<agent home>/.dsh` | `api.deepseek.com` |
+| `agy` | `agy` | `<agent home>/.gemini` (fixed; no variable moves it) | Google sign-in, Code Assist (`cloudcode-pa`), Gemini API |
 
 **Extending or adding agents**, in the global config:
 
 ```jsonc
 "agents": {
   "codex": {"filesystem": {"allowRead": ["/opt/homebrew/Caskroom/codex"]}},
+  "agy":   {"filesystem": {"allowRead": ["/opt/homebrew/Caskroom/antigravity-cli"]}},
   "my-agent": {"binary": "my-agent", "homeEnv": {"MY_AGENT_HOME": ".my-agent"},
                "network": {"allowedDomains": ["api.example.com"]},
                "passEnv": ["EXAMPLE_API_KEY"], "setEnv": {"MY_AGENT_TELEMETRY": "0"}},
@@ -536,6 +539,8 @@ The environment is deny-by-default. Only terminal and locale variables, each age
 ```
 
 A custom agent requires `binary`; `homeEnv` paths are relative to its private home.
+
+**agy notes.** Homebrew's `agy` is a wrapper that runs the real binary from `Caskroom/antigravity-cli`, so grant that folder as above. srt-agent sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the install is read-only to the agent). agy keeps its sign-in token in the macOS Keychain, which `HOME` does not isolate, so a sign-in can be shared with agy outside the sandbox. Gemini Enterprise and pay-as-you-go accounts also need their hosts (`businessaicode.googleapis.com`, `aiplatform.googleapis.com` and the regional `*.rep.googleapis.com` ones) under `agents.agy.network.allowedDomains`. To use a Gemini API key instead of a Google sign-in, exporting `GEMINI_API_KEY` is not enough: agy also needs `"modelProvider": "gemini"`, and it reads that from the *agent home's* `.gemini/antigravity-cli/settings.json`, not yours. Set it once inside agy (`/settings`), seed it from the template (`home/agy/.seed/.gemini/antigravity-cli/settings.json`), or pass it per launch: `srt-agent run agy -- --settings '{"modelProvider": "gemini"}'`. An existing custom `agents.agy` entry keeps working. If its `binary` is another program, it stays exactly that custom agent and gets none of the built-in's defaults (variables, Google hosts, `--unsafe` flag). If it names `agy`, the built-in defaults are added, and its own `homeEnv`, `mcp` and `lsp` still apply, because the built-in defines none of them. agy reads MCP servers only from its own `mcp_config.json` files, so managed `mcpServers` are skipped for it.
 
 **Homes.** Each agent runs with `HOME` set to its own folder in the project's storage, so its logins, settings, history and caches stay apart from yours, from other agents and from other projects. Agents therefore sign in once per project. `"agentHome": "shared"` gives a project's agents one shared home — mutual trust: each can read the other's credentials and change its configuration. Temp folders stay per agent either way, and switching modes never merges state.
 
@@ -566,7 +571,7 @@ srt-agent group update NAME
 | `--settings PATH` | use another global config |
 | `--auto-venv`, `--no-auto-venv`, `--no-venv` | virtualenv handling for this launch |
 | `--no-pty-isolation` | attach the agent directly to this terminal |
-| `--unsafe` | `run` only: pass the agent's own permission-bypass flag — Claude `--allow-dangerously-skip-permissions` (bypass mode becomes available, not on at start) and project cross-session messaging, unless a messaging option or a configured `crossSessionMessaging` (even `"off"`) says otherwise, Codex `--dangerously-bypass-approvals-and-sandbox`, dsh `DSH_PERMISSION_MODE=danger-full-access` (only new dsh sessions: a resumed one keeps its preset; use `/permission` there); pi has no prompts, so nothing is added. Other agents need `agents.<name>.unsafeArgs` (flags) or `unsafeEnv` (variables) in the global config. srt's sandbox still applies |
+| `--unsafe` | `run` only: pass the agent's own permission-bypass flag — Claude `--allow-dangerously-skip-permissions` (bypass mode becomes available, not on at start) and project cross-session messaging, unless a messaging option or a configured `crossSessionMessaging` (even `"off"`) says otherwise, Codex `--dangerously-bypass-approvals-and-sandbox`, dsh `DSH_PERMISSION_MODE=danger-full-access` (only new dsh sessions: a resumed one keeps its preset; use `/permission` there), agy `--dangerously-skip-permissions`; pi has no prompts, so nothing is added. Other agents need `agents.<name>.unsafeArgs` (flags) or `unsafeEnv` (variables) in the global config. srt's sandbox still applies |
 | `--resume [ID]` | Claude only, before `--` |
 | `--cross-session-messaging off\|project\|global` | Claude only |
 

@@ -188,7 +188,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_unsafe_for_codex_pi_and_custom_agents(self):
         bindir = self.base / "bin"
-        for name in ("codex", "pi", "dsh", "mine"):
+        for name in ("codex", "pi", "dsh", "agy", "mine"):
             (bindir / name).write_text("#!/bin/sh\n")
             (bindir / name).chmod(0o755)
         command, _ = self.show_command(["run", "--show", "--unsafe", "codex"])
@@ -203,6 +203,13 @@ class LauncherTest(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.sa.main(["run", "--show", "dsh"])
         self.assertNotIn("DSH_PERMISSION_MODE", json.loads(out.getvalue())["environment"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "--unsafe", "agy", "--", "-c"])
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown["command"][-2:], ["--dangerously-skip-permissions", "-c"])
+        self.assertEqual(shown["environment"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        self.assertNotIn("--dangerously-skip-permissions", self.show_command(["run", "--show", "agy"])[0])
         command, _ = self.show_command(["run", "--show", "--unsafe", "pi"])
         self.assertFalse([part for part in command if "danger" in part])
         (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "agents": {"mine": {"binary": "mine"}}}))
@@ -216,6 +223,28 @@ class LauncherTest(unittest.TestCase):
             {"network": {}, "agents": {"mine": {"binary": "mine", "unsafeArgs": ["yolo"]}}}))
         with self.assertRaisesRegex(RuntimeError, "unsafeArgs must be"):
             self.show_command(["run", "--show", "mine"])
+
+    def test_custom_agy_with_another_binary_gets_no_builtin_defaults(self):
+        # agents.agy predates the built-in; pointing it at another program
+        # must not hand that program agy's key, Google hosts or bypass flag.
+        (self.base / "bin/other-cli").write_text("#!/bin/sh\n")
+        (self.base / "bin/other-cli").chmod(0o755)
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "agents": {"agy": {"binary": "other-cli"}}}))
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "synthetic", "AGY_X": "1"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.sa.main(["run", "--show", "agy"])
+            shown = json.loads(out.getvalue())
+            self.assertTrue(shown["command"][-1].endswith("/other-cli"))
+            for name in ("GEMINI_API_KEY", "AGY_X", "AGY_CLI_DISABLE_AUTO_UPDATE"):
+                self.assertNotIn(name, shown["environment"])
+            self.assertNotIn("cloudcode-pa.googleapis.com", json.dumps(shown))
+            with self.assertRaisesRegex(RuntimeError, "unsafeArgs"):
+                self.show_command(["run", "--show", "--unsafe", "agy"])
+        # Naming agy itself keeps the built-in defaults.
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "agents": {"agy": {"binary": "agy"}}}))
+        self.assertEqual(self.show_command(["run", "--show", "--unsafe", "agy"])[0][-1], "--dangerously-skip-permissions")
 
     def test_unsafe_is_for_run_only(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
