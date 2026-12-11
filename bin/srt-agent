@@ -6752,7 +6752,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
             temp_link / "run/cc-socks",
             canonical_temp_link / "run/cc-socks",
         )))
-        messaging["directory"] = str(temp_link / "run/cc-socks")
+        # The /private/tmp spelling: the sandbox may deny the /tmp symlink
+        # itself, and then nothing spelled through /tmp can be examined.
+        messaging["directory"] = str(canonical_temp_link / "run/cc-socks")
         messaging["registry"] = str(home / ".claude/sessions")
     elif scope == "global":
         global_root = global_messaging_root(create=not dry_run)
@@ -6762,7 +6764,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         canonical_link = global_link.parent.resolve() / global_link.name
         messaging_paths = list(dict.fromkeys(str(p) for p in (sockets, global_link / "sockets", canonical_link / "sockets")))
         messaging_filesystem_paths = [str(registry)] + messaging_paths
-        messaging["directory"] = str(global_link / "sockets")
+        messaging["directory"] = str(canonical_link / "sockets")
         messaging["registry"] = str(registry)
     if profile.get("messaging") and activate_messaging:
         activate_session_registry(project, home, scope)

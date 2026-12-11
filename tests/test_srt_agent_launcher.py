@@ -153,6 +153,17 @@ class LauncherTest(unittest.TestCase):
             self.sa.main(argv)
         return json.loads(out.getvalue())["cross_session_messaging"]["scope"]
 
+    def test_messaging_directory_avoids_the_tmp_symlink(self):
+        # The sandbox may deny /tmp itself (a symlink to /private/tmp), so
+        # Claude must get the socket directory spelled through /private/tmp.
+        for scope in ("project", "global"):
+            with self.subTest(scope=scope):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.sa.main(["run", "--show", "--cross-session-messaging", scope, "claude"])
+                directory = json.loads(out.getvalue())["cross_session_messaging"]["directory"]
+                self.assertTrue(directory.startswith(str(Path("/tmp").resolve()) + "/sa-"), directory)
+
     def test_unsafe_turns_on_project_messaging_for_claude(self):
         self.assertEqual(self.messaging_scope_for(["run", "--show", "claude"]), "off")
         self.assertEqual(self.messaging_scope_for(["run", "--show", "--unsafe", "claude"]), "project")
