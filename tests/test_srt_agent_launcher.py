@@ -527,6 +527,48 @@ class ApprovalPromptTest(unittest.TestCase):
                             flat({"notify": {"command": ["/a", "y", "x"]}}))
         self.assertEqual(flat({"passEnv": ["A", "B"]}), flat({"passEnv": ["B", "A"]}))
 
+    def generated_tool(self):
+        tool = self.base / "jdk/bin/java"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o755)
+        return tool
+
+    def create_group(self, *args):
+        out = io.StringIO()
+        environment = {k: v for k, v in os.environ.items() if k != "SANDBOX_RUNTIME"}
+        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, environment, clear=True):
+            self.sa.main(["--settings", str(self.config / "config.jsonc"), "group", *args])
+        return (self.config / "groups/tool/java.jsonc").read_text()
+
+    def test_group_create_adds_tool_folder_to_path(self):
+        tool = self.generated_tool()
+        text = self.create_group("create", "tool/java", "--tool", str(tool))
+        self.assertIn('"path": [' + json.dumps(str(tool.parent)) + "]", text)
+        self.assertNotIn("srt-agent:options", text)
+
+    def test_group_create_no_path_is_kept_by_update(self):
+        tool = self.generated_tool()
+        text = self.create_group("create", "tool/java", "--tool", str(tool), "--no-path")
+        self.assertNotIn('"path"', text)
+        self.assertIn("// srt-agent:options --no-path\n", text)
+        self.assertIn(" --tool " + str(tool) + " --no-path\n", text)
+        self.assertIn("// Not added to PATH (--no-path): " + str(tool.parent) + "\n", text)
+        self.assertEqual(self.sa.parse_jsonc(text.encode(), "group")["filesystem"]["allowRead"], [str(tool)])
+        text = self.create_group("update", "tool/java")
+        self.assertNotIn('"path"', text)
+        self.assertIn("// srt-agent:options --no-path\n", text)
+        text = self.create_group("create", "tool/java", "--tool", str(tool), "--no-path", "--force")
+        self.assertIn("// srt-agent:options --no-path\n", text)
+        self.assertNotIn("--force", text)
+
+    def test_group_update_refuses_unknown_saved_option(self):
+        tool = self.generated_tool()
+        text = self.create_group("create", "tool/java", "--tool", str(tool), "--no-path")
+        (self.config / "groups/tool/java.jsonc").write_text(text.replace("options --no-path", "options --bogus"))
+        with self.assertRaisesRegex(RuntimeError, "unknown option --bogus"):
+            self.create_group("update", "tool/java")
+
     def test_agent_group_and_template_changes_are_medium(self):
         # Same grants as agents.<name> in config.jsonc, so the same level.
         (self.config / "groups/agent").mkdir(parents=True)

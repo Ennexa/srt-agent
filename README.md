@@ -349,9 +349,21 @@ The generator inspects, and never runs, the program:
 - **Linked libraries:** `otool -L`, following `@rpath`, `@loader_path` and `@executable_path`. System libraries are skipped (already readable).
 - **Scripts:** the interpreter from the `#!` line, recursively (`composer` → PHP, `http` → Python).
 - **Package folders:** a global npm package's folder under `lib/node_modules` (never all of `lib/`); a Composer `vendor` folder (not its parent, which holds `auth.json`); a Python virtualenv (`uv tool`, `pipx`) as a whole; a self-contained Python (uv, python.org) with its standard library.
-- **`path`:** a tool found outside the standard `PATH` folders gets a `path` entry so it is found by name — note that everything in that folder becomes readable.
+- **`path`:** a tool found outside the standard `PATH` folders gets a `path` entry so it is found by name — note that everything in that folder becomes readable. `--no-path` leaves it out, for a tool reached another way, such as a server started by its full path, or a JDK reached through the `/usr/bin/java` stub, which runs the JDK `JAVA_HOME` names. Set `JAVA_HOME` in a group of your own that extends the generated one: `group update` rewrites the generated file and would drop it.
 
-The file's header records the command, each tool's location and anything unresolved. Existing files are never replaced without `update` or `--force`. What static inspection cannot see: files a tool opens only while running (config files, plugins); the sandbox log names them on first use.
+  ```sh
+  srt-agent group create tool/openjdk25 --tool /opt/homebrew/opt/openjdk@25/bin/java --no-path
+  ```
+
+  ```jsonc
+  // groups/lang/openjdk25.jsonc: yours, never regenerated
+  {
+    "extends": ["tool/openjdk25"],
+    "setEnv": {"JAVA_HOME": "/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home"},
+  }
+  ```
+
+The file's header records the command, each tool's location and anything unresolved; `group update` reads its `srt-agent:tools` and `srt-agent:options` lines, so it regenerates the group with the same tools and options (`--no-path`). Existing files are never replaced without `update` or `--force`, and either one discards hand edits: put additions in a group that extends the generated one. What static inspection cannot see: files a tool opens only while running (config files, plugins); the sandbox log names them on first use.
 
 ## The template home
 
@@ -557,7 +569,7 @@ srt-agent project init [-e|--extends a,b] | approve | revoke
 srt-agent project allow-host | deny-host [--session ID[,ID...]] HOST:PORT... # temporary
 srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # saved
 srt-agent project sessions
-srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--force]
+srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--no-path] [--force]
 srt-agent group update NAME
 ```
 
