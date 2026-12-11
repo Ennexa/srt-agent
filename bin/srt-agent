@@ -11,10 +11,12 @@ allowUnixSockets, allowMachLookup; filesystem: allowRead, denyRead,
 allowWrite, denyWrite). Any other key, at any level, is refused.
     global:  network, filesystem, crossSessionMessaging, passEnv, agents,
              autoVenv, toolsVenv, path, setEnv, groups, agentHome, baseSettings,
-             notify, networkApproval
-    group:   network, filesystem, remove, path, setEnv
-    agent:   network, filesystem, passEnv, setEnv, binary, homeEnv
-    project: network, filesystem, remove, extends, path, setEnv, agentHome
+             notify, networkApproval, mcpServers, lspServers
+    group:   network, filesystem, remove, path, setEnv, mcpServers, lspServers
+    agent:   network, filesystem, passEnv, setEnv, binary, homeEnv (custom
+             agents also mcp, lsp)
+    project: network, filesystem, remove, extends, path, setEnv, agentHome,
+             mcpServers, lspServers
 srt-agent does not read ~/.srt-settings.json unless you import it
 explicitly: "baseSettings": "~/.srt-settings.json" in the global config. Imported network/filesystem lists become inherited defaults
 for every agent (merged first; a project's approved "remove" can drop them);
@@ -169,6 +171,30 @@ network.allowedDomains, filesystem.allowRead, path, setEnv and extends
 config.jsonc wins on setEnv. Like that entry, it is part of the global
 settings: changing an agent group, or a group it extends, asks every
 project again. srt-agent group create agent/pi --tool pi generates one.
+MCP and LSP servers: "mcpServers" and "lspServers" in groups, the global
+config or the project file, written once and translated at every run:
+    "mcpServers": {"solidcraft-app": {"command": "sh", "args": ["-c", "..."]}},
+    "lspServers": {"rust-analyzer": {"command": "rust-analyzer",
+                                     "extensionToLanguage": {".rs": "rust"}}}
+An MCP entry has command, args, env, cwd (not for Claude), or url with
+bearerTokenEnvVar, and optional "agents": [...]. Values are literal (only
+a leading ~/ and {cache} expand); what an agent would reinterpret (${ for
+Claude; ${ or a leading ! in a pi env value) is refused for it. Later
+layers replace a same-name entry whole (- and _ count as the same name);
+"remove": {"mcpServers": ["name"]} drops an inherited one. Claude gets
+--mcp-config=<file> and --plugin-dir <folder>, Codex -c mcp_servers.*
+overrides, pi a session-only extension with -e; files go in a fresh
+~/.local/state/srt-agent/launch/<project>/<agent>/<random>/, write-denied
+in every policy like the rest of that folder (each session may read its
+own). A server the agent already has under that
+name wins: checked at launch (Claude: .claude.json and .mcp.json, not
+plugin or managed servers; Codex: codex mcp list --json in the -C folder,
+10 s at most; pi: its own precedence), and skipped with a notice. An entry
+an agent can't load is skipped with a notice, or is an error when "agents"
+names that agent. pi gets no -e with --no-mcp, -ne/--no-extensions, or a
+bare first argument after any --agent-dir <dir> (it may be a pi command
+such as pi mcp list). They run inside the sandbox
+and grant nothing; approval shows each new or changed one as MEDIUM.
 A group may itself "extends": ["other", ...]: those come first, in order,
 then the group's own entries; a group reached through several paths is
 applied once, where it first appears; cycles and unknown names are
@@ -501,6 +527,9 @@ AGENTS = {
         "messaging": True,
         "resumeShorthand": True,
         "prependArgs": [],
+        # mcpServers: a --mcp-config=<file>; lspServers: a --plugin-dir plugin.
+        "mcp": "claude",
+        "lsp": "claude-plugin",
     },
     "codex": {
         "binary": "codex",
@@ -511,6 +540,7 @@ AGENTS = {
         # Current Codex can use a host-wide daemon. Keep this session's TUI and
         # model execution under srt instead of handing it to that host daemon.
         "prependArgs": ["--no-daemon"],
+        "mcp": "codex",  # -c overrides; Codex has no LSP support
     },
     # pi (pi.dev) has no sandbox of its own. Its provider is user-selected,
     # so no API domain is assumed: add one under agents.pi.network.allowedDomains.
@@ -521,6 +551,7 @@ AGENTS = {
         "passEnv": ["PI_*"],
         "setEnv": {},
         "prependArgs": [],
+        "mcp": "pi-extension",  # a session-only extension (-e); pi has no LSP support
     },
     # DeepSeek Harness (@deepseek-ai/dsh). Telemetry goes to a separate
     # collector host that is deliberately not allowed; also switch it off.
@@ -1370,6 +1401,9 @@ def approval_summary(base_policy, grants):
                            # effective, as prepare() picks it
                            "agentHome": grants.get("agentHome") or base_policy["launcher_options"].get("agentHome")
                            or "isolated"}
+    # mcpServers/lspServers as merged, only when there are any, so records
+    # without them compare as empty.
+    summary.update(server_summary(base_policy, grants))
     return summary
 
 
@@ -1617,6 +1651,7 @@ def approval_changes(project, previous, data, grants, base_policy, project_ok=Fa
                             "note": ("this project's agents share one home: each can read the others' credentials "
                                      "and sessions" if shared else "tightens"),
                             "source": None if grants.get("agentHome") else "global config"})
+        changes += server_changes(old, new, base_policy, grants)
         if set(extends) == set(old_extends) and extends != old_extends:
             changes.append({"level": "low", "sign": "~", "text": "group order: " + json.dumps(old_extends) + " → "
                             + json.dumps(extends), "note": "later groups win on setEnv", "source": None})
@@ -1637,11 +1672,12 @@ def approval_changes(project, previous, data, grants, base_policy, project_ok=Fa
         old_only = {k: v for k, v in old_project.items() if not k.startswith("(")}
         # Their effects are listed above: removals as the entries they drop.
         changes += settings_changes(old_only, project_only, SUMMARIZED_SETTINGS + tuple(SWITCHES)
-                                    + ("path", "setEnv", "agentHome", "remove"), level_for)
+                                    + ("path", "setEnv", "agentHome", "remove") + SERVER_KINDS, level_for)
         if isinstance(previous.get("base_configuration"), dict):
             # agentHome: listed above as the effective mode.
             for change in settings_changes(previous["base_configuration"], base_policy["configuration"],
-                                           ("network", "filesystem", "allowPty", "agentHome") + tuple(SWITCHES),
+                                           ("network", "filesystem", "allowPty", "agentHome") + tuple(SWITCHES)
+                                           + SERVER_KINDS,
                                            level_for):
                 change["source"] = "global config"
                 changes.append(change)
@@ -1810,6 +1846,7 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
     # its approval record.
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project approvals must be managed outside a running sandbox")
+    check_server_targets(project, base_policy, grants)  # before any prompt
     if commit is None:
         # The common case, an approved launch, takes no lock: concurrent
         # launches of one project must not fail each other. The token names
@@ -2355,10 +2392,16 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
     if turned_on:
         fail(str(path) + ": " + ", ".join(turned_on) + " can be turned on only in the global config or a group, "
              "not in a project file")
+    for kind in SERVER_KINDS:
+        if kind in flat.get("srtAgent", {}):
+            validate_servers(kind, flat["srtAgent"][kind], str(path))
     effective = flat
     group_names = []
     group_domains = []
     group_files_used = {}
+    # mcpServers/lspServers per layer, in order, credited to it: merged with
+    # the global config's by merge_servers (map semantics, not lists).
+    servers = []
     if "extends" in flat:
         # Global groups first, in the order listed, then this file last.
         extends = flat["extends"]
@@ -2380,6 +2423,10 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
             group.pop("extends", None)
             layers.append(group)
             group_names.append(reference)
+            layer = server_layer(group, "via group " + reference, group_sources[reference][0]["path"]
+                                 if reference in group_sources else "groups." + reference + " in " + str(base_settings))
+            if layer:
+                servers.append(layer)
         own = {key: value for key, value in flat.items() if key != "extends"}
         effective = merge_layers(layers + [own])
     if "filesystem" not in effective:
@@ -2388,7 +2435,13 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
     allowed = REMOVABLE_LISTS["filesystem"]
     if not isinstance(filesystem, dict) or set(filesystem) - set(allowed):
         fail("Project filesystem overrides support allowRead, allowWrite, denyRead and denyWrite only")
-    permissions = {"remove": validate_removals(effective.get("remove", {}))}
+    own_servers = server_layer(flat, None, str(path))
+    if own_servers:
+        servers.append(own_servers)
+    permissions = {"remove": split_server_removals(validate_removals(effective.get("remove", {})))[0]}
+    if servers:
+        # Recorded only when used, so existing approvals stay valid.
+        permissions["servers"] = servers
     network = effective.get("network", {})
     if not isinstance(network, dict):
         fail("Project network must be an object")
@@ -3831,9 +3884,9 @@ def validate_set_env(values, label):
 
 
 GLOBAL_LAUNCHER_KEYS = ("crossSessionMessaging", "passEnv", "agents", "autoVenv", "toolsVenv", "path", "setEnv",
-                        "groups", "agentHome", "baseSettings", "notify", "networkApproval")
-GROUP_LAUNCHER_KEYS = ("path", "setEnv")
-PROJECT_LAUNCHER_KEYS = ("path", "setEnv", "agentHome")
+                        "groups", "agentHome", "baseSettings", "notify", "networkApproval", "mcpServers", "lspServers")
+GROUP_LAUNCHER_KEYS = ("path", "setEnv", "mcpServers", "lspServers")
+PROJECT_LAUNCHER_KEYS = ("path", "setEnv", "agentHome", "mcpServers", "lspServers")
 # srt's on/off settings. Any layer may set them (imported srt file, global
 # config, groups, project), later layers winning; anything that loosens
 # security is named in its own approval prompt. allowPty must stay true:
@@ -3920,7 +3973,7 @@ def validate_group(group, label):
     # Same shape as a project override, plus network.allowedDomains: groups
     # live in the global settings, which you alone write and approve.
     if not isinstance(group, dict) or set(group) - {"filesystem", "network", "remove", "srtAgent", "extends", "switches"}:
-        fail(label + " supports filesystem, network, remove, extends, path and setEnv only")
+        fail(label + " supports filesystem, network, remove, extends, path, setEnv, mcpServers and lspServers only")
     extends = group.get("extends", [])
     if not isinstance(extends, list) or any(not isinstance(e, str) or not GROUP_NAME.fullmatch(e) for e in extends):
         fail(label + '.extends must be an array of group names like "php-common"')
@@ -3943,6 +3996,9 @@ def validate_group(group, label):
     launcher = group.get("srtAgent", {})
     validate_path_entries(launcher.get("path", []), label + ".path")
     validate_set_env(launcher.get("setEnv", {}), label + ".setEnv")
+    for kind in SERVER_KINDS:
+        if kind in launcher:
+            validate_servers(kind, launcher[kind], label)
     return group
 
 
@@ -4313,7 +4369,7 @@ def merge_layers(layers):
             for name, entries in layer.get(section, {}).items():
                 target = merged.setdefault(section, {}).setdefault(name, [])
                 target.extend(e for e in entries if e not in target)
-        for section, lists in layer.get("remove", {}).items():
+        for section, lists in split_server_removals(layer.get("remove", {}))[0].items():
             for name, entries in lists.items():
                 target = merged.setdefault("remove", {}).setdefault(section, {}).setdefault(name, [])
                 target.extend(e for e in entries if e not in target)
@@ -4328,6 +4384,997 @@ def merge_layers(layers):
             if "agentHome" in launcher:
                 target["agentHome"] = launcher["agentHome"]
     return merged
+
+
+# MCP and LSP servers. Groups, the global config and the project file may
+# declare them once, in an agent-neutral form; each launch translates them
+# for the agent being started. Nothing is written to an agent's own
+# configuration: Claude and pi get files in a fresh, write-denied launch dir,
+# Codex gets -c overrides. The servers run inside the sandbox, as children
+# of the agent, and this feature grants nothing: a group still has to grant
+# their files, domains and sockets.
+SERVER_KINDS = ("mcpServers", "lspServers")
+SERVER_SINGULAR = {"mcpServers": "mcpServer", "lspServers": "lspServer"}
+SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+\Z")
+MCP_SERVER_KEYS = ("command", "args", "env", "cwd", "url", "bearerTokenEnvVar", "agents")
+LSP_SERVER_KEYS = ("command", "args", "env", "extensionToLanguage", "agents")
+SERVER_URL = re.compile(r"https?://[^\s\x00-\x1f\x7f]+\Z")
+FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9_+.-]+\Z")
+# The adapters an agent can name ("mcp"/"lsp" in AGENTS or agents.<name>).
+MCP_STYLES = ("claude", "codex", "pi-extension")
+LSP_STYLES = ("claude-plugin",)
+# Launch dirs: ~/.local/state/srt-agent/launch/<project key>/<agent>/<random>/,
+# in srt-agent's state folder, which every policy write-denies (approvals,
+# policies), whatever the project grants: denyWrite beats allowWrite, even a
+# whole-home write grant under --allow-home. So no session, started earlier
+# or later, can change another's files; each launch may read its own dir.
+LAUNCH_DIRS = "launch"
+
+
+def launch_root(project, agent, create=False):
+    # (the state folder, the launch root relative to it) for one agent.
+    return approval_directory(create=create).parent, Path(LAUNCH_DIRS) / project_key(project) / agent
+LAUNCH_DIR_NAME = re.compile(r"[0-9a-f]{24}\Z")
+LAUNCH_DIR_PLACEHOLDER = "<launch dir created at launch>"
+CODEX_PROBE_TIMEOUT = 10  # seconds
+# .claude.json keeps per-project history, so it can be large; past this it
+# counts as unreadable and no managed servers are passed (Q12).
+AGENT_CONFIG_LIMIT = 32 * 1024 * 1024
+# pi options that turn its MCP support off (--no-extensions disables the
+# built-in MCP support too). Recognised wherever they appear before --,
+# without modelling which other pi options take values: a false match
+# only skips the servers with a notice, it never changes what pi parses.
+PI_MCP_OFF = ("--no-mcp", "--no-extensions", "-ne")
+# The session-only extension that registers pi's managed servers. Fixed
+# text: it reads pi-mcp.json from its own folder, so a /reload reads this
+# launch's data and never another's.
+PI_EXTENSION = r'''// Written by srt-agent for one launch. Registers the MCP servers listed in
+// pi-mcp.json, next to this file, for this pi session only: nothing is saved
+// to pi's configuration, and a server of the same name in pi's own mcp.json
+// takes precedence.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export default function (pi) {
+  const file = join(dirname(fileURLToPath(import.meta.url)), "pi-mcp.json");
+  const failures = [];
+  const reason = (error) => (error && error.message ? error.message : String(error));
+  let servers = {};
+  try {
+    servers = JSON.parse(readFileSync(file, "utf8")).mcpServers || {};
+  } catch (error) {
+    failures.push("cannot read " + file + ": " + reason(error));
+  }
+  for (const [name, config] of Object.entries(servers)) {
+    try {
+      pi.registerMcpServer(name, config);
+    } catch (error) {
+      failures.push("mcpServers " + JSON.stringify(name) + " not registered: " + reason(error));
+    }
+  }
+  if (failures.length > 0) {
+    for (const line of failures) console.error("srt-agent: " + line);
+    pi.on("session_start", async (_event, ctx) => {
+      for (const line of failures) ctx.ui.notify("srt-agent: " + line, "error");
+    });
+  }
+}
+'''
+
+
+def canonical_server(name):
+    # pi's rule, the strictest: names differing only in - and _ are one name.
+    return name.replace("-", "_")
+
+
+def server_text(value, where, empty=False):
+    if not isinstance(value, str) or (not value and not empty) or "\0" in value:
+        fail(where + " must be a" + ("" if empty else " nonempty") + " string without NUL")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        fail(where + " is not valid Unicode")
+    if uses_cache(value) and ".." in Path(value[len(CACHE_PLACEHOLDER):].lstrip("/")).parts:
+        fail(where + ": {cache} values must stay inside the cache folder")
+    return value
+
+
+def validate_server_names(names, where):
+    if not isinstance(names, list) or any(not isinstance(n, str) or not SERVER_NAME.match(n) for n in names):
+        fail(where + " must be an array of server names (letters, digits, - and _)")
+    seen = set()
+    for name in names:
+        if canonical_server(name) in seen:
+            fail(where + " names " + json.dumps(name, ensure_ascii=True) + " twice (- and _ count as the same)")
+        seen.add(canonical_server(name))
+    return list(names)
+
+
+def validate_servers(kind, value, label):
+    # One layer's mcpServers or lspServers: {name: entry}. Values are
+    # literal; only a leading ~/ or {cache} is expanded, at launch.
+    if not isinstance(value, dict):
+        fail(label + ": " + kind + " must be an object of name: server")
+    seen = {}
+    keys = MCP_SERVER_KEYS if kind == "mcpServers" else LSP_SERVER_KEYS
+    for name, entry in value.items():
+        if not SERVER_NAME.match(name):
+            fail(label + ": " + kind + " name " + json.dumps(name, ensure_ascii=True)
+                 + " may use only letters, digits, - and _")
+        canonical = canonical_server(name)
+        if canonical in seen:
+            fail(label + ": " + kind + " " + json.dumps(seen[canonical], ensure_ascii=True) + " and "
+                 + json.dumps(name, ensure_ascii=True) + " are the same name (- and _ count as the same)")
+        seen[canonical] = name
+        where = label + ": " + kind + " " + json.dumps(name, ensure_ascii=True)
+        if not isinstance(entry, dict):
+            fail(where + " must be an object")
+        unknown = sorted(set(entry) - set(keys))
+        if unknown:
+            fail(where + " does not support " + ", ".join(unknown) + ". Supported: " + ", ".join(keys))
+        if kind == "mcpServers":
+            if ("command" in entry) == ("url" in entry):
+                fail(where + " needs exactly one of command (a stdio server) or url (an HTTP server)")
+            if "url" in entry:
+                for key in ("args", "env", "cwd"):
+                    if key in entry:
+                        fail(where + "." + key + " is for command servers, not url servers")
+                if not isinstance(entry["url"], str) or not SERVER_URL.match(entry["url"]):
+                    fail(where + ".url must be an http:// or https:// URL without spaces")
+                server_text(entry["url"], where + ".url")
+            if "bearerTokenEnvVar" in entry:
+                if "url" not in entry:
+                    fail(where + ".bearerTokenEnvVar is for url servers")
+                variable = entry["bearerTokenEnvVar"]
+                if not isinstance(variable, str) or not ENV_NAME.match(variable) or not env_allowed(variable):
+                    fail(where + ".bearerTokenEnvVar must name a variable the launcher can pass (not "
+                         + "launcher-managed, such as SRT_*, XDG_*, DYLD_*, PYTHON*): " + json.dumps(variable))
+        else:
+            if "command" not in entry:
+                fail(where + " needs command")
+            languages = entry.get("extensionToLanguage")
+            if not isinstance(languages, dict) or not languages:
+                fail(where + '.extensionToLanguage is required: an object like {".rs": "rust"}')
+            for extension, language in languages.items():
+                if not FILE_EXTENSION.match(extension):
+                    fail(where + ".extensionToLanguage keys must be file extensions like \".rs\": "
+                         + json.dumps(extension, ensure_ascii=True))
+                server_text(language, where + ".extensionToLanguage." + extension)
+        if "command" in entry:
+            server_text(entry["command"], where + ".command")
+        if "args" in entry:
+            if not isinstance(entry["args"], list):
+                fail(where + ".args must be an array of strings")
+            for index, item in enumerate(entry["args"]):
+                server_text(item, where + ".args[" + str(index) + "]", empty=True)
+        if "env" in entry:
+            if not isinstance(entry["env"], dict):
+                fail(where + ".env must be an object of NAME: string")
+            for variable, item in entry["env"].items():
+                if not ENV_NAME.match(variable):
+                    fail(where + ".env must map variable names to strings: " + json.dumps(variable, ensure_ascii=True))
+                server_text(item, where + ".env." + variable, empty=True)
+        if "cwd" in entry:
+            server_text(entry["cwd"], where + ".cwd")
+        if "agents" in entry:
+            agents = entry["agents"]
+            if not isinstance(agents, list) or not agents or any(
+                    not isinstance(a, str) or not AGENT_NAME.match(a) for a in agents):
+                fail(where + ".agents must be a nonempty array of agent names")
+            if len({AGENT_ALIASES.get(a, a) for a in agents}) != len(agents):
+                fail(where + ".agents names an agent twice")
+    return copy.deepcopy(value)
+
+
+def split_server_removals(removals):
+    # (list removals, {kind: names}): remove.mcpServers/lspServers drop
+    # inherited servers (map semantics); the rest drops exact global entries.
+    if not isinstance(removals, dict):
+        return removals, {}
+    lists = {k: v for k, v in removals.items() if k not in SERVER_KINDS}
+    return lists, {k: v for k, v in removals.items() if k in SERVER_KINDS and v}
+
+
+def server_layer(internal, source, label):
+    # The servers and server removals one layer holds, or None.
+    launcher = internal.get("srtAgent", {})
+    removals = split_server_removals(internal.get("remove", {}))[1]
+    layer = {"source": source, "label": label}
+    for kind in SERVER_KINDS:
+        if launcher.get(kind):
+            layer[kind] = launcher[kind]
+    if removals:
+        layer["remove"] = removals
+    return layer if len(layer) > 2 else None
+
+
+def server_layers(base_policy, grants):
+    # Global, then the groups in extends order, then the project.
+    options = base_policy["launcher_options"]
+    first = {kind: options[kind] for kind in SERVER_KINDS if options.get(kind)}
+    layers = [dict(source="global config", label=base_policy["path"], **first)] if first else []
+    return layers + list(grants.get("servers", []))
+
+
+def merge_servers(base_policy, grants):
+    # ({kind: {canonical: {name, source, config}}}, {kind: {canonical: who
+    # removed it}}). A later entry with the same canonical name replaces the
+    # earlier one whole; a layer's remove drops inherited names before its
+    # own entries apply. Removing a name nothing defined is an error.
+    known = set(AGENTS) | set(base_policy["launcher_options"].get("agents", {}))
+    merged = {kind: {} for kind in SERVER_KINDS}
+    removed = {kind: {} for kind in SERVER_KINDS}
+    for layer in server_layers(base_policy, grants):
+        for kind in SERVER_KINDS:
+            for name in layer.get("remove", {}).get(kind, []):
+                canonical = canonical_server(name)
+                if canonical not in merged[kind]:
+                    fail(layer["label"] + ": remove." + kind + " names " + json.dumps(name, ensure_ascii=True)
+                         + ", which no earlier layer (the global config or an extended group) defines")
+                del merged[kind][canonical]
+                removed[kind][canonical] = "project remove" if layer["source"] is None \
+                    else "remove " + layer["source"]
+            for name, config in layer.get(kind, {}).items():
+                for agent in config.get("agents", []):
+                    if AGENT_ALIASES.get(agent, agent) not in known:
+                        fail(layer["label"] + ": " + kind + " " + json.dumps(name, ensure_ascii=True)
+                             + ".agents names unknown agent " + json.dumps(agent, ensure_ascii=True)
+                             + "; built-ins are " + ", ".join(sorted(AGENTS)) + " (define others under agents)")
+                canonical = canonical_server(name)
+                merged[kind].pop(canonical, None)  # replaced whole, and listed where it now comes from
+                merged[kind][canonical] = {"name": name, "source": layer["source"], "config": config}
+                removed[kind].pop(canonical, None)
+    return merged, removed
+
+
+def resolve_server(config, project):
+    # The values the agent receives: a leading ~/ is your account home,
+    # {cache} this project's cache folder; nothing else is expanded.
+    resolved = copy.deepcopy(config)
+    for key in ("command", "cwd"):
+        if key in resolved:
+            resolved[key] = expand_env_value(resolved[key], project)
+    if "args" in resolved:
+        resolved["args"] = [expand_env_value(item, project) for item in resolved["args"]]
+    if "env" in resolved:
+        resolved["env"] = {name: expand_env_value(item, project) for name, item in resolved["env"].items()}
+    return resolved
+
+
+def server_targets(config):
+    # The agents an entry names (canonical), or None: every agent.
+    return None if "agents" not in config else [AGENT_ALIASES.get(a, a) for a in config["agents"]]
+
+
+def adapter_problem(kind, config, agent, style):
+    # Why this agent's adapter cannot load the (resolved) entry, or None.
+    # An agent reinterprets some syntax itself, so a value it would change
+    # is refused rather than escaped.
+    if style is None:
+        return agent + " has no " + ("MCP" if kind == "mcpServers" else "LSP") + " support in srt-agent"
+    if style in ("claude", "claude-plugin"):
+        if "cwd" in config:
+            return agent + " does not support cwd for MCP servers"
+        fields = [("command", config.get("command")), ("url", config.get("url")), ("cwd", config.get("cwd"))]
+        fields += [("args[" + str(i) + "]", item) for i, item in enumerate(config.get("args", []))]
+        fields += [("env." + name, item) for name, item in config.get("env", {}).items()]
+        for field, item in fields:
+            if isinstance(item, str) and "${" in item:
+                return agent + " would expand ${ in " + field
+    elif style == "pi-extension":
+        # args reach the server literally (F21b); env values are expanded
+        # and a leading ! is run (F21c).
+        for name, item in config.get("env", {}).items():
+            if "${" in item:
+                return agent + " would expand ${ in env." + name
+            if item.startswith("!"):
+                return agent + " would run env." + name + " as a command (it starts with !)"
+    return None
+
+
+def agent_server_styles(agent, custom):
+    profile = agent_profile(agent, custom)
+    return {"mcpServers": profile.get("mcp"), "lspServers": profile.get("lsp")}
+
+
+def check_server_targets(project, base_policy, grants):
+    # At approval and at launch: an entry whose agents names an agent that
+    # cannot load it is a configuration error, so a project never approves
+    # a setup its own agents can't load. Judged on the values the launch
+    # uses, with ~/ and {cache} expanded.
+    merged, _ = merge_servers(base_policy, grants)
+    custom = base_policy["launcher_options"].get("agents", {})
+    for kind in SERVER_KINDS:
+        for item in merged[kind].values():
+            resolved = resolve_server(item["config"], project)
+            for agent in server_targets(item["config"]) or []:
+                problem = adapter_problem(kind, resolved, agent, agent_server_styles(agent, custom)[kind])
+                if problem:
+                    fail(server_error(kind, item, agent, problem))
+    return merged
+
+def server_error(kind, item, agent, problem):
+    where = (item["source"] or "the project file")
+    return (kind + " " + json.dumps(item["name"], ensure_ascii=True) + " (" + where + ") names " + agent
+            + " in agents, but " + problem + ". Fix the entry or drop " + agent + " from its agents")
+
+
+def server_plan(project, base_policy, grants, agent):
+    # What this launch passes to the agent before collision checks: the
+    # entries its adapters can load, and a notice for each targeted entry
+    # they cannot (an error instead when agents names this agent).
+    merged, _ = merge_servers(base_policy, grants)
+    styles = agent_server_styles(agent, base_policy["launcher_options"].get("agents", {}))
+    plan = {"agent": agent, "styles": styles, "load": {kind: [] for kind in SERVER_KINDS}, "notices": []}
+    for kind in SERVER_KINDS:
+        for canonical, item in merged[kind].items():
+            targets = server_targets(item["config"])
+            if targets is not None and agent not in targets:
+                continue
+            resolved = resolve_server(item["config"], project)
+            problem = adapter_problem(kind, resolved, agent, styles[kind])
+            if problem and targets is not None:
+                fail(server_error(kind, item, agent, problem))
+            if problem:
+                plan["notices"].append(kind + " " + json.dumps(item["name"], ensure_ascii=True) + " skipped for "
+                                       + agent + ": " + problem)
+                continue
+            plan["load"][kind].append({"name": item["name"], "canonical": canonical, "config": resolved,
+                                       "explicit": targets is not None, "source": item["source"]})
+    return plan
+
+
+def plan_needs_files(plan):
+    return bool(plan["load"]["lspServers"] or (plan["load"]["mcpServers"] and plan["styles"]["mcpServers"]
+                                                != "codex"))
+
+
+def shown_word(value):
+    # For the prompt: plain words bare, anything else JSON-escaped. A bare
+    # word never holds "=", so it can't be mistaken for a key= label.
+    return value if re.fullmatch(r"[A-Za-z0-9_@%+:,./-]+", value) else json.dumps(value, ensure_ascii=True)
+
+def describe_server(config):
+    # One line, unambiguous: the command and its arguments as words, then
+    # every other field as key=<JSON>.
+    if "url" in config:
+        parts = ["url=" + json.dumps(config["url"], ensure_ascii=True)]
+    else:
+        parts = [shown_word(config["command"])] + [shown_word(a) for a in config.get("args", [])]
+    for key in ("env", "cwd", "bearerTokenEnvVar", "extensionToLanguage", "agents"):
+        if key in config:
+            parts.append(key + "=" + json.dumps(config[key], sort_keys=True, ensure_ascii=True))
+    return " ".join(parts)
+
+def server_summary(base_policy, grants):
+    # For the approval record: the merged entries as declared, by canonical
+    # name. Where an entry comes from is not part of its meaning.
+    merged, _ = merge_servers(base_policy, grants)
+    return {kind: {canonical: dict(item["config"], name=item["name"]) for canonical, item in merged[kind].items()}
+            for kind in SERVER_KINDS if merged[kind]}
+
+
+def server_changes(old, new, base_policy, grants):
+    # Prompt lines: a new or changed server is MEDIUM (it is code the agent
+    # starts), a removal low; credited to the layer that defines it.
+    merged, removed = merge_servers(base_policy, grants)
+    changes = []
+    for kind in SERVER_KINDS:
+        before = old.get(kind) if isinstance(old.get(kind), dict) else {}
+        after = new.get(kind, {})
+        label = SERVER_SINGULAR[kind] + " "
+        for canonical, entry in after.items():
+            config = {k: v for k, v in entry.items() if k != "name"}
+            text = label + json.dumps(entry["name"], ensure_ascii=True) + ": "
+            if canonical not in before:
+                sign = "+"
+                text += describe_server(config)
+            elif before[canonical] != entry:
+                previous = before[canonical] if isinstance(before[canonical], dict) else {}
+                sign = "~"
+                old_name = previous.get("name", entry["name"])
+                if old_name != entry["name"]:  # same canonical name, new spelling
+                    text = label + json.dumps(old_name, ensure_ascii=True) + " → " \
+                        + json.dumps(entry["name"], ensure_ascii=True) + ": "
+                old_config = {k: v for k, v in previous.items() if k != "name"}
+                text += (describe_server(old_config) if "command" in old_config or "url" in old_config
+                         else json.dumps(old_config, sort_keys=True, ensure_ascii=True)) + " → " + describe_server(config)
+            else:
+                continue
+            changes.append({"level": "medium", "sign": sign, "text": text,
+                            "note": "started by the agent inside the sandbox", "source": merged[kind][canonical]["source"]})
+        for canonical, entry in before.items():
+            if canonical in after:
+                continue
+            name = entry.get("name", canonical) if isinstance(entry, dict) else canonical
+            changes.append({"level": "low", "sign": "-", "text": label + json.dumps(name, ensure_ascii=True),
+                            "note": None, "source": removed[kind].get(canonical)})
+    return changes
+
+
+def server_show(project, base_policy, grants, agent):
+    # --show: every merged entry, which agents get it, and how this agent
+    # would receive it. Collisions need the agent home: checked at launch.
+    merged, _ = merge_servers(base_policy, grants)
+    custom = base_policy["launcher_options"].get("agents", {})
+    agents = sorted(set(AGENTS) | set(custom))
+    shown = {kind: [] for kind in SERVER_KINDS}
+    for kind in SERVER_KINDS:
+        for item in merged[kind].values():
+            targets = server_targets(item["config"])
+            resolved = resolve_server(item["config"], project)
+            verdicts = {}
+            for name in agents:
+                if targets is not None and name not in targets:
+                    verdicts[name] = "not targeted"
+                    continue
+                problem = adapter_problem(kind, resolved, name, agent_server_styles(name, custom)[kind])
+                verdicts[name] = ("error: " if targets is not None else "skipped: ") + problem if problem else "passed"
+            entry = {"name": item["name"], "source": item["source"] or "project", "definition": item["config"],
+                     "agents": verdicts}
+            if verdicts.get(agent) == "passed":
+                style = agent_server_styles(agent, custom)[kind]
+                entry["translation"] = translate_server(kind, style, item["name"], resolved)
+                entry["collisions"] = "checked at launch"
+            shown[kind].append(entry)
+    return shown
+
+
+def translate_server(kind, style, name, config):
+    # One entry as the agent receives it.
+    if style == "codex":
+        return codex_flags([{"name": name, "config": config}])
+    if kind == "lspServers":
+        entry = {"command": config["command"]}
+        for key in ("args", "env"):
+            if key in config:
+                entry[key] = config[key]
+        entry["extensionToLanguage"] = config["extensionToLanguage"]
+        return entry
+    if "url" in config:
+        entry = ({"type": "http"} if style == "claude" else {})
+        entry["url"] = config["url"]
+        if "bearerTokenEnvVar" in config:
+            entry["headers"] = {"Authorization": "Bearer ${" + config["bearerTokenEnvVar"] + "}"}
+        return entry
+    return {key: config[key] for key in ("command", "args", "env", "cwd") if key in config}
+
+
+def toml_string(value):
+    # A TOML basic string, ASCII only: every quote, backslash, control and
+    # non-ASCII character escaped, so Codex parses exactly this value.
+    out = ['"']
+    for char in value:
+        code = ord(char)
+        if char == '"':
+            out.append('\\"')
+        elif char == "\\":
+            out.append("\\\\")
+        elif char in "\b\t\n\f\r":
+            out.append({"\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}[char])
+        elif code < 0x20 or code >= 0x7f:
+            out.append("\\u%04X" % code if code <= 0xFFFF else "\\U%08X" % code)
+        else:
+            out.append(char)
+    return "".join(out) + '"'
+
+
+def codex_flags(entries):
+    # -c mcp_servers.<name>.<key>=<TOML value>, one per field. Passed only
+    # under names Codex does not already have, so field-by-field merging
+    # (F12) builds exactly the declared entry.
+    flags = []
+    for item in entries:
+        config, base = item["config"], "mcp_servers." + item["name"] + "."
+        for key, field in (("command", "command"), ("url", "url"), ("cwd", "cwd"),
+                           ("bearerTokenEnvVar", "bearer_token_env_var")):
+            if key in config:
+                flags += ["-c", base + field + "=" + toml_string(config[key])]
+        if "args" in config:
+            flags += ["-c", base + "args=[" + ", ".join(toml_string(a) for a in config["args"]) + "]"]
+        if "env" in config:
+            flags += ["-c", base + "env={" + ", ".join(name + " = " + toml_string(value)
+                                                      for name, value in config["env"].items()) + "}"]
+    return flags
+
+
+def codex_config_args(args):
+    # The forwarded arguments that change which configuration Codex loads,
+    # in their original order (F16): -c/--config, -p/--profile,
+    # --enable/--disable and -C/--cd, wherever they appear before --. No
+    # table of Codex's other options: a stray match only changes what the
+    # probe lists, and a failing probe passes no managed servers.
+    takes_value = ("-c", "--config", "-p", "--profile", "--enable", "--disable", "-C", "--cd")
+    attached = ("--config=", "--profile=", "--enable=", "--disable=", "--cd=")
+    found, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg in takes_value:
+            found += args[index:index + 2]
+            index += 2
+            continue
+        if arg.startswith(attached) or (arg[:2] in ("-c", "-p", "-C") and len(arg) > 2 and arg[1] != "-"):
+            found.append(arg)
+        index += 1
+    return found
+
+
+def codex_probe_arguments(config_args, base):
+    # (arguments, folder) for the probe. The session works in the folder
+    # the last forwarded -C/--cd names, relative to where the agent starts
+    # (base). The probe runs in that folder, and gets every -C/--cd as an
+    # absolute path, so it finds the project configuration the session
+    # finds whether Codex locates it from -C or from its own working folder
+    # (Q17: with -C alone, codex mcp list missed a trusted nested folder's
+    # servers). Resolved once, against base, never against the new folder.
+    def absolute(value):
+        path = Path(os.path.expanduser(value))
+        return str(path if path.is_absolute() else Path(base) / path)
+    arguments, folder, index = [], None, 0
+    while index < len(config_args):
+        arg = config_args[index]
+        if arg in ("-C", "--cd") and index + 1 < len(config_args):
+            folder = absolute(config_args[index + 1])
+            arguments += [arg, folder]
+            index += 2
+            continue
+        if arg.startswith("--cd="):
+            folder = absolute(arg[len("--cd="):])
+            arg = "--cd=" + folder
+        elif arg.startswith("-C") and len(arg) > 2:
+            folder = absolute(arg[2:])
+            arg = "-C" + folder
+        arguments.append(arg)
+        index += 1
+    cwd = Path(folder) if folder and Path(folder).is_dir() else Path(base)
+    return arguments, cwd
+
+def parse_codex_list(text):
+    # The names `codex mcp list --json` reports, or None if the output is
+    # not what it should be: then no managed server is passed.
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # deep nesting raises RecursionError
+        return None
+    if isinstance(data, dict):
+        for key in ("servers", "mcpServers", "mcp_servers"):
+            if key in data:
+                data = data[key]
+                break
+    if isinstance(data, dict):
+        return list(data) if all(isinstance(k, str) for k in data) else None
+    if isinstance(data, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in data):
+        return [e["name"] for e in data]
+    return None
+
+
+def run_codex_probe(command, env, cwd, timeout=CODEX_PROBE_TIMEOUT):
+    # (names or None, problem or None, seconds). Runs inside the sandbox,
+    # through the same entry point as the session, with no terminal.
+    started = time.monotonic()
+    probe_env = {k: v for k, v in env.items() if k != "SRT_AGENT_PTY"}
+    try:
+        process = subprocess.Popen(command, env=probe_env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        return None, "could not start it: " + str(error), time.monotonic() - started
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        return None, "it did not finish within " + str(timeout) + " s", time.monotonic() - started
+    seconds = time.monotonic() - started
+    if process.returncode != 0:
+        last = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()][-1:]
+        return None, "it exited with status " + str(process.returncode) + (
+            ": " + json.dumps(last[0][:200], ensure_ascii=True) if last else ""), seconds
+    names = parse_codex_list(out.decode("utf-8", "replace"))
+    if names is None:
+        return None, "its output was not the server list it should print", seconds
+    return names, None, seconds
+
+
+def probe_record_path(project):
+    return approval_directory().parent / "probes" / (project_key(project) + ".json")
+
+
+def record_probe_cost(project, agent, seconds):
+    # Kept for --show, which runs no probe. Display only.
+    try:
+        directory = private_dir(approval_directory(create=True).parent, "probes")
+        try:
+            data = json.loads(read_regular(directory / (project_key(project) + ".json")))
+        except (FileNotFoundError, ValueError, RuntimeError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        data[agent] = round(seconds, 3)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            write_private_json(fd, project_key(project) + ".json", data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def last_probe_cost(project, agent):
+    try:
+        value = json.loads(read_regular(probe_record_path(project))).get(agent)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def read_json_at(directory_fd, name, label):
+    # ("absent" | "ok" | "unreadable", data or reason): a regular file you
+    # own, opened without following links, at most AGENT_CONFIG_LIMIT.
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError as error:
+        return "unreadable", label + ": " + error.strerror
+    # Checked on the descriptor before any read: a folder or device at this
+    # path makes it unreadable (Q12), never stops the launch.
+    try:
+        info = os.fstat(fd)
+    except OSError as error:
+        os.close(fd)
+        return "unreadable", label + ": " + str(error.strerror or error)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
+        return "unreadable", label + " is not a regular file owned by you"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(AGENT_CONFIG_LIMIT + 1)
+    except OSError as error:
+        return "unreadable", label + ": " + str(error.strerror or error)
+    if len(raw) > AGENT_CONFIG_LIMIT:
+        return "unreadable", label + " is larger than " + str(AGENT_CONFIG_LIMIT // (1024 * 1024)) + " MiB"
+    try:
+        return "ok", json.loads(raw)
+    except (ValueError, RecursionError) as error:  # deep nesting raises RecursionError
+        return "unreadable", label + " does not parse: " + (str(error) if isinstance(error, ValueError)
+                                                            else "nested too deeply")
+
+
+def read_json_in(root, relative, name, label):
+    # read_json_at for root/relative/name: root is a folder agents can't
+    # replace (the agent home, the project root); every folder below it is
+    # opened without following links. A link or a folder not owned by you
+    # makes the file unreadable.
+    try:
+        if str(relative) in ("", "."):
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        else:
+            fd = open_private_dir(root, relative)
+    except FileNotFoundError:
+        return "absent", None
+    except (OSError, RuntimeError) as error:
+        return "unreadable", label + ": " + str(getattr(error, "strerror", None) or error)
+    try:
+        return read_json_at(fd, name, label)
+    finally:
+        os.close(fd)
+
+def server_names_in(data, label):
+    # The keys of data["mcpServers"], or raise ValueError if it is not a map.
+    servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise ValueError(label + ": mcpServers is not an object")
+    return list(servers)
+
+
+def claude_server_names(home, project, cwd, config):
+    # ({canonical: where}, problem or None): the MCP servers Claude already
+    # has in this agent home (user and project scope in .claude.json, in
+    # its config folder) and in the project's .mcp.json. Any of them
+    # unreadable: problem. Servers from Claude plugins or managed settings
+    # are not seen (README).
+    found = {}
+    config = Path(config)
+    if not config.is_relative_to(home):
+        return {}, "Claude's config folder " + str(config) + " is outside the agent home"
+    label = str(config / ".claude.json")
+    status, data = read_json_in(home, config.relative_to(home), ".claude.json", label)
+    if status == "unreadable":
+        return {}, data
+    try:
+        if status == "ok":
+            for name in server_names_in(data, label):
+                found.setdefault(canonical_server(name), label)
+            projects = data.get("projects", {})
+            if not isinstance(projects, dict):
+                raise ValueError(label + ": projects is not an object")
+            for key in dict.fromkeys((str(project), str(cwd))):
+                if key in projects:
+                    for name in server_names_in(projects[key], label + " (project " + key + ")"):
+                        found.setdefault(canonical_server(name), label + " (project " + key + ")")
+        for folder in dict.fromkeys((Path(project), Path(cwd))):
+            if not folder.is_relative_to(project):
+                continue
+            mcp_label = str(folder / ".mcp.json")
+            status, mcp = read_json_in(project, folder.relative_to(project), ".mcp.json", mcp_label)
+            if status == "unreadable":
+                return {}, mcp
+            if status == "ok":
+                for name in server_names_in(mcp, mcp_label):
+                    found.setdefault(canonical_server(name), mcp_label)
+    except ValueError as error:
+        return {}, str(error)
+    return found, None
+
+def pi_agent_dir(args):
+    # A forwarded --agent-dir value (before --), for the notice only.
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--agent-dir" and index + 1 < len(args):
+            return args[index + 1]
+    return None
+
+
+def pi_first_word(args):
+    # A first argument that is a bare word may be a pi command (pi mcp list,
+    # pi install ...): pi recognises those only in first place, after taking
+    # --agent-dir <dir> out of its arguments, so an -e in front would turn
+    # them into a prompt. Not a list of pi's commands, so new ones are
+    # covered too.
+    rest, index = [], 0
+    while index < len(args):
+        if args[index] == "--":
+            rest += args[index:]
+            break
+        if args[index] == "--agent-dir":
+            index += 2
+            continue
+        rest.append(args[index])
+        index += 1
+    return rest[0] if rest and not rest[0].startswith("-") else None
+
+def pi_mcp_disabled(args):
+    # The forwarded option that turns pi's MCP support off, or None. Text
+    # after -- is prompt content, never an option.
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in PI_MCP_OFF:
+            return arg
+    return None
+
+
+def pi_server_names(home, project, cwd, agent_dir):
+    # Best effort, for notices only: pi itself lets a fully defined server
+    # in its own mcp.json (or a trusted project's .pi/mcp.json) win. Read
+    # without following links below the agent home or the project root; a
+    # forwarded --agent-dir outside the home is not read.
+    found = {}
+    folder = Path(agent_dir) if agent_dir and os.path.isabs(agent_dir) else home / ".pi/agent"
+    places = [(home, folder, "")] if folder.is_relative_to(home) else []
+    places += [(project, Path(f) / ".pi", " if pi trusts this project") for f in dict.fromkeys((project, cwd))
+               if Path(f).is_relative_to(project)]
+    for root, directory, condition in places:
+        status, data = read_json_in(root, directory.relative_to(root), "mcp.json", str(directory / "mcp.json"))
+        servers = data.get("mcpServers") if status == "ok" and isinstance(data, dict) else None
+        if isinstance(servers, dict):
+            for name, entry in servers.items():
+                if isinstance(entry, dict) and ("command" in entry or "url" in entry):
+                    found.setdefault(canonical_server(name), str(directory / "mcp.json") + condition)
+    return found
+
+def remove_contents(fd):
+    # Empty the folder open as fd, without following any link inside it.
+    with os.scandir(fd) as entries:
+        children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    for child, is_dir in children:
+        if is_dir:
+            remove_tree_at(fd, child)
+        else:
+            os.unlink(child, dir_fd=fd)
+
+
+def remove_tree_at(parent_fd, name):
+    # Delete parent/name without following any link inside it.
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise PermissionError("not owned by you: " + name)
+        remove_contents(fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+def launch_owner_gone(directory_fd):
+    # True only when the launch dir's owner (the launcher, now srt: execve
+    # keeps the process ID) has exited or its ID now names another process.
+    status, owner = read_json_at(directory_fd, "owner", "owner")
+    if status != "ok" or not isinstance(owner, dict) or type(owner.get("pid")) is not int or owner["pid"] <= 0 \
+            or not isinstance(owner.get("start"), str):
+        return False  # cannot be checked: kept
+    current = process_start(owner["pid"])
+    if current is None:
+        return True
+    return current != "unknown" and owner["start"] != "unknown" and current != owner["start"]
+
+
+def cleanup_launch_dirs(base, relative):
+    # Delete the launch dirs (in base/relative) of sessions that have ended.
+    # A dir that cannot be checked is kept. The contents are removed through
+    # the descriptor the owner was checked on.
+    try:
+        root_fd = open_private_dir(base, relative)
+    except (OSError, RuntimeError):
+        return
+    try:
+        with os.scandir(root_fd) as entries:
+            names = [e.name for e in entries if LAUNCH_DIR_NAME.match(e.name) and e.is_dir(follow_symlinks=False)]
+        for name in names:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                try:
+                    if os.fstat(fd).st_uid != os.getuid() or not launch_owner_gone(fd):
+                        continue
+                    remove_contents(fd)
+                finally:
+                    os.close(fd)
+                os.rmdir(name, dir_fd=root_fd)
+            except (OSError, RecursionError):
+                continue
+    finally:
+        os.close(root_fd)
+
+def create_launch_dir(base, relative):
+    # A fresh, exclusively created base/relative/<random>/ holding the owner
+    # record: this process, which becomes srt (execve keeps the ID).
+    private_dir(base, relative)
+    root_fd = open_private_dir(base, relative)
+    try:
+        for _ in range(16):
+            name = os.urandom(12).hex()
+            try:
+                os.mkdir(name, 0o700, dir_fd=root_fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            fail("Could not create a launch dir in " + str(Path(base) / relative))
+    finally:
+        os.close(root_fd)
+    directory = Path(base) / relative / name
+    pid = os.getpid()
+    owner = json.dumps({"pid": pid, "start": process_start(pid) or "unknown"}, ensure_ascii=True).encode("ascii")
+    write_launch_files(directory, {"owner": owner})
+    return directory
+
+
+def write_launch_files(directory, files):
+    # Write each file ({relative path: bytes}) once, exclusively, mode 0400.
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for relative, data in sorted(files.items()):
+            parts = relative.split("/")
+            fd = os.dup(directory_fd)
+            try:
+                for part in parts[:-1]:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                with os.fdopen(out, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fchmod(handle.fileno(), 0o400)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(directory_fd)
+
+def launch_servers(plan, project, home, cwd, agent_args, sandbox_env, launch_dir=None, claude_config=None, probe=None,
+                   dry_run=False):
+    # (flags, notices, launch dir) for one srt-agent run: collision checks,
+    # the generated files (in launch_dir, made by prepare) and the agent's
+    # flags. probe() runs Codex's server list inside the sandbox.
+    # claude_config: Claude's config folder (CLAUDE_CONFIG_DIR). dry_run
+    # (--show): no checks, no files, placeholder paths.
+    notices = list(plan["notices"])
+    mcp, lsp = list(plan["load"]["mcpServers"]), list(plan["load"]["lspServers"])
+    mcp_style, agent = plan["styles"]["mcpServers"], plan["agent"]
+
+    def collide(entries, taken, kind="mcpServers"):
+        kept = []
+        for item in entries:
+            where = taken.get(item["canonical"])
+            if where is None:
+                kept.append(item)
+                continue
+            reason = agent + " already has a server with that name (" + where + ")"
+            if item["explicit"]:
+                fail(kind + " " + json.dumps(item["name"], ensure_ascii=True) + " names " + agent
+                     + " in agents, but " + reason)
+            notices.append(kind + " " + json.dumps(item["name"], ensure_ascii=True) + " skipped for " + agent
+                           + ": " + reason)
+        return kept
+
+    def unconfirmed(entries, problem):
+        for item in entries:
+            if item["explicit"]:
+                fail("mcpServers " + json.dumps(item["name"], ensure_ascii=True) + " names " + agent
+                     + " in agents, but srt-agent cannot confirm the name is free: " + problem)
+        notices.append("mcpServers not passed to " + agent + ": cannot confirm their names are free: " + problem)
+        return []
+
+    if mcp_style == "pi-extension" and mcp:
+        disabled, first = pi_mcp_disabled(agent_args), pi_first_word(agent_args)
+        if first is not None:
+            notices.append("mcpServers not passed to " + agent + ": its first argument " + json.dumps(first,
+                           ensure_ascii=True) + " may be a pi command; start with an option (e.g. -p \"prompt\") "
+                           "to get them with a prompt")
+            mcp = []
+        elif disabled:
+            notices.append("mcpServers not passed to " + agent + ": " + disabled)
+            mcp = []
+        elif not dry_run:
+            taken = pi_server_names(home, project, cwd, pi_agent_dir(agent_args))
+            for item in mcp:
+                if item["canonical"] in taken:
+                    notices.append("mcpServers " + json.dumps(item["name"], ensure_ascii=True) + ": pi uses its own "
+                                   "server of that name from " + taken[item["canonical"]])
+    if mcp_style == "claude" and mcp and not dry_run:
+        taken, problem = claude_server_names(home, project, cwd, claude_config or home / ".claude")
+        mcp = unconfirmed(mcp, problem) if problem else collide(mcp, taken)
+    if mcp_style == "codex" and mcp and not dry_run:
+        names, problem, seconds = probe() if probe else (None, "no probe", 0.0)
+        if problem:
+            mcp = unconfirmed(mcp, "codex mcp list failed: " + problem)
+        else:
+            mcp = collide(mcp, {canonical_server(n): "codex mcp list" for n in names})
+    for item in mcp:
+        variable = item["config"].get("bearerTokenEnvVar")
+        if variable and variable not in sandbox_env:
+            notices.append("warning: mcpServers " + json.dumps(item["name"], ensure_ascii=True) + ": "
+                           + variable + " is not set in the sandbox (pass it with passEnv or setEnv)")
+    files = {}
+    if mcp and mcp_style == "claude":
+        files["mcp.json"] = {"mcpServers": {i["name"]: translate_server("mcpServers", "claude", i["name"], i["config"])
+                                            for i in mcp}}
+    if mcp and mcp_style == "pi-extension":
+        files["pi-mcp.json"] = {"mcpServers": {i["name"]: translate_server("mcpServers", "pi-extension", i["name"],
+                                                                           i["config"]) for i in mcp}}
+        files["pi-mcp.js"] = PI_EXTENSION
+    if lsp:  # claude-plugin is the only LSP style
+        files["lsp-plugin/.claude-plugin/plugin.json"] = {
+            "name": "srt-agent-lsp", "version": "1.0.0",
+            "description": "LSP servers from srt-agent groups, for this launch only",
+            "lspServers": {i["name"]: translate_server("lspServers", "claude-plugin", i["name"], i["config"])
+                           for i in lsp}}
+    directory = None
+    if files:
+        encoded = {path: (data if isinstance(data, str) else json.dumps(data, indent=2, ensure_ascii=True) + "\n")
+                   .encode("utf-8") for path, data in files.items()}
+        if launch_dir is None:
+            fail("Internal error: generated files but no launch dir")
+        if not dry_run:
+            write_launch_files(launch_dir, encoded)
+        directory = launch_dir
+    flags = []
+    if mcp and mcp_style == "claude":
+        flags.append("--mcp-config=" + str(directory / "mcp.json"))  # one value (F10)
+    if lsp:
+        flags += ["--plugin-dir", str(directory / "lsp-plugin")]
+    if mcp and mcp_style == "codex":
+        flags += codex_flags(mcp)
+    if mcp and mcp_style == "pi-extension":
+        flags += ["-e", str(directory / "pi-mcp.js")]
+    return flags, notices, directory
 
 
 CACHE_PLACEHOLDER = "{cache}"
@@ -4718,7 +5765,7 @@ def validate_agents(agents):
             fail("Invalid agent name in agents: " + json.dumps(name, ensure_ascii=True))
         label = "agents." + name
         builtin = name in AGENTS
-        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv"} | (set() if builtin else {"homeEnv"})
+        allowed_keys = {"binary", "network", "filesystem", "passEnv", "setEnv"} | (set() if builtin else {"homeEnv", "mcp", "lsp"})
         if not isinstance(spec, dict) or set(spec) - allowed_keys:
             fail(label + " supports only: " + ", ".join(sorted(allowed_keys)))
         # Same shape as the srt settings these entries add to.
@@ -4753,6 +5800,12 @@ def validate_agents(agents):
         entry["allowRead"] = list(reads)
         entry["passEnv"] = validate_env_patterns(spec.get("passEnv", []), label + ".passEnv")
         entry["setEnv"] = validate_set_env(spec.get("setEnv", {}), label + ".setEnv")
+        for key, styles in (("mcp", MCP_STYLES), ("lsp", LSP_STYLES)):
+            if key in spec:
+                # A custom agent that works like a built-in can use its adapter.
+                if not isinstance(spec[key], dict) or set(spec[key]) != {"style"} or spec[key]["style"] not in styles:
+                    fail(label + "." + key + ' must be {"style": ' + " | ".join(json.dumps(x) for x in styles) + "}")
+                entry[key] = spec[key]["style"]
         result[name] = entry
     return result
 
@@ -4777,6 +5830,7 @@ def agent_group(project, settings, agent, snapshot=None):
         layer = copy.deepcopy(groups[reference])
         layer.pop("extends", None)
         extra = sorted(set(layer) - {"network", "filesystem", "srtAgent"})
+        extra += sorted(set(layer.get("srtAgent", {})) - {"path", "setEnv"})  # no mcpServers/lspServers yet
         for section, keys in AGENT_GROUP_KEYS.items():
             extra += [section + "." + k for k in sorted(set(layer.get(section, {})) - set(keys))]
         if extra:
@@ -4824,6 +5878,9 @@ def agent_profile(name, custom):
     for key in ("allowedDomains", "allowRead", "passEnv"):
         profile[key] = list(dict.fromkeys(profile[key] + extra.get(key, [])))
     profile["setEnv"].update(extra.get("setEnv", {}))
+    for key in ("mcp", "lsp"):
+        if key in extra:
+            profile[key] = extra[key]
     return profile
 
 
@@ -5010,8 +6067,8 @@ def activate_session_registry(project, home, scope):
 
 
 def validate_removals(removals):
-    if not isinstance(removals, dict) or set(removals) - set(REMOVABLE_LISTS):
-        fail("Project remove supports filesystem and network objects only")
+    if not isinstance(removals, dict) or set(removals) - set(REMOVABLE_LISTS) - set(SERVER_KINDS):
+        fail("Project remove supports filesystem and network objects, and mcpServers and lspServers name lists, only")
     result = {}
     for section, lists in REMOVABLE_LISTS.items():
         values = removals.get(section, {})
@@ -5028,6 +6085,11 @@ def validate_removals(removals):
                     fail("Removal entries must be nonempty strings or filesystem literal path objects")
             if entries:
                 result.setdefault(section, {})[name] = unique_entries(entries)
+    for kind in SERVER_KINDS:
+        # Map semantics: names of inherited servers to drop (canonical).
+        names = validate_server_names(removals.get(kind, []), "remove." + kind)
+        if names:
+            result[kind] = names
     return result
 
 
@@ -5038,7 +6100,7 @@ def removed_entries(project, removals):
     # --allow-home) do not apply, and a spelling the normal path refuses
     # falls back to the plain resolved path.
     out = {}
-    for section, lists in removals.items():
+    for section, lists in split_server_removals(removals)[0].items():
         for name, targets in lists.items():
             if section != "filesystem":
                 out[name] = list(targets)
@@ -5056,7 +6118,7 @@ def remove_global_entries(configuration, removals):
     # Match the original spelling and type: a glob here selects the global
     # rule itself, never files matching it. Work on a copy, not source data.
     result = copy.deepcopy(configuration)
-    for section, lists in validate_removals(removals).items():
+    for section, lists in split_server_removals(validate_removals(removals))[0].items():
         inherited = result.get(section, {})
         if not isinstance(inherited, dict):
             fail("Global " + section + " must be an object")
@@ -5317,6 +6379,10 @@ def load_base_policy(project, settings, allow_home=False, removals=None):
         options["networkApproval"] = validate_network_approval(launcher_options["networkApproval"])
     if "setEnv" in launcher_options:
         options["setEnv"] = validate_set_env(launcher_options["setEnv"], "Global setEnv")
+    for kind in SERVER_KINDS:
+        # Optional, like the keys above: absent, existing approvals stay valid.
+        if kind in launcher_options:
+            options[kind] = validate_servers(kind, launcher_options[kind], str(path))
     if "autoVenv" in launcher_options:
         if not isinstance(launcher_options["autoVenv"], bool):
             fail("Global autoVenv must be true or false")
@@ -5407,9 +6473,11 @@ def short_tmp(root, kind, name, target, create=True):
 
 def prepare(agent, project, settings, allow_local_binding=False, require_project_approval=True, allow_home=False,
             allow_cross_session_messaging=None, custom_messaging_socket=False, activate_messaging=True,
-            requested_venv_mode=None, dry_run=False):
+            requested_venv_mode=None, dry_run=False, launch_files=False):
     # dry_run (--show): build the same policy and environment, but create,
     # write or install nothing; the policy comes back as a dict, not a file.
+    # launch_files (run): clean up ended sessions' launch dirs, and create
+    # and grant this launch's when its servers need files.
     agent = canonical_agent(agent)
 
     def ensure(root, relative):
@@ -5447,6 +6515,11 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         fail("Launcher cross-session messaging cannot be combined with an agent --messaging-socket-path; use --no-cross-session-messaging to manage the path yourself")
     mode = venv_mode(requested_venv_mode, options)
     venv = detect_virtualenv(project, mode)
+    # Targeting errors stop --show too; the plan is what this agent may get,
+    # before the collision checks made at launch.
+    check_server_targets(project, base_policy, grants)
+    profile["servers"] = server_plan(project, base_policy, grants, agent)
+    profile["servers_show"] = server_show(project, base_policy, grants, agent)
     if require_project_approval:
         profile["approval_digest"] = require_approval(project, override_path, project_raw, project_data, grants,
                                                       base_policy, allow_home=allow_home, venv=venv, mode=mode)
@@ -5576,7 +6649,18 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         # SRT uses subpath filters for Unix bind/connect. Grant only the
         # project inbox directory, whose socket names vary per session.
         network["allowUnixSockets"] = list(dict.fromkeys(network["allowUnixSockets"] + messaging_paths))
-    read_paths = [str(p) for p in agent_paths] + temp_paths + messaging_filesystem_paths
+    # This launch's own launch dir (C7): readable, in srt-agent's state
+    # folder, which every policy write-denies. Created before the policy, so
+    # the grant names it.
+    launch_dir, launch_paths = None, []
+    if launch_files and not dry_run:
+        cleanup_launch_dirs(*launch_root(project, agent))
+    if launch_files and plan_needs_files(profile["servers"]):
+        launch_dir = Path(LAUNCH_DIR_PLACEHOLDER) if dry_run else create_launch_dir(*launch_root(project, agent, True))
+        launch_paths = list(dict.fromkeys(str(p) for p in ((launch_dir,) if dry_run else (launch_dir,
+                                                                                            launch_dir.resolve()))))
+    profile["launch_dir"] = launch_dir
+    read_paths = [str(p) for p in agent_paths] + temp_paths + messaging_filesystem_paths + launch_paths
     read_paths += [executable, str(Path(executable).resolve())]
     read_paths += template_reads  # files the template links to, read-only
     tools = base_policy.get("tools")
@@ -5698,7 +6782,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     # sibling agents and other projects stay unreadable only if no grant
     # covers the storage roots. Refuse any grant that overlaps them, other
     # than the launcher's own per-agent and per-project entries.
-    own = {str(p) for p in agent_paths + cache_paths} | set(temp_paths) | set(messaging_filesystem_paths)
+    own = {str(p) for p in agent_paths + cache_paths} | set(temp_paths) | set(messaging_filesystem_paths) | set(launch_paths)
     roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base()) for p in (base_dir, base_dir.resolve())))
     for name in ("allowRead", "allowWrite"):
         for entry in policy["filesystem"][name]:
@@ -6080,6 +7164,7 @@ def main(argv=None):
         activate_messaging=not args.show and args.command == "run",
         requested_venv_mode=args.venv_mode,
         dry_run=args.show,
+        launch_files=args.command == "run" and not args.check,
     )
     messaging_directory = messaging["directory"]
     if args.command == "exec":
@@ -6100,6 +7185,34 @@ def main(argv=None):
             if flag not in agent_args:
                 agent_args = [flag] + agent_args
     python = sandbox_python(child_env)
+    # mcpServers/lspServers: flags for every run, before the forwarded
+    # arguments (and prependArgs). Collision checks and the launch dir
+    # happen here, after approval, right before srt starts.
+    server_notices, server_probe = [], None
+    plan = profile.get("servers")
+    if args.command == "run" and not args.check and plan:
+        home = Path(child_env["HOME"])
+        launch_cwd = project if args.project else Path.cwd()
+        probe_args, probe_cwd = codex_probe_arguments(codex_config_args(args.agent_args), launch_cwd)
+        probe_command = [srt, "--settings", str(policy), "--", python, "-I", "-c", EXEC_CODE, executable] \
+            + profile.get("prependArgs", []) + probe_args + ["mcp", "list", "--json"]
+        if plan["styles"]["mcpServers"] == "codex" and plan["load"]["mcpServers"]:
+            server_probe = {"command": [part if part != EXEC_CODE else "<inline python>" for part in probe_command],
+                            "cwd": str(probe_cwd), "timeout_seconds": CODEX_PROBE_TIMEOUT,
+                            "last_measured_seconds": last_probe_cost(project, args.agent)}
+
+        def probe():
+            names, problem, seconds = run_codex_probe(probe_command, env, str(probe_cwd))
+            record_probe_cost(project, args.agent, seconds)
+            return names, problem, seconds
+        server_flags, server_notices, _ = launch_servers(
+            plan, project, home, launch_cwd, args.agent_args, json.loads(env["SRT_AGENT_CHILD_ENV"]),
+            launch_dir=profile.get("launch_dir"), claude_config=Path(child_env.get("CLAUDE_CONFIG_DIR", home / ".claude")),
+            probe=probe, dry_run=args.show)
+        if not args.show:
+            for notice in server_notices:
+                print("srt-agent: " + notice, file=sys.stderr)
+        agent_args = server_flags + agent_args
     # With --show, policy is the dict a launch would write to a fresh file.
     prefix = [srt, "--settings", "<policy file written at launch>" if args.show else str(policy), "--", python, "-I", "-c"]
     if args.command == "exec":
@@ -6143,11 +7256,19 @@ def main(argv=None):
             print("srt-agent: live network changes are off for this launch: " + live_off, file=sys.stderr)
     if args.show:
         effective = policy
+        shown_servers = profile.get("servers_show") or {}
+        extra = {}
+        if server_notices:
+            extra["server_notices"] = server_notices
+        if server_probe:
+            extra["mcp_collision_probe"] = server_probe
         print(json.dumps({"project": str(project), "agent": args.agent, "temporary_files": str(temp),
                           "live_network_changes": "on" if live_off is None else "off (" + live_off + ")",
                           "cross_session_messaging": messaging, "virtual_env": venv, "tools_venv": tools,
                           "agent_storage": str(agent_root), "agent_groups": profile.get("groups", []),
                           "template_files": profile.get("template", []),
+                          "mcp_servers": shown_servers.get("mcpServers", []),
+                          "lsp_servers": shown_servers.get("lspServers", []), **extra,
                           "agent_home": {"mode": home_mode, "path": child_env["HOME"]},
                           "environment": child_env, "passed_host_variables": passed,
                           "command": [part if part not in (EXEC_CODE, CHECK_CODE) else "<inline python>" for part in command],

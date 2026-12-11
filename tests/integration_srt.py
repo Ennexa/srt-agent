@@ -580,5 +580,147 @@ class SeatbeltTest(unittest.TestCase):
         self.assertNotIn("PIPE=", text, text)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class LaunchDirSandboxTest(unittest.TestCase):
+    """A launch dir is readable to its own session and writable by none,
+    even under --allow-home with a whole-home write grant."""
+
+    @classmethod
+    def setUpClass(cls):
+        SeatbeltTest.setUpClass.__func__(cls)
+        config = json.loads(cls.settings.read_text())
+        # The probe agent (sh) with a file-writing MCP style, so the launch
+        # gets a launch dir; nothing here starts an agent.
+        config["agents"][AGENT]["mcp"] = {"style": "pi-extension"}
+        cls.settings.write_text(json.dumps(config))
+
+    @classmethod
+    def tearDownClass(cls):
+        SeatbeltTest.tearDownClass.__func__(cls)
+        for kind in ("agent", "host"):
+            link = cls.sa.short_tmp(cls.home, kind, AGENT, None, create=False)
+            if link.is_symlink() and link.lstat().st_uid == os.getuid():
+                link.unlink()
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+
+    def test_a_whole_home_write_grant_cannot_reach_the_launch_dir(self):
+        (self.home / ".srt-agent.jsonc").write_text(json.dumps({
+            "filesystem": {"allowRead": ["."], "allowWrite": ["."]},
+            "mcpServers": {"launch-check": {"command": "/bin/cat"}}}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            values = self.sa.prepare(AGENT, self.home, self.settings, require_project_approval=False,
+                                     allow_home=True, launch_files=True)
+        policy, env, launch = values[2], values[4], values[7]["launch_dir"]
+        self.assertIsNotNone(launch)
+        script = ("echo " + STARTED + "; "
+                  "cat '" + str(launch) + "/owner' >/dev/null 2>&1 && echo READ=0 || echo READ=1; "
+                  "touch '" + str(launch) + "/planted' 2>/dev/null && echo WRITE=0 || echo WRITE=1; "
+                  "touch '" + str(self.home) + "/home-write-check' 2>/dev/null && echo HOME=0 || echo HOME=1")
+        result = subprocess.run([self.srt, "--settings", str(policy), "--", "/bin/sh", "-c", script], env=env,
+                                cwd=str(self.home), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=120)
+        self.assertIn(STARTED, result.stdout, result.stdout + result.stderr)
+        self.assertIn("HOME=0", result.stdout, "the whole-home write grant should be in force\n" + result.stdout)
+        self.assertIn("READ=0", result.stdout, "the session must read its own launch dir\n" + result.stdout)
+        self.assertIn("WRITE=1", result.stdout, "the launch dir must not be writable\n" + result.stdout)
+        self.assertFalse((launch / "planted").exists())
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class AgentServerListTest(unittest.TestCase):
+    """Cheap checks of the mcpServers adapters with the real agents, by what
+    their own list commands do; skipped per agent that is not installed.
+    The behaviour-level checks are make smoke-agents."""
+
+    @classmethod
+    def setUpClass(cls):
+        SeatbeltTest.setUpClass.__func__(cls)
+        # What each installed agent needs to read, found the way
+        # srt-agent group create --tool finds it: its own files, its Homebrew
+        # formula and that formula's runtime dependencies, linked libraries,
+        # and a script's interpreter (pi's node and node's libraries).
+        inspection = cls.sa.ToolInspection()
+        for name in ("claude", "codex", "pi"):
+            found = shutil.which(name)
+            if found:
+                inspection.inspect(Path(found))
+        # Files a program opens only while running are not visible to the
+        # inspection; Homebrew keeps a formula's configuration in
+        # <prefix>/etc/<formula> (node reads etc/openssl@4/openssl.cnf at
+        # start), so grant that folder for every formula found.
+        for formula in inspection.formulae:
+            for prefix in cls.sa.HOMEBREW_PREFIXES:
+                folder = prefix / "etc" / formula
+                if folder.is_dir():
+                    inspection.grant(folder)
+                    inspection.grant(folder.resolve())
+        config = json.loads(cls.settings.read_text())
+        config["filesystem"]["allowRead"] += [g for g in inspection.grants if g not in config["filesystem"]["allowRead"]]
+        cls.settings.write_text(json.dumps(config))
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chdir(cls.cwd)
+        shutil.rmtree(cls.base, ignore_errors=True)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        (self.project / ".srt-agent.jsonc").write_text(json.dumps({
+            "filesystem": {"allowRead": ["."], "allowWrite": ["."]},
+            "mcpServers": {"srt-list-check": {"command": "/bin/cat"}}}))
+
+    def run_agent(self, agent, forwarded):
+        if shutil.which(agent) is None:
+            self.skipTest(agent + " is not installed")
+        self.sa.find_binary = lambda binary, override, project=None: shutil.which(binary)
+        captured = {}
+
+        def execve(path, argv, env):
+            captured.update(argv=argv, env=env)
+            raise Captured()
+        with mock.patch.object(os, "execve", execve), contextlib.redirect_stderr(io.StringIO()) as notices:
+            try:
+                self.sa.main(["run", "--settings", str(self.settings), "--project", str(self.project),
+                              "--no-pty-isolation", agent, "--"] + forwarded)
+            except Captured:
+                pass
+        self.assertTrue(captured, "the launcher did not reach exec")
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        return captured["argv"], result, notices.getvalue()
+
+    def test_codex_lists_the_managed_server(self):
+        # -c applies to subcommands and is never saved (F13).
+        argv, result, notices = self.run_agent("codex", ["mcp", "list", "--json"])
+        self.assertIn('mcp_servers.srt-list-check.command="/bin/cat"', argv, notices)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("srt-list-check", self.sa.parse_codex_list(result.stdout) or [], result.stdout)
+
+    def test_claude_mcp_list_still_runs_as_a_command(self):
+        # --mcp-config= binds one value, so mcp stays a subcommand (F10, F11).
+        argv, result, _ = self.run_agent("claude", ["mcp", "list"])
+        self.assertTrue(any(a.startswith("--mcp-config=") for a in argv))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_pi_mcp_list_gets_no_extension(self):
+        # pi spots its commands only in first place: no -e in front.
+        argv, result, notices = self.run_agent("pi", ["mcp", "list"])
+        self.assertNotIn("-e", argv)
+        self.assertIn("may be a pi command", notices)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("srt-list-check", result.stdout)
+        # pi takes --agent-dir <dir> out before looking for its command.
+        agent_dir = self.project / "pi-agent-dir"
+        agent_dir.mkdir(exist_ok=True)
+        argv, result, _ = self.run_agent("pi", ["--agent-dir", str(agent_dir), "mcp", "list"])
+        self.assertNotIn("-e", argv)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("srt-list-check", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

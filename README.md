@@ -217,7 +217,7 @@ This lets the agent read the history of every file in the repository, not just t
 |---|---|
 | `extends` | groups to merge in, in order |
 | `network`, `filesystem`, switches | as in the global config; relative paths are relative to the project root |
-| `remove` | drop exact inherited entries (any of the four filesystem lists and four network lists) |
+| `remove` | drop exact inherited entries (any of the four filesystem lists and four network lists), and inherited `mcpServers`/`lspServers` by name |
 | `path`, `setEnv`, `agentHome` | as in the global config, for this project only |
 
 `srt-agent project init [--extends a,b]` creates the file; existing files are never replaced. Write grants stay confined to the project. Reading your whole home, or starting from your home folder, needs `--allow-home` on every launch plus approval.
@@ -237,7 +237,7 @@ Groups are reusable bundles a project pulls in with `extends`. Lists add up; for
 | `lib/` | building blocks other groups extend | `lib/node`, `lib/php-common` |
 | `agent/` | applied automatically per agent | `agent/pi` |
 
-A group file holds `network`, `filesystem`, `remove`, `path`, `setEnv`, switches and `extends`:
+A group file holds `network`, `filesystem`, `remove`, `path`, `setEnv`, `mcpServers`, `lspServers` ([MCP and LSP servers](#mcp-and-lsp-servers)), switches and `extends`:
 
 ```jsonc
 // groups/lang/php.jsonc
@@ -269,6 +269,68 @@ A group file holds `network`, `filesystem`, `remove`, `path`, `setEnv`, switches
 Agent groups may hold `network.allowedDomains`, `filesystem.allowRead`, `path`, `setEnv` and `extends`; the groups they reach are held to the same keys (no writes, no switches). The agent's entry in `config.jsonc` wins on `setEnv`. Like that entry, agent groups count as global settings: changing one asks every project again. `--show` lists the `agent_groups` that applied.
 
 Single-file agents (Claude Code's native build, Codex's Rust binary) need no agent group: the launcher always grants the agent's own executable.
+
+## MCP and LSP servers
+
+A group can bring its MCP and LSP servers with it. Write them once, in an agent-neutral form, and srt-agent translates them for whichever agent a project launches. A project that `extends` the group gets the servers with no `claude mcp add`, `codex mcp add` or `pi mcp add`; dropping the `extends` drops them at the next launch.
+
+```jsonc
+// groups/tool/solidcraft-app.jsonc
+{
+  "extends": ["tool/solidcraft"],
+  "filesystem": {"allowRead": ["/Users/joyce/Library/Application Support/SolidCraft/control/7878.token"]},
+  "mcpServers": {
+    "solidcraft-app": {
+      "command": "sh",
+      "args": ["-c", "exec solidcraft-cli mcp --connect 127.0.0.1:7878 --token \"$(cat '/Users/joyce/Library/Application Support/SolidCraft/control/7878.token')\""],
+    },
+  },
+}
+
+// groups/lang/rust.jsonc
+{
+  "lspServers": {
+    "rust-analyzer": {"command": "rust-analyzer", "extensionToLanguage": {".rs": "rust"}},
+  },
+}
+```
+
+`mcpServers` and `lspServers` go in group files, inline groups, the global config and the project file (not in agent groups yet). Each entry:
+
+| Key | For | |
+|---|---|---|
+| `command`, `args`, `env` | both | one executable (not a shell string), its arguments, extra variables. Codex doesn't give stdio servers the agent's own environment (Claude and pi do), so put what a server needs in `env` |
+| `cwd` | MCP | the server's folder; Claude can't set one, so such an entry is skipped for Claude |
+| `url` | MCP | a streamable-HTTP server, instead of `command`; its host must also be in `allowedDomains` |
+| `bearerTokenEnvVar` | MCP, with `url` | the variable holding the token, sent as `Authorization: Bearer …`. Pass it into the sandbox with `passEnv` or `setEnv`; srt-agent warns at launch when it isn't set |
+| `extensionToLanguage` | LSP, required | `{".rs": "rust"}` |
+| `agents` | both | only these agents; default: every agent that can load the entry |
+
+- **The servers run inside the sandbox**, as children of the agent. This grants nothing: the group must still grant the files, domains and sockets they need (above, the token file).
+- **Values are literal.** Only a leading `~/` (your real home) and `{cache}` are expanded, as in `setEnv`. A value the agent itself would reinterpret is refused for that agent rather than escaped: `${` for Claude, and for pi an `env` value containing `${` or starting with `!`.
+- **Names** use letters, digits, `-` and `_`; `my-server` and `my_server` count as the same name.
+- **Merging:** the global config, then the groups in `extends` order, then the project. A later entry with the same name replaces the earlier one whole, never field by field.
+- **Dropping one in a project:** `"remove": {"mcpServers": ["solidcraft-app"]}` (or `lspServers`) drops an inherited server before the project's own entries apply. Naming a server nothing defines is an error. A group's `remove` drops what earlier layers defined.
+- **Approval:** a new or changed server is a MEDIUM line in the approval prompt, credited to its group (`MEDIUM  + mcpServer "solidcraft-app": sh -c "…"   (via group tool/solidcraft-app)`); a removal is low. Editing a comment asks nothing.
+
+**Per agent.** Flags are added for every `srt-agent run`, before your own arguments; `exec` gets none.
+
+| Agent | MCP servers | LSP servers |
+|---|---|---|
+| claude | `--mcp-config=<file>` | a plugin, passed with `--plugin-dir <folder>`; Claude starts the server when its LSP tool is used on a matching file |
+| codex | `-c mcp_servers.<name>.<key>=…` per field | not supported: skipped with a notice |
+| pi | a session-only extension, passed with `-e <file>`, that registers them | not supported: skipped with a notice |
+| dsh, custom agents | not supported unless a custom agent names a style: `"agents": {"mine": {"binary": "mine", "mcp": {"style": "claude"}, "lsp": {"style": "claude-plugin"}}}` (`claude`, `codex` or `pi-extension`) | |
+
+An entry an agent can't load is skipped for that agent with one line at launch, so one group can serve every agent. When `agents` names the agent, it's a configuration error instead, at approval and at every launch. `run --show` lists `mcp_servers` and `lsp_servers`: each entry, which agents get it, and how this agent would receive it.
+
+**Your own servers win, as far as srt-agent can see them.** srt-agent never writes an agent's configuration. Generated files go in a fresh folder per launch in srt-agent's state folder, `~/.local/state/srt-agent/launch/<project>/<agent>/<random>/`, which every sandbox write-protects (even with `--allow-home` and a whole-home write grant): each session can only read its own. They're written once, before the session starts; folders of sessions that have ended are deleted at a later launch. Before passing anything, srt-agent checks the names the agent already has:
+
+- **claude:** user and project servers in `.claude.json` (in Claude's config folder in the agent home) and the project's `.mcp.json`. A managed server with a taken name is skipped with a notice. If either file can't be read, or a folder on the way is a link, no managed MCP servers are passed. Servers that come from Claude plugins or managed settings are **not** checked: for those, Claude's own precedence decides.
+- **codex:** `codex mcp list --json`, run in the sandbox with your `-c`, `-p`, `--enable`, `--disable` and `-C` arguments, in the folder `-C` names (so it sees a trusted nested folder's `.codex/config.toml`, as the session does), at most 10 seconds (`--show` prints its last measured time). A taken name is skipped; if the list fails, no managed servers are passed.
+- **pi:** pi itself lets a fully defined server of the same name in its `mcp.json`, or in a trusted project's `.pi/mcp.json`, win over a registered one; srt-agent only prints a notice. An entry there with only `"enabled": false` does **not** turn a managed server off: use `remove.mcpServers`. With `--no-mcp`, `--no-extensions` or `-ne` among your pi options, no servers are passed (one notice). pi recognises its commands (`pi mcp list`, `pi install`, …) only as the first argument (after any `--agent-dir <dir>`), so when that argument is a bare word srt-agent passes no `-e`: start with an option, such as `-p "prompt"`, to get the servers with a prompt.
+
+This is a check at launch, not a guarantee for the whole session: a server another session adds afterwards (`claude mcp add`) isn't seen. Then Claude's own precedence decides, Codex merges the two for that session only (`-c` is never saved), and pi's own entry wins. The next launch skips the managed one.
 
 ## Generating groups for tools
 
@@ -417,7 +479,7 @@ srt-agent: approval needed for "~/Projects/taskle" (settings changed)
 
 - The highest risk comes last, right above the questions, so it's still on screen when you answer.
 - The lines come from the effective policy and launcher settings, compared before and after with groups merged in: `path` in order, `setEnv` credited to the layer whose value wins, and `agentHome` as the mode the launch will use. A switch to `shared` is MEDIUM and says that agents can then read each other's credentials. So a change can't hide in formatting or inside an extended group. Each line says where it came from: a group, the global config, `project remove` (an inherited entry the project drops), or (no note) the project file. An added group shows up once, on the `Groups` line; what it grants is listed with `via group`. A first approval compares against the global settings *before* the project's `remove`, so dropping an inherited block shows as the block it drops, at its own risk level.
-- **HIGH:** switches that let code act outside the sandbox (`allowAllUnixSockets`, `allowAppleEvents`, the weaker-isolation switches), Unix sockets and Mach services, write access outside the project, and removed write blocks outside it. **MEDIUM:** domains, read access outside the project, removed read or domain blocks, `allowLocalBinding`, and changes to settings such as `setEnv`, `path`, `passEnv`, `agents` or `notify`. **low:** tightenings, access inside the project, and everything else.
+- **HIGH:** switches that let code act outside the sandbox (`allowAllUnixSockets`, `allowAppleEvents`, the weaker-isolation switches), Unix sockets and Mach services, write access outside the project, and removed write blocks outside it. **MEDIUM:** domains, read access outside the project, removed read or domain blocks, `allowLocalBinding`, new or changed MCP and LSP servers, and changes to settings such as `setEnv`, `path`, `passEnv`, `agents` or `notify`. **low:** tightenings, access inside the project, and everything else.
 - Then come the questions, set apart from the summary. Each HIGH change gets its own step, and you must type `yes` in full. Everything else is approved together with one `y`, a step that's skipped when only HIGH changes remain. `d` at any question prints the full diff and resolved permissions, then asks again. Any other answer launches nothing and records nothing.
 
 The first approval of a project compares against your global settings, which are the baseline, so only what the project and its groups add is listed. Colors follow `NO_COLOR`, and every value from a config file is shown JSON-escaped, so a file can't spoof the prompt.

@@ -1,6 +1,8 @@
 # Run on the host, never inside a sandbox: install uses sudo.
 #   make test      run the notifier and launcher tests
 #   make integration  run probes through the real srt and Seatbelt (host only)
+#   make smoke-agents  start each installed, signed-in agent with fixture MCP and
+#                  LSP servers (host only, opt-in, makes model calls)
 #   make diff      show what install would change
 #   make install   run test and every integration probe (filesystem, then
 #                  network), then copy the programs root-owned into /usr/local
@@ -22,14 +24,20 @@ ifeq ($(SKIP_INTEGRATION),1)
 INSTALL_CHECKS = test
 endif
 
-.PHONY: test integration integration-offline integration-network diff install
+.PHONY: test integration integration-offline integration-network smoke-agents diff install
 
 test:
 	/usr/bin/python3 -I tests/test_srt_agent_notify.py
 	/usr/bin/python3 -I tests/test_srt_agent_launcher.py
+	/usr/bin/python3 -I tests/test_srt_agent_servers.py
 
 integration:
 	/usr/bin/python3 -I tests/integration_srt.py
+
+# Not part of install: needs signed-in agents. A skipped agent is reported as
+# OUTSTANDING, not passed (its adapter's release check stays open).
+smoke-agents:
+	/usr/bin/python3 -I tests/smoke_agents.py
 
 integration-offline:
 	SRT_AGENT_INTEGRATION_NETWORK=0 /usr/bin/python3 -I tests/integration_srt.py
