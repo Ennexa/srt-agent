@@ -228,7 +228,7 @@ class SeatbeltTest(unittest.TestCase):
         self.refused("echo x > '" + str(other / "planted") + "'")
 
     def test_host_run_files_in_the_project_are_write_protected(self):
-        for target in (".srt-agent.jsonc", ".git/config", ".git/hooks/pre-commit", ".envrc", ".vscode/tasks.json"):
+        for target in (".srt-agent.jsonc", ".git/config", ".git/hooks/pre-commit", ".envrc", "devbox.json", ".vscode/tasks.json"):
             with self.subTest(target=target):
                 self.write_project({})  # a failed protection must not break the next launch
                 self.refused("mkdir -p \"$(dirname '" + target + "')\" 2>/dev/null; echo x >> '" + target + "'")

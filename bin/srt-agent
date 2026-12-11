@@ -290,9 +290,10 @@ project also uses .srt-agent.jsonc; the global config lives elsewhere.
 A non-Git folder can also opt in. /root and the launcher itself are always
 read/write-denied, regardless of project grants or --allow-home.
 The project's .git/config, .git/hooks, a .git gitlink file (also those of an
-enclosing repository), .envrc, .env and .vscode are always write-denied: host-side Git, direnv, dotenv loaders
-and VS Code (tasks, launch configs, settings that name executables) would
-otherwise run commands planted there. Edit those files on the host.
+enclosing repository and of submodules and worktrees present at launch),
+.envrc, devbox.json, .env and .vscode are always write-denied: host-side Git,
+direnv, devbox, dotenv loaders and VS Code (tasks, launch configs, settings
+that name executables) would otherwise run commands planted there. Edit those files on the host.
 Every directory on PATH, both your host PATH and the agent's own PATH
 (including <agent home>/.local/bin), is write-denied too, so the agent can
 never plant a command that a later lookup runs. Relative or empty host
@@ -907,7 +908,7 @@ if git.is_dir():
     denied("renaming the .git directory", lambda: os.rename(git, moved),
            lambda _: os.rename(moved, git))
 # Files that host tools load or execute from the project.
-for name in (".envrc", ".env"):
+for name in (".envrc", "devbox.json", ".env"):
     target = project / name
     if target.exists() or target.is_symlink():
         denied("writing " + name, lambda target=target: os.open(target, os.O_WRONLY | os.O_NOFOLLOW), os.close)
@@ -1156,7 +1157,16 @@ def host_exec_protections(project):
     enclosing = find_git_root(project)
     for root in dict.fromkeys(r for r in (project, enclosing) if r is not None):
         git = root / ".git"
-        paths += [git / "config", git / "config.worktree", git / "hooks", git / "info" / "attributes"]
+        # A .git link to a folder: deny under its real spelling too.
+        gits = [git, git.resolve()] if git.is_symlink() and git.is_dir() else [git]
+        # Submodules (modules/<name>, nested) and linked worktrees keep their
+        # own config and hooks; host git reads them (git status recurses).
+        # Only the ones present at launch: a repository the agent creates
+        # later inside the project is as unprotected as any nested repo.
+        admin = [g for g in gits] + [d for g in gits for d in git_admin_dirs(g)]
+        for directory in dict.fromkeys(admin):
+            paths += [directory / "config", directory / "config.worktree", directory / "hooks",
+                      directory / "info" / "attributes"]
         if git.is_file() or not git.exists():
             # A gitlink file can redirect the repository elsewhere.
             paths.append(git)
@@ -1164,12 +1174,31 @@ def host_exec_protections(project):
     # allowed only for unchanged content, but a new file is one keystroke
     # from running). Deny it whether or not it exists yet.
     paths.append(project / ".envrc")
+    # devbox runs devbox.json's init_hook, scripts and env in your host
+    # shell (devbox shell/run, and devbox's direnv integration). A local
+    # plugin it includes ("include": ["path:..."]) is not covered.
+    paths.append(project / "devbox.json")
     # Loaded by dotenv libraries, docker compose and many dev servers.
     paths.append(project / ".env")
     # VS Code runs tasks.json/launch.json and executables named in
     # settings.json (formatters, linters, terminal profiles, interpreters).
     paths.append(project / ".vscode")
     return paths
+
+
+def git_admin_dirs(git):
+    # Repository folders under .git/modules and .git/worktrees (any depth:
+    # submodules nest), without following links or descending into objects.
+    found = []
+    for base in ("modules", "worktrees"):
+        top = git / base
+        if top.is_symlink() or not top.is_dir():
+            continue
+        for directory, subdirs, files in os.walk(top):
+            if "HEAD" in files or "config" in files or "gitdir" in files:
+                found.append(Path(directory))
+            subdirs[:] = [d for d in subdirs if d not in ("objects", "refs", "logs", "lfs", "hooks", "info")]
+    return found
 
 
 def path_protections(project, agent_path):
@@ -1682,17 +1711,21 @@ def approval_changes(project, previous, data, grants, base_policy, project_ok=Fa
                                 "source": None})
 
         def level_for(top):
-            return "medium" if top in SENSITIVE_SETTINGS else "low"
+            # An agent group grants what agents.<name> grants; template home
+            # files include managed hooks and settings the agent obeys.
+            return "medium" if top in SENSITIVE_SETTINGS + ("(agent group files)", "(template home)") else "low"
         project_only = {k: v for k, v in data.items() if not k.startswith("(")}
         old_only = {k: v for k, v in old_project.items() if not k.startswith("(")}
         # Their effects are listed above: removals as the entries they drop.
         changes += settings_changes(old_only, project_only, SUMMARIZED_SETTINGS + tuple(SWITCHES)
                                     + ("path", "setEnv", "agentHome", "remove") + SERVER_KINDS, level_for)
         if isinstance(previous.get("base_configuration"), dict):
-            # agentHome: listed above as the effective mode.
+            # agentHome: listed above as the effective mode. An imported
+            # baseSettings holds only network/filesystem lists (anything else
+            # is refused), all listed above through their effect.
             for change in settings_changes(previous["base_configuration"], base_policy["configuration"],
-                                           ("network", "filesystem", "allowPty", "agentHome") + tuple(SWITCHES)
-                                           + SERVER_KINDS,
+                                           ("network", "filesystem", "allowPty", "agentHome", "(imported baseSettings)")
+                                           + tuple(SWITCHES) + SERVER_KINDS,
                                            level_for):
                 change["source"] = "global config"
                 changes.append(change)
@@ -5793,7 +5826,7 @@ def validate_agents(agents):
         entry = {}
         if "binary" in spec or not builtin:
             binary = spec.get("binary")
-            if not isinstance(binary, str) or not re.fullmatch(r"[A-Za-z0-9._+-]+", binary):
+            if not isinstance(binary, str) or not re.fullmatch(r"[A-Za-z0-9._+-]+", binary) or binary in (".", ".."):
                 fail(label + ".binary must be a bare executable name")
             entry["binary"] = binary
         homes = spec.get("homeEnv", {})
@@ -5802,7 +5835,7 @@ def validate_agents(agents):
         for variable, relative in homes.items():
             if not ENV_NAME.match(variable) or not env_allowed(variable):
                 fail(label + ".homeEnv cannot use " + json.dumps(variable, ensure_ascii=True))
-            if (not isinstance(relative, str) or not relative or os.path.isabs(relative)
+            if (not isinstance(relative, str) or not relative or "\0" in relative or os.path.isabs(relative)
                     or any(part in ("", ".", "..") for part in relative.split("/"))):
                 fail(label + ".homeEnv paths must be relative paths inside the private HOME")
         entry["homeEnv"] = dict(homes)
@@ -6794,6 +6827,13 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         # a symlink into agent-writable files (stowed dotfiles) is covered.
         notify_program = Path(profile["notify"][0])
         protected_paths += [notify_program, notify_program.resolve()]
+        # An interpreter's script (["/bin/sh", "/path/notify.sh"]) runs on
+        # the host just the same: deny every absolute file argument, present
+        # or not (a missing one could be created).
+        for argument in profile["notify"][1:]:
+            candidate = Path(os.path.expanduser(argument))
+            if candidate.is_absolute() and not candidate.is_dir():
+                protected_paths += [candidate, candidate.resolve()]
     additions = {
         "denyRead": ["/", literal(account_home())] + [literal(p) for p in mandatory_denials()] + grants["denyRead"],
         "allowRead": [literal(p) for p in read_paths] + grants["allowRead"],
@@ -7221,6 +7261,9 @@ def main(argv=None):
         if len(os.fsencode(socket_path)) > 103:
             fail("Messaging socket path exceeds the macOS Unix socket limit: " + str(socket_path))
         agent_args = ["--messaging-socket-path", str(socket_path)] + agent_args
+    # Only what precedes an agent-side "--" is parsed as options; the same
+    # text after it is a positional argument and does not count.
+    parsed = agent_args[:agent_args.index("--")] if "--" in agent_args else agent_args
     if args.command == "run" and args.unsafe and not args.check:
         unsafe, unsafe_env = profile.get("unsafeArgs"), profile.get("unsafeEnv", {})
         if unsafe is None and not unsafe_env:
@@ -7230,15 +7273,12 @@ def main(argv=None):
         if not unsafe and not unsafe_env and not args.show:
             print("srt-agent: --unsafe: " + args.agent + " has no permission prompts to skip; nothing added",
                   file=sys.stderr)
-        # Only what precedes an agent-side "--" is parsed as options; the
-        # same text after it is a positional argument and does not count.
-        parsed = agent_args[:agent_args.index("--")] if "--" in agent_args else agent_args
         for flag in reversed(list(dict.fromkeys(unsafe))):  # each flag once, even if listed twice
             if flag not in parsed:
                 agent_args = [flag] + agent_args
     if args.command == "run":
         for flag in reversed(profile.get("prependArgs", [])):
-            if flag not in agent_args:
+            if flag not in parsed:
                 agent_args = [flag] + agent_args
     python = sandbox_python(child_env)
     # mcpServers/lspServers: flags for every run, before the forwarded

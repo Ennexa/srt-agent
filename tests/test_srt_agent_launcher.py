@@ -75,6 +75,55 @@ class LauncherTest(unittest.TestCase):
             return self.sa.prepare("claude", self.project, self.config / "config.jsonc",
                                    require_project_approval=False)
 
+    def test_host_run_files_of_submodules_worktrees_and_devbox_are_write_denied(self):
+        git = self.project / ".git"
+        (git / "modules/sub/modules/inner/objects").mkdir(parents=True)
+        (git / "modules/sub/config").write_text("")
+        (git / "modules/sub/modules/inner/HEAD").write_text("")
+        (git / "worktrees/wt").mkdir(parents=True)
+        (git / "worktrees/wt/gitdir").write_text("")
+        denied = {str(p) for p in self.sa.host_exec_protections(self.project)}
+        for path in ("modules/sub/config", "modules/sub/hooks", "modules/sub/modules/inner/config",
+                     "modules/sub/modules/inner/hooks", "worktrees/wt/config.worktree"):
+            self.assertIn(str(git / path), denied)
+        self.assertNotIn(str(git / "modules/sub/modules/inner/objects/config"), denied)
+        self.assertIn(str(self.project / "devbox.json"), denied)
+
+    def test_a_linked_git_folder_is_denied_under_its_real_spelling(self):
+        real = self.base / "elsewhere.git"
+        (self.project / ".git").rmdir()
+        real.mkdir()
+        (self.project / ".git").symlink_to(real)
+        denied = {str(p) for p in self.sa.host_exec_protections(self.project)}
+        self.assertIn(str(real / "config"), denied)
+        self.assertIn(str(real / "hooks"), denied)
+
+    def test_notify_script_arguments_are_write_denied(self):
+        script = self.base / "scripts/notify.sh"
+        config = json.loads((self.config / "config.jsonc").read_text())
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {**config, "notify": {"command": ["/bin/sh", str(script), "--title", str(self.base)]}}))
+        deny = [entry if isinstance(entry, str) else entry["path"]
+                for entry in self.show()["policy"]["filesystem"]["denyWrite"]]
+        self.assertIn(str(script), deny)  # even before it exists
+        self.assertNotIn("--title", deny)
+        self.assertNotIn(str(self.base), deny)  # a folder argument is not a program
+
+    def test_prepend_args_ignore_text_after_an_agent_side_separator(self):
+        (self.base / "bin/codex").write_text("#!/bin/sh\n")
+        (self.base / "bin/codex").chmod(0o755)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "codex", "--", "exec", "--", "--no-daemon"])
+        command = json.loads(out.getvalue())["command"]
+        self.assertEqual(command.count("--no-daemon"), 2)
+
+    def test_agent_binary_and_home_env_values_are_checked_up_front(self):
+        for spec, message in (({"binary": ".."}, "bare executable"),
+                              ({"binary": "x", "homeEnv": {"X_HOME": "a\0b"}}, "relative paths")):
+            with self.assertRaisesRegex(RuntimeError, message):
+                self.sa.validate_agents({"mine": spec})
+
     def test_show_writes_nothing(self):
         before = self.tree()
         result = self.show()
@@ -448,6 +497,33 @@ class ApprovalPromptTest(unittest.TestCase):
         self.assertNotEqual(flat({"notify": {"command": ["/a", "x", "y"]}}),
                             flat({"notify": {"command": ["/a", "y", "x"]}}))
         self.assertEqual(flat({"passEnv": ["A", "B"]}), flat({"passEnv": ["B", "A"]}))
+
+    def test_agent_group_and_template_changes_are_medium(self):
+        # Same grants as agents.<name> in config.jsonc, so the same level.
+        (self.config / "groups/agent").mkdir(parents=True)
+        (self.config / "groups/agent/claude.jsonc").write_text(json.dumps({"network": {"allowedDomains": ["a.example"]}}))
+        grants, data, policy = self.state({})
+        previous = {"configuration": data, "base_configuration": policy["configuration"],
+                    "summary": self.sa.approval_summary(policy, grants)}
+        (self.config / "groups/agent/claude.jsonc").write_text(json.dumps({"network": {"allowedDomains": ["b.example"]}}))
+        (self.config / "home/common/.config/x.txt").write_text("changed")
+        grants, data, policy = self.state({})
+        changes = self.sa.approval_changes(self.project, previous, data, grants, policy)
+        self.assertEqual(self.find(changes, "b.example")["level"], "medium")
+        self.assertEqual(self.find(changes, "x.txt")["level"], "medium")
+
+    def test_imported_base_settings_are_not_listed_twice(self):
+        base = self.home / "base.json"
+        base.write_text(json.dumps({"network": {"allowedDomains": ["one.example"]}}))
+        config = json.loads((self.config / "config.jsonc").read_text())
+        (self.config / "config.jsonc").write_text(json.dumps({**config, "baseSettings": "~/base.json"}))
+        grants, data, policy = self.state({})
+        previous = {"configuration": data, "base_configuration": policy["configuration"],
+                    "summary": self.sa.approval_summary(policy, grants)}
+        base.write_text(json.dumps({"network": {"allowedDomains": ["one.example", "two.example"]}}))
+        grants, data, policy = self.state({})
+        changes = self.sa.approval_changes(self.project, previous, data, grants, policy)
+        self.assertEqual(len([c for c in changes if "two.example" in c["text"]]), 1, changes)
 
     def test_unchanged_effect_still_shows_something(self):
         grants, data, policy = self.state({})
