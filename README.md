@@ -158,7 +158,7 @@ The launcher then adds its own blocks — reads of `/` and your home, writes to 
   shared/home/                 used instead with agentHome "shared"
   srt-tmp/<agent>/             srt's own temp (agents: no access)
 
-~/Library/Caches/srt-agent/<name>-<id>/            project cache ({cache})
+~/Library/Caches/srt-agent/<name>-<id>/            project cache (${SRT_AGENT_PROJECT_CACHE_PATH})
 ~/.local/state/srt-agent/approvals/                approval records
 ~/.local/state/srt-agent/locks/                    one lock per project while approving or changing its file
 ~/.local/state/srt-agent/staging/                  allow-host/deny-host write the new project file here first
@@ -180,7 +180,7 @@ All config files are JSONC: `//` and `/* */` comments and trailing commas are al
 | `agents` | per-agent additions, and custom agents ([below](#agents-homes-and-storage)) |
 | `groups` | inline groups (group files are usually easier) |
 | `passEnv` | host variables to pass into the sandbox (`*` suffix = prefix) |
-| `setEnv` | variables to set (`~/` = your real home, `{cache}` = project cache) |
+| `setEnv` | variables to set (`~/` = your real home, `${SRT_AGENT_PROJECT_CACHE_PATH}` = project cache) |
 | `path` | extra folders appended to the agent `PATH` (readable, write-protected) |
 | `toolsVenv` | a shared read-only Python venv for every project |
 | `autoVenv` | use a project's `.venv` automatically |
@@ -209,7 +209,7 @@ This lets the agent read the history of every file in the repository, not just t
   "extends": ["lang/rust", "tool/build"],
   "filesystem": {"allowRead": ["."], "allowWrite": ["."]},
   "network": {"allowedDomains": ["api.example.com"]},
-  "setEnv": {"CARGO_HOME": "{cache}/cargo"},
+  "setEnv": {"CARGO_HOME": "${SRT_AGENT_PROJECT_CACHE_PATH}/cargo"},
   "remove": {"network": {"allowedDomains": ["github.com"]}},
 }
 ```
@@ -308,7 +308,7 @@ A group can bring its MCP and LSP servers with it. Write them once, in an agent-
 | `agents` | both | only these agents; default: every agent that can load the entry |
 
 - **The servers run inside the sandbox**, as children of the agent. This grants nothing: the group must still grant the files, domains and sockets they need (above, the token file).
-- **Values are literal.** Only a leading `~/` (your real home) and `{cache}` are expanded, as in `setEnv`. A value the agent itself would reinterpret is refused for that agent rather than escaped: `${` for Claude, and for pi an `env` value containing `${` or starting with `!`.
+- **Values are literal.** Only a leading `~/` (your real home) and `${SRT_AGENT_PROJECT_CACHE_PATH}` (anywhere in the value) are expanded, as in `setEnv`. A value the agent itself would reinterpret is refused for that agent rather than escaped: `${` for Claude, and for pi an `env` value containing `${` or starting with `!`.
 - **Names** use letters, digits, `-` and `_`; `my-server` and `my_server` count as the same name.
 - **Merging:** the global config, then the groups in `extends` order, then the project. A later entry with the same name replaces the earlier one whole, never field by field.
 - **Dropping one in a project:** `"remove": {"mcpServers": ["solidcraft-app"]}` (or `lspServers`) drops an inherited server before the project's own entries apply. Naming a server nothing defines is an error. A group's `remove` drops what earlier layers defined.
@@ -513,13 +513,15 @@ The file must be strict JSON (no comments) with srt's lists and switches only; a
 
 The environment is deny-by-default. Only terminal and locale variables, each agent's own documented settings (Claude: `ANTHROPIC_*`, `CLAUDE_CODE_*`; Codex: `OPENAI_*`; dsh: `DEEPSEEK_API_KEY`, `DSH_*`; pi: `PI_*`; agy: `AGY_*`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`) and names listed in `passEnv` reach the sandbox. Cloud, GitHub and SSH-agent credentials are not inherited unless listed. `srt` runs outside the sandbox, and of your variables it gets only the terminal and locale ones as real environment variables. Agent settings and `passEnv` values travel inside a single variable, `SRT_AGENT_CHILD_ENV`, and only the launcher's wrapper inside the sandbox turns them back into variables. So host-side tools never run with them (a passed `NODE_OPTIONS`, for example, doesn't affect `srt`'s own Node). They do still pass through `srt` and its host-side children as that one variable, so you're trusting the installed `srt` with your provider keys, as you would with any launcher.
 
-`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `{cache}`.
+`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `${SRT_AGENT_PROJECT_CACHE_PATH}`.
 
-`{cache}` at the start of a value names the project's own cache folder, `~/Library/Caches/srt-agent/<project>-<id>`, writable only for this project. It is outside the project, where srt's built-in blocks on `.vscode`, `.idea` and Git hooks do not apply, so crates and packages that ship such files unpack:
+`${SRT_AGENT_PROJECT_CACHE_PATH}` names the project's own cache folder, `~/Library/Caches/srt-agent/<project>-<id>`, writable only for this project. It is outside the project, where srt's built-in blocks on `.vscode`, `.idea` and Git hooks do not apply, so crates and packages that ship such files unpack:
 
 ```jsonc
-"setEnv": {"CARGO_HOME": "{cache}/cargo", "TMPDIR": "{cache}/tmp"}
+"setEnv": {"CARGO_HOME": "${SRT_AGENT_PROJECT_CACHE_PATH}/cargo", "TMPDIR": "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"}
 ```
+
+srt-agent replaces it itself, before the agent starts, wherever it appears in a value, so it also works inside options (`"JDK_JAVA_OPTIONS": "-Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}"`). Each one must start a path that stays inside the folder: it is followed by `/`, a separator (space, `:`, `;`, `,`, `=`, a quote) or the end of the value, and `..` is refused. Nothing else is expanded: `$HOME` or `${HOME}` stay as written. `${SRT_AGENT_` is reserved, so a misspelt name is an error rather than passed on. It was called `{cache}` before; a value still starting with `{cache}` is refused with the new name. `TMPDIR` must still start with it.
 
 ## Python
 
@@ -711,11 +713,11 @@ log stream --style compact --predicate 'sender == "Sandbox"'
 
 ## Security model and limits
 
-What the sandbox gives you: an agent can read only what is granted, write only its project, its own home and temp (and `{cache}` if used), reach only listed domains through srt's proxy, and see only the environment variables listed. It cannot change its own policy, approvals, groups, template or global instructions, nor plant commands on any `PATH` or in Git hooks.
+What the sandbox gives you: an agent can read only what is granted, write only its project, its own home and temp (and `${SRT_AGENT_PROJECT_CACHE_PATH}` if used), reach only listed domains through srt's proxy, and see only the environment variables listed. It cannot change its own policy, approvals, groups, template or global instructions, nor plant commands on any `PATH` or in Git hooks.
 
 What it does not:
 
-- Agents of one project share the project's files and its `{cache}`: separate homes keep credentials apart, not their work.
+- Agents of one project share the project's files and its `${SRT_AGENT_PROJECT_CACHE_PATH}`: separate homes keep credentials apart, not their work.
 - The macOS Keychain is not isolated by `HOME`.
 - `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones.
 - Any Unix socket you grant is a door to a process outside the sandbox (Docker's socket means root). The approval prompt warns about the common ones.

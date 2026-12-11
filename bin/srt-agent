@@ -190,7 +190,7 @@ config or the project file, written once and translated at every run:
                                      "extensionToLanguage": {".rs": "rust"}}}
 An MCP entry has command, args, env, cwd (not for Claude), or url with
 bearerTokenEnvVar, and optional "agents": [...]. Values are literal (only
-a leading ~/ and {cache} expand); what an agent would reinterpret (${ for
+a leading ~/ and ${SRT_AGENT_PROJECT_CACHE_PATH} anywhere expand); what an agent would reinterpret (${ for
 Claude; ${ or a leading ! in a pi env value) is refused for it. Later
 layers replace a same-name entry whole (- and _ count as the same name);
 "remove": {"mcpServers": ["name"]} drops an inherited one. Claude gets
@@ -245,12 +245,13 @@ every project again. A group file is bound only to the projects that
 extend it, directly or through another group: editing
 groups/php-common.jsonc re-asks only projects that reach it, and the
 approval prompt shows that file.
-A setEnv value starting with {cache} names this project's own cache folder,
-~/Library/Caches/srt-agent/<project>-<id>, created 0700 and writable only for
+${SRT_AGENT_PROJECT_CACHE_PATH} in a setEnv value, anywhere in it
+("-Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}"), names this project's own
+cache folder, ~/Library/Caches/srt-agent/<project>-<id>, created 0700 and writable only for
 this project. It lies outside the project, where srt's built-in blocks on
 .vscode/.idea/.git hooks do not apply, so crates that ship them unpack:
-    "setEnv": {"RUSTUP_HOME": "~/.rustup", "CARGO_HOME": "{cache}/cargo", "TMPDIR": "{cache}/tmp"}
-TMPDIR may be redirected, but only into {cache}: tests that create Git
+    "setEnv": {"RUSTUP_HOME": "~/.rustup", "CARGO_HOME": "${SRT_AGENT_PROJECT_CACHE_PATH}/cargo", "TMPDIR": "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"}
+TMPDIR may be redirected, but only into ${SRT_AGENT_PROJECT_CACHE_PATH}: tests that create Git
 repositories or rc files in temp folders need it. Delete that folder
 yourself when you retire a project.
 Without it, CARGO_HOME stays in the private HOME, so each project has its own crate
@@ -445,7 +446,7 @@ A nested agent (codex started inside a Claude session) uses config dirs
 inside the CALLING agent's home, so it signs in separately from launching
 that agent directly; this is deliberate.
 Separate homes keep credentials apart, but agents of one project still
-share its files and its {cache}: they are not isolated from each other's
+share its files and its ${SRT_AGENT_PROJECT_CACHE_PATH}: they are not isolated from each other's
 work. The macOS Keychain is not isolated by HOME either.
 Generated policies live in the protected
 ~/.local/state/srt-agent/policies/<project-hash>/<agent>-*.json.
@@ -2723,7 +2724,7 @@ TOOLS_PYTHON = "toolpy"
 # writes still follow the policy, so pointing one at a host folder needs a
 # matching allowRead and never grants writes outside the project.
 OVERRIDABLE_ENV = {"RUSTUP_HOME", "CARGO_HOME", "TMPDIR"}
-# Overridable only into this project's {cache} folder: tests that create
+# Overridable only into this project's ${SRT_AGENT_PROJECT_CACHE_PATH} folder: tests that create
 # Git repositories or shell rc files in temp folders hit srt's built-in
 # blocks inside the project, but not in the cache outside it.
 CACHE_ONLY_ENV = {"TMPDIR"}
@@ -3956,10 +3957,11 @@ def validate_set_env(values, label):
         if not ENV_NAME.match(name) or not isinstance(value, str) or "\0" in value:
             fail(label + " must map variable names to strings")
         if name in CACHE_ONLY_ENV:
-            if not uses_cache(value):
-                fail(label + "." + name + ' may only be set to a {cache} folder, e.g. "{cache}/tmp"')
+            if not starts_with_cache(value) or value.count(CACHE_PLACEHOLDER) != 1:
+                fail(label + "." + name + ' may only be set to a ${SRT_AGENT_PROJECT_CACHE_PATH} folder, e.g. "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"')
         elif not env_allowed(name):
             fail(label + " cannot set launcher-managed variable " + name)
+        check_cache_references(value, label + "." + name)
     return dict(values)
 
 
@@ -4577,8 +4579,7 @@ def server_text(value, where, empty=False):
         value.encode("utf-8")
     except UnicodeEncodeError:
         fail(where + " is not valid Unicode")
-    if uses_cache(value) and ".." in Path(value[len(CACHE_PLACEHOLDER):].lstrip("/")).parts:
-        fail(where + ": {cache} values must stay inside the cache folder")
+    check_cache_references(value, where)
     return value
 
 
@@ -4595,7 +4596,7 @@ def validate_server_names(names, where):
 
 def validate_servers(kind, value, label):
     # One layer's mcpServers or lspServers: {name: entry}. Values are
-    # literal; only a leading ~/ or {cache} is expanded, at launch.
+    # literal; only a leading ~/ and every ${SRT_AGENT_PROJECT_CACHE_PATH} are expanded, at launch.
     if not isinstance(value, dict):
         fail(label + ": " + kind + " must be an object of name: server")
     seen = {}
@@ -4732,7 +4733,7 @@ def merge_servers(base_policy, grants):
 
 def resolve_server(config, project):
     # The values the agent receives: a leading ~/ is your account home,
-    # {cache} this project's cache folder; nothing else is expanded.
+    # every ${SRT_AGENT_PROJECT_CACHE_PATH} this project's cache folder; nothing else is expanded.
     resolved = copy.deepcopy(config)
     for key in ("command", "cwd"):
         if key in resolved:
@@ -4784,7 +4785,7 @@ def check_server_targets(project, base_policy, grants):
     # At approval and at launch: an entry whose agents names an agent that
     # cannot load it is a configuration error, so a project never approves
     # a setup its own agents can't load. Judged on the values the launch
-    # uses, with ~/ and {cache} expanded.
+    # uses, with ~/ and ${SRT_AGENT_PROJECT_CACHE_PATH} expanded.
     merged, _ = merge_servers(base_policy, grants)
     custom = base_policy["launcher_options"].get("agents", {})
     for kind in SERVER_KINDS:
@@ -5479,7 +5480,10 @@ def launch_servers(plan, project, home, cwd, agent_args, sandbox_env, launch_dir
     return flags, notices, directory
 
 
-CACHE_PLACEHOLDER = "{cache}"
+CACHE_PLACEHOLDER = "${SRT_AGENT_PROJECT_CACHE_PATH}"
+# The name before 2026-12: a value still starting with it is refused with a
+# pointer to the new one, rather than passed through unexpanded.
+OLD_CACHE_PLACEHOLDER = "{cache}"
 
 
 STORAGE_FORMAT = 1
@@ -5573,22 +5577,47 @@ def project_storage(project):
     fail("Could not create the agent storage identity record: " + str(record))
 
 
+# ${SRT_AGENT_PROJECT_CACHE_PATH} may appear anywhere in a value ("-Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}/java"),
+# but only as a whole path start: followed by the end, "/" or a separator.
+# "${SRT_AGENT_PROJECT_CACHE_PATH}foo" would name a sibling of the cache folder and is refused.
+CACHE_REFERENCE = re.compile(re.escape(CACHE_PLACEHOLDER) + r"(?P<next>[/\s:;,='\"]|$)(?P<path>[^\s:;,'\"]*)")
+
+
 def uses_cache(value):
+    return CACHE_PLACEHOLDER in value
+
+
+def starts_with_cache(value):
     return value == CACHE_PLACEHOLDER or value.startswith(CACHE_PLACEHOLDER + "/")
 
 
+def check_cache_references(value, where):
+    if value.startswith(OLD_CACHE_PLACEHOLDER):
+        fail(where + ": {cache} was renamed to " + CACHE_PLACEHOLDER + ": " + value)
+    if value.count("${SRT_AGENT_") != value.count(CACHE_PLACEHOLDER):
+        fail(where + ": unknown ${SRT_AGENT_...} variable (only " + CACHE_PLACEHOLDER + " is expanded): " + value)
+    if not uses_cache(value):
+        return
+    # Every ${SRT_AGENT_PROJECT_CACHE_PATH} must start a path that stays inside the cache folder.
+    found = list(CACHE_REFERENCE.finditer(value))
+    if len(found) != value.count(CACHE_PLACEHOLDER):
+        fail(where + ": ${SRT_AGENT_PROJECT_CACHE_PATH} must be followed by /, a separator or the end: " + value)
+    for match in found:
+        path = (match.group("next") + match.group("path")) if match.group("next") == "/" else ""
+        if ".." in Path(path.lstrip("/")).parts:
+            fail(where + ": ${SRT_AGENT_PROJECT_CACHE_PATH} values must stay inside the cache folder: " + value)
+
+
 def expand_env_value(value, project=None):
-    # Only a leading ~/ (your account home) or {cache} (this project's cache
-    # folder) expands; anything else is passed through as written.
+    # A leading ~/ (your account home) and every ${SRT_AGENT_PROJECT_CACHE_PATH} (this project's
+    # cache folder) expand; anything else is passed through as written.
     if value.startswith("~/"):
-        return str(account_home() / value[2:])
+        value = str(account_home() / value[2:])
+    check_cache_references(value, "setEnv")
     if uses_cache(value):
-        rest = value[len(CACHE_PLACEHOLDER):].lstrip("/")
-        if ".." in Path(rest).parts:
-            fail("{cache} values must stay inside the cache folder: " + value)
         if project is None:
-            fail("{cache} needs a project")
-        return str(project_cache_dir(project) / rest) if rest else str(project_cache_dir(project))
+            fail("${SRT_AGENT_PROJECT_CACHE_PATH} needs a project")
+        value = value.replace(CACHE_PLACEHOLDER, str(project_cache_dir(project)))
     return value
 
 
@@ -6832,7 +6861,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     cache_paths = []
     cache = None
     # Global setEnv, then the project's, then the agent's own; run --unsafe
-    # adds the agent's unsafeEnv last, with the same checks and {cache}.
+    # adds the agent's unsafeEnv last, with the same checks and ${SRT_AGENT_PROJECT_CACHE_PATH}.
     merged_set_env = {**options.get("setEnv", {}), **project_launcher.get("setEnv", {}), **profile["setEnv"],
                       **(profile.get("unsafeEnv", {}) if unsafe else {})}
     if any(uses_cache(value) for value in merged_set_env.values()):
@@ -6975,8 +7004,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         if name in child_env and name not in OVERRIDABLE_ENV:
             fail("setEnv cannot override launcher-managed " + name)
         if name in CACHE_ONLY_ENV:
-            if not uses_cache(value):
-                fail(name + " may only be set to a {cache} folder, e.g. \"{cache}/tmp\"")
+            if not starts_with_cache(value) or value.count(CACHE_PLACEHOLDER) != 1:
+                fail(name + " may only be set to a ${SRT_AGENT_PROJECT_CACHE_PATH} folder, e.g. \"${SRT_AGENT_PROJECT_CACHE_PATH}/tmp\"")
             rest = value[len(CACHE_PLACEHOLDER):].lstrip("/")
             expand_env_value(value, project)  # rejects ".." before any mkdir
             # Must exist before tools use it; O_NOFOLLOW walk, so a symlink

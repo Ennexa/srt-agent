@@ -144,10 +144,10 @@ class ValidationTest(ServersTest):
             ({"x": {"command": "a", "env": {"1BAD": "v"}}}, "variable names"),
             ({"x": {"command": "a", "env": {"OK": 1}}}, "env.OK must be"),
             ({"x": {"command": "a\u0000b"}}, "without NUL"),
-            ({"x": {"command": "{cache}/../escape"}}, "inside the cache folder"),
-            ({"x": {"command": "a", "args": ["{cache}/../outside"], "agents": ["codex"]}}, "inside the cache folder"),
-            ({"x": {"command": "a", "env": {"A": "{cache}/../o"}}}, "inside the cache folder"),
-            ({"x": {"command": "a", "cwd": "{cache}/.."}}, "inside the cache folder"),
+            ({"x": {"command": "${SRT_AGENT_PROJECT_CACHE_PATH}/../escape"}}, "inside the cache folder"),
+            ({"x": {"command": "a", "args": ["${SRT_AGENT_PROJECT_CACHE_PATH}/../outside"], "agents": ["codex"]}}, "inside the cache folder"),
+            ({"x": {"command": "a", "env": {"A": "${SRT_AGENT_PROJECT_CACHE_PATH}/../o"}}}, "inside the cache folder"),
+            ({"x": {"command": "a", "cwd": "${SRT_AGENT_PROJECT_CACHE_PATH}/.."}}, "inside the cache folder"),
             ({"x": {"url": "ftp://h.example/"}}, "http:// or https://"),
             ({"x": {"url": "https://h.example/", "args": []}}, "args is for command servers"),
             ({"x": {"command": "a", "bearerTokenEnvVar": "TOKEN"}}, "for url servers"),
@@ -169,8 +169,8 @@ class ValidationTest(ServersTest):
                      "does not support cwd", "lspServers")
 
     def test_a_valid_entry_and_the_expansions(self):
-        self.write_project({"mcpServers": {"tool": {"command": "~/bin/tool", "args": ["~/x", "{cache}/db", "$HOME"],
-                                                    "env": {"A": "~/a"}, "cwd": "{cache}"}}})
+        self.write_project({"mcpServers": {"tool": {"command": "~/bin/tool", "args": ["~/x", "${SRT_AGENT_PROJECT_CACHE_PATH}/db", "$HOME"],
+                                                    "env": {"A": "~/a"}, "cwd": "${SRT_AGENT_PROJECT_CACHE_PATH}"}}})
         grants, _, _, policy = self.state()
         plan = self.sa.server_plan(self.project, policy, grants, "codex")
         config = plan["load"]["mcpServers"][0]["config"]

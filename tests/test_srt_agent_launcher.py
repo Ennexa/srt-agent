@@ -177,14 +177,47 @@ class LauncherTest(unittest.TestCase):
         (self.base / "bin/mine").write_text("#!/bin/sh\n")
         (self.base / "bin/mine").chmod(0o755)
         (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "agents": {"mine": {
-            "binary": "mine", "unsafeEnv": {"TMPDIR": "{cache}/tmp", "MINE_HOME": "~/x"}}}}))
+            "binary": "mine", "unsafeEnv": {"TMPDIR": "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp", "MINE_HOME": "~/x"}}}}))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.sa.main(["run", "--show", "--unsafe", "mine"])
         environment = json.loads(out.getvalue())["environment"]
-        self.assertNotIn("{cache}", environment["TMPDIR"])
+        self.assertNotIn("${SRT_AGENT_PROJECT_CACHE_PATH}", environment["TMPDIR"])
         self.assertEqual(environment["TMP"], environment["TMPDIR"])
         self.assertEqual(environment["MINE_HOME"], str(self.home / "x"))
+
+    def shown_environment(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "claude"])
+        return json.loads(out.getvalue())["environment"]
+
+    def test_cache_path_expands_inside_a_value(self):
+        self.write_project({"setEnv": {"JDK_JAVA_OPTIONS": "-Xss2m -Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}/java",
+                                       "BOTH": "${SRT_AGENT_PROJECT_CACHE_PATH}/a:${SRT_AGENT_PROJECT_CACHE_PATH}"}})
+        environment = self.shown_environment()
+        cache = str(self.sa.project_cache_dir(self.project))
+        self.assertEqual(environment["JDK_JAVA_OPTIONS"], "-Xss2m -Djava.io.tmpdir=" + cache + "/java")
+        self.assertEqual(environment["BOTH"], cache + "/a:" + cache)
+
+    def test_cache_path_misuse_is_refused(self):
+        for value, message in [
+                ("-Dx=${SRT_AGENT_PROJECT_CACHE_PATH}/../escape", "inside the cache folder"),
+                ("${SRT_AGENT_PROJECT_CACHE_PATH}sibling", "must be followed by"),
+                ("{cache}/old", "renamed to"),
+                ("${SRT_AGENT_CACHE_DIR}/typo", "unknown"),
+        ]:
+            with self.subTest(value=value):
+                self.write_project({"setEnv": {"OPTS": value}})
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.shown_environment()
+        self.write_project({"setEnv": {"TMPDIR": "x ${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"}})
+        with self.assertRaisesRegex(RuntimeError, "may only be set to"):
+            self.shown_environment()
+
+    def test_literal_braces_and_other_variables_pass_through(self):
+        self.write_project({"setEnv": {"FMT": "{name}: {cache} ${HOME}"}})
+        self.assertEqual(self.shown_environment()["FMT"], "{name}: {cache} ${HOME}")
 
     def test_unsafe_for_codex_pi_and_custom_agents(self):
         bindir = self.base / "bin"
