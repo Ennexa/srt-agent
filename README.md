@@ -333,6 +333,20 @@ An entry an agent can't load is skipped for that agent with one line at launch, 
 
 This is a check at launch, not a guarantee for the whole session: a server another session adds afterwards (`claude mcp add`) isn't seen. Then Claude's own precedence decides, Codex merges the two for that session only (`-c` is never saved), and pi's own entry wins. The next launch skips the managed one.
 
+### A browser for agents (`tool/browser`)
+
+A visible browser can't run inside srt: Chromium needs a Unix socket in a random temp folder for its profile lock, and its window needs Mach services (window server, pasteboard, per-process names) that the sandbox doesn't allow. [`examples/groups/tool/browser.jsonc`](examples/groups/tool/browser.jsonc) therefore splits the work:
+
+- **[`srt-edge`](examples/groups/tool/srt-edge) `[--foreground] [PROJECT_DIR]`**, run by you in the project, starts [`srt-agent proxy --detach`](#a-proxy-for-programs-outside-the-sandbox-srt-agent-proxy) (asking for approval first if needed) and then Microsoft Edge, outside the sandbox: one profile per project (`~/Library/Application Support/srt-agent-edge/<project>-<id>`), DevTools on `127.0.0.1:20000+n`, and the proxy on `127.0.0.1:30000+n` for all its traffic, where n comes from the project id. It returns your prompt and stops the proxy when Edge quits. With `--foreground` it stays until then, and Ctrl-C stops the proxy (leaving Edge without network). If the project's proxy is already running, it only opens Edge.
+- **Playwright MCP runs inside the sandbox** and connects to Edge's DevTools port.
+- Logins and the cart stay in the Edge profile, so you can check out yourself later with `srt-edge` alone.
+
+Setup: `srt-agent group create tool/node --tool node --tool npx`, copy `browser.jsonc` to `~/.config/srt-agent/groups/tool/`, [`net/cdn.jsonc`](examples/groups/net/cdn.jsonc) (common public CDNs such as `code.jquery.com`, which `tool/browser` extends) to `~/.config/srt-agent/groups/net/`, and `srt-edge` anywhere on your PATH, add `"tool/browser"` to the project's `extends`, and allow the shop's hosts (`srt-agent project allow-host -w HOST:443`). Then `srt-edge`, and the agent in another terminal. The group turns on `allowLocalBinding`, which also lets agents run and reach other servers on this Mac. Through `net/cdn`, the project's agents can also reach those CDNs, and unpkg and jsDelivr serve any published npm package or GitHub file.
+
+Live `allow-host` changes reach the running proxy. Hosts it refused are in its log, `~/.local/state/srt-agent/proxy/<project>-<id>.log`.
+
+This is a guard rail, not a boundary: through DevTools an agent controls a browser that isn't sandboxed, so a deliberate one could open a context without the proxy, open `file://` pages or save downloads. Start Edge only while an agent should use it.
+
 ## Generating groups for tools
 
 ```sh
@@ -445,7 +459,7 @@ What it does and does not promise:
 - **Network lists only.** Filesystem rules cannot change while a session runs.
 - **Failures close the channel.** A write that fails or takes longer than `controlWriteTimeoutSeconds` (1–30) closes the channel for the rest of the session, and the result is reported as unknown: srt keeps the last policy it applied, which may or may not include that update.
 
-Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal, srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
+Live changes are off for `exec`, `--check`, `--show`, `--no-pty-isolation`, launches without a terminal (except `proxy --detach`, which has none by design), srt older than 0.0.81 (the version the probes were run against), and policies with `parentProxy`, `mitmProxy`, `httpProxyPort`, `socksProxyPort` or `strictAllowlist`. A launch says why when `live` is on but cannot be used, and `--show` reports it as `live_network_changes`.
 
 **What sends updates:** `srt-agent project allow-host` and `deny-host`. Once the change is confirmed (a temporary one), or saved and approved (`--write`), they hand it to the project's running sessions that have live changes on (the chosen ones, for a temporary change; all, for a saved one), wait up to `liveReplySeconds` (0–30, default 3) and print one line per session: `sent`, `skipped: …`, `refused: …`, `unknown`, or `no reply` (it may still apply it; it applies on the next launch in any case). A session only takes a change made from the approved settings it runs under; one started under other settings answers `not sent` and gets it at its next launch. A temporary change leaves the saved settings as they are, so the session stays in step with them and later changes still reach it.
 
@@ -459,6 +473,18 @@ With `notify` configured, the session helper also runs it once per change it sen
 ```jsonc
 "networkApproval": {"live": true, "controlWriteTimeoutSeconds": 2, "liveReplySeconds": 3},
 ```
+
+### A proxy for programs outside the sandbox (`srt-agent proxy`)
+
+`srt-agent proxy`, run in a project, serves an HTTP proxy on `127.0.0.1` that applies that project's network policy to programs outside the sandbox, such as a browser an agent drives (see [`tool/browser`](#a-browser-for-agents-toolbrowser)). Point a program at it and srt's allowlist decides each of its connections, exactly as for the project's agents.
+
+- **Where it runs:** inside srt, in a sandbox of its own named `proxy`: the imported file, global config, groups and project file, and nothing any agent adds (no agent domains, variables, MCP servers or messaging). Local binding is on for it, since it listens. It needs the project's approval like any launch, and its storage (`agents/proxy`) is write-protected for every agent. `proxy` is reserved: no agent may take the name.
+- **How it forwards:** each request goes on to srt's own proxy with srt's credentials added. HTTPS (and `wss://`) tunnels are spliced once srt accepts them; a refused host gets srt's own 403. Plain `http://` requests are sent one per connection.
+- **Port:** `30000 + (first 8 hex digits of the project id) mod 10000` unless `--port` says otherwise, so each project keeps its own. A second proxy for the same project says the port is taken.
+- **Live changes:** it registers like an agent session (`project sessions` lists it as `proxy`), so `allow-host` and `deny-host` reach it while it runs. That needs `networkApproval.live`, and a terminal unless it is detached.
+- **Refused hosts** are logged (`srt-agent proxy: refused cdn.example.com:443 (403 Forbidden)`), so you can see what a page still needs. Plain `http://` refusals are not logged.
+- **`--detach`:** the approval prompt, if any, comes first, in your terminal. The proxy then runs in a session of its own with no terminal (stdin `/dev/null`), logging to `~/.local/state/srt-agent/proxy/<project>-<id>.log`, which agents can neither read nor write and which each start replaces. The command returns once the proxy listens and prints its pid, which is also its process group: stop it with `kill -TERM -<pid>`. If the proxy stops or doesn't listen within 30 seconds, it fails with the log's last lines. Live changes stay on without the terminal: the terminal rule exists so that nothing inside a sandbox can type into your terminal to approve its own requests, and a detached proxy runs no agent and has no terminal.
+- **Limits:** any program on this Mac can use the proxy while it runs; it reaches only what the project allows. It decides only for programs that use it: a program outside the sandbox can always connect directly instead.
 
 ## Switches
 
@@ -571,6 +597,7 @@ srt-agent project init [-e|--extends a,b] | approve | revoke
 srt-agent project allow-host | deny-host [--session ID[,ID...]] HOST:PORT... # temporary
 srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # saved
 srt-agent project sessions
+srt-agent proxy [--port PORT] [--detach] [--show]    # the project's network policy as an HTTP proxy
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--no-path] [--force]
 srt-agent group update NAME
 ```
@@ -720,6 +747,7 @@ What it does not:
 - Agents of one project share the project's files and its `${SRT_AGENT_PROJECT_CACHE_PATH}`: separate homes keep credentials apart, not their work.
 - The macOS Keychain is not isolated by `HOME`.
 - `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones.
+- `srt-agent proxy` limits only the programs that choose to use it. A program outside the sandbox that an agent controls (a browser through DevTools) can be steered around it.
 - Any Unix socket you grant is a door to a process outside the sandbox (Docker's socket means root). The approval prompt warns about the common ones.
 - An agent can run `sudo`; it still needs your password. Never approve a password or Touch ID prompt you did not start yourself.
 - The ineffective-`denyRead` check is the launcher's reading of srt's glob syntax, not srt's own matcher.

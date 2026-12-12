@@ -1,0 +1,44 @@
+// srt-agent group "tool/browser": Playwright MCP driving a Chromium browser
+// that runs outside the sandbox, over its DevTools port. Projects use it with
+// "extends": ["tool/browser"]. srt-edge starts Microsoft Edge for it; any
+// Chromium browser started the same way (profile, DevTools port, proxy) works.
+// Copy this file to ~/.config/srt-agent/groups/tool/browser.jsonc.
+//
+// In the project folder, on the host, run srt-edge (examples/groups/tool): it
+// starts srt-agent proxy (this project's network policy on 127.0.0.1:30000+n)
+// and Edge with this project's profile, DevTools on 127.0.0.1:20000+n and that
+// proxy, and stops the proxy when Edge quits. Then start the agent: this
+// group's MCP server connects to the DevTools port.
+//
+// This is a guard rail, not a boundary: Edge runs outside the sandbox and the
+// agent controls it through DevTools, so a deliberate agent could open a
+// context without the proxy, open file:// pages or save downloads. Start Edge
+// only while you want an agent to use it.
+{
+  // node and npx: srt-agent group create tool/node --tool node --tool npx.
+  // net/cdn: common public CDNs (examples/groups/net/cdn.jsonc).
+  "extends": ["tool/node", "net/cdn"],
+  "network": {
+    // Reach Edge's DevTools port on 127.0.0.1 (this also lets agents run and
+    // reach other servers on this Mac).
+    "allowLocalBinding": true,
+    // npx downloads @playwright/mcp.
+    "allowedDomains": ["registry.npmjs.org:443"],
+  },
+  "mcpServers": {
+    "playwright": {
+      // $1 is the project's cache folder, whose name ends in the project id
+      // (24 hex digits). n = (its first 8 hex digits) mod 10000; srt-agent
+      // and srt-edge compute the same from the project folder. No "${" here:
+      // Claude would expand it, and srt-agent refuses that.
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "id=$(basename \"$1\" | rev | cut -c1-24 | rev); exec npx -y @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:$((20000 + 0x$(printf %s \"$id\" | cut -c1-8) % 10000))",
+        "tool/browser",
+        "${SRT_AGENT_PROJECT_CACHE_PATH}",
+      ],
+      "env": {"npm_config_cache": "${SRT_AGENT_PROJECT_CACHE_PATH}/npm"},
+    },
+  },
+}

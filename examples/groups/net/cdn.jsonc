@@ -1,0 +1,47 @@
+// srt-agent group "net/cdn": the public CDNs that web pages commonly load
+// libraries, styles and fonts from. Copy this file to
+// ~/.config/srt-agent/groups/net/cdn.jsonc. tool/browser extends it, so
+// pages in the agent's browser load without allowing these one by one.
+//
+// Exact hosts, HTTPS only. Every agent of a project that extends this group
+// (directly or through tool/browser) can reach them too, not just the
+// browser: unpkg and jsDelivr serve any published npm package or GitHub
+// file, so an agent can fetch arbitrary code through them.
+//
+// Left out on purpose:
+// - polyfill.io and cdn.polyfill.io: taken over in 2024 and used to serve
+//   malicious scripts.
+// - Shared hosting domains (*.cloudfront.net, *.akamaihd.net, *.azureedge.net,
+//   *.b-cdn.net, ...): anyone can serve anything from them. Allow a shop's
+//   own subdomain there with srt-agent project allow-host when its page needs it.
+// - Captcha and analytics hosts (www.google.com, www.gstatic.com,
+//   challenges.cloudflare.com, hcaptcha.com, ...): per site, as needed.
+{
+  "network": {
+    "allowedDomains": [
+      // jQuery
+      "code.jquery.com:443",
+      // jsDelivr (also serves the Bootstrap CDN hosts' content)
+      "cdn.jsdelivr.net:443",
+      "fastly.jsdelivr.net:443",
+      // cdnjs
+      "cdnjs.cloudflare.com:443",
+      // unpkg
+      "unpkg.com:443",
+      // Google Hosted Libraries and Google Fonts
+      "ajax.googleapis.com:443",
+      "fonts.googleapis.com:443",
+      "fonts.gstatic.com:443",
+      // Microsoft Ajax CDN
+      "ajax.aspnetcdn.com:443",
+      // Bootstrap CDN
+      "stackpath.bootstrapcdn.com:443",
+      "maxcdn.bootstrapcdn.com:443",
+      "cdn.bootstrapcdn.com:443",
+      // Font Awesome
+      "use.fontawesome.com:443",
+      "kit.fontawesome.com:443",
+      "ka-f.fontawesome.com:443",
+    ],
+  },
+}

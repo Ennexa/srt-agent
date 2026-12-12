@@ -30,6 +30,7 @@ test:
 	/usr/bin/python3 -I tests/test_srt_agent_notify.py
 	/usr/bin/python3 -I tests/test_srt_agent_launcher.py
 	/usr/bin/python3 -I tests/test_srt_agent_servers.py
+	/usr/bin/python3 -I tests/test_srt_agent_proxy.py
 
 integration:
 	/usr/bin/python3 -I tests/integration_srt.py

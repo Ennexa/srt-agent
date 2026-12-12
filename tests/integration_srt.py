@@ -264,6 +264,56 @@ class SeatbeltTest(unittest.TestCase):
         self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.net")
 
     @network
+    def test_the_proxy_command_applies_the_project_policy_to_host_programs(self):
+        # srt-agent proxy: a listener inside srt, used by curl outside it
+        # (as a browser would be). Allowed hosts pass, others get srt's 403.
+        with contextlib.closing(__import__("socket").socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        captured = {}
+
+        def execve(path, argv, env):
+            captured.update(argv=argv, env=env)
+            raise Captured()
+
+        with mock.patch.object(os, "execve", execve), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.sa.main(["proxy", "--settings", str(self.settings), "--project", str(self.project),
+                              "--no-pty-isolation", "--port", str(port)])
+            except Captured:
+                pass
+        self.assertTrue(captured, "the launcher did not reach exec")
+        process = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            ready, _, _ = select.select([process.stdout], [], [], 60)
+            line = process.stdout.readline() if ready else ""
+            self.assertIn("listening on http://127.0.0.1:" + str(port), line,
+                          "the proxy did not start: " + (process.stderr.read() if process.poll() is not None else ""))
+            proxy = "http://127.0.0.1:" + str(port)
+
+            def curl(url):
+                return subprocess.run(["/usr/bin/curl", "-sS", "--fail", "--max-time", "30", "-o", "/dev/null",
+                                       "-x", proxy, url], capture_output=True, text=True, timeout=60)
+            for url in ("https://example.com", "http://example.com"):
+                result = curl(url)
+                self.assertEqual(result.returncode, 0, "expected to work through the proxy: " + url + "\n"
+                                 + result.stderr)
+            result = curl("https://example.net")
+            self.assertNotEqual(result.returncode, 0, "expected srt to refuse example.net")
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, 15)
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, 9)
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+
+    @network
     def test_an_extended_group_grants_its_domains(self):
         self.refused("/usr/bin/curl -sS --fail --max-time 30 -o /dev/null https://example.org")
         self.write_project({"extends": ["data"]})
@@ -500,6 +550,73 @@ class SeatbeltTest(unittest.TestCase):
         while self.sa.live_sessions(self.project) and time.monotonic() < deadline:
             time.sleep(0.2)
         self.assertEqual(self.sa.live_sessions(self.project), [])
+
+    @network
+    def test_a_detached_proxy_takes_live_changes_and_stops_with_its_group(self):
+        # srt-agent proxy --detach: no terminal, live changes still on;
+        # kill -TERM -<pid> stops srt and the forwarder inside it.
+        with contextlib.closing(__import__("socket").socket()) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        reader, writer = os.pipe()
+        launcher = os.fork()
+        if launcher == 0:  # never returns into the test runner
+            code = 1
+            try:
+                os.close(reader)
+                os.dup2(writer, 1)
+                # Only fd 1 may hold the pipe: the detached child and its
+                # session helper (forked, never exec'd) inherit every open
+                # descriptor, and would keep the pipe open for the session.
+                os.close(writer)
+                sys.stderr = io.StringIO()
+                self.sa.main(["proxy", "--settings", str(self.live_settings()), "--project", str(self.project),
+                              "--port", str(port), "--detach"])
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else 1
+            except BaseException:
+                pass
+            os._exit(code)
+        os.close(writer)
+        with os.fdopen(reader) as output:
+            # The pid line; never read to EOF (see above).
+            ready, _, _ = select.select([output], [], [], 90)
+            printed = output.readline() if ready else ""
+        deadline = time.monotonic() + 30
+        while True:
+            done, status = os.waitpid(launcher, os.WNOHANG)
+            if done or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        if not done:
+            os.kill(launcher, 9)
+            _, status = os.waitpid(launcher, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, "proxy --detach failed: " + printed)
+        pid = int(printed.split()[0])
+        proxy = "http://127.0.0.1:" + str(port)
+
+        def curl(url):
+            return subprocess.run(["/usr/bin/curl", "-sS", "--fail", "--max-time", "30", "-o", "/dev/null",
+                                   "-x", proxy, url], capture_output=True, text=True, timeout=60).returncode
+        try:
+            self.assertNotEqual(curl("https://example.net"), 0, "example.net was allowed before allow-host")
+            self.deliver("allow", "example.net:443")()
+            self.assertTrue(any(line.endswith("example.net:443: sent") for line in self.delivered), self.delivered)
+            self.assertEqual(curl("https://example.net"), 0, "the live allow did not reach the detached proxy")
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, 15)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                __import__("socket").create_connection(("127.0.0.1", port), timeout=1).close()
+            except OSError:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("the proxy still listens after kill -TERM -" + str(pid))
+        log = self.sa.proxy_log_path(self.project).read_text()
+        self.assertIn("refused example.net:443", log)
 
     @network
     def test_deny_host_reaches_a_running_session(self):

@@ -1,0 +1,101 @@
+#!/bin/sh
+# srt-edge [--foreground] [PROJECT_DIR]: open Microsoft Edge for an srt-agent
+# project, outside the sandbox, with that project's own profile and DevTools
+# port, its traffic going through srt-agent proxy (the project's network
+# policy). It starts the proxy (approval, if needed, is asked here), opens
+# Edge, and stops the proxy when Edge quits. By default it then returns your
+# prompt and watches Edge in the background; with --foreground it stays until
+# Edge quits, and Ctrl-C stops the proxy. If the project's proxy is already
+# running, it only opens Edge. The tool/browser group connects the project's
+# agents to the DevTools port.
+#   Profile:  ~/Library/Application Support/srt-agent-edge/<project>-<id>
+#   n = (first 8 hex digits of the project id) mod 10000
+#   DevTools: 127.0.0.1:20000+n    Proxy (srt-agent proxy): 127.0.0.1:30000+n
+# The <id> is srt-agent's project id: sha256 of the resolved project path, 24 hex digits.
+set -eu
+foreground=
+case ${1:-} in
+    --foreground) foreground=1; shift;;
+    -h|--help) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 0;;
+    -*) printf 'srt-edge: unknown option %s\n' "$1" >&2; exit 2;;
+esac
+project=$(cd "${1:-.}" && pwd -P)
+hash=$(printf %s "$project" | shasum -a 256 | cut -c1-24)
+name=$(basename "$project" | LC_ALL=C tr -c 'A-Za-z0-9._-' _ | cut -c1-40)
+n=$((0x$(printf %s "$hash" | cut -c1-8) % 10000))
+profile="$HOME/Library/Application Support/srt-agent-edge/${name:-project}-$hash"
+devtools=$((20000 + n))
+proxy=$((30000 + n))
+
+say() { printf 'srt-edge: %s\n' "$*" >&2; }
+proxy_up() { /usr/bin/nc -z 127.0.0.1 "$proxy" >/dev/null 2>&1; }
+edge_pid() {
+    # The Edge holding the profile: its SingletonLock names "<host>-<pid>".
+    lock=$(readlink "$profile/SingletonLock" 2>/dev/null) || return 1
+    pid=${lock##*-}
+    case $pid in ''|*[!0-9]*) return 1;; esac
+    kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+open_edge() {
+    # <-loopback>: send localhost through the proxy too (srt refuses it).
+    # disable_non_proxied_udp: no WebRTC traffic around the proxy.
+    open -na "Microsoft Edge" --args \
+        --user-data-dir="$profile" \
+        --remote-debugging-port="$devtools" \
+        --proxy-server="http://127.0.0.1:$proxy" \
+        --proxy-bypass-list="<-loopback>" \
+        --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+        --no-first-run
+}
+
+mkdir -p "$profile"
+say "$project: DevTools 127.0.0.1:$devtools, proxy 127.0.0.1:$proxy"
+
+if proxy_up; then
+    say "the proxy is already running; opening Edge only"
+    open_edge
+    exit 0
+fi
+
+# Asks for approval here if needed, then runs in its own session without a
+# terminal (live allow-host changes still reach it); prints its pid, which is
+# also its process group, once it listens.
+proxy_pid=$(srt-agent proxy --project "$project" --port "$proxy" --detach)
+stop_proxy() { kill -TERM -- "-$proxy_pid" 2>/dev/null || true; }
+
+pid=$(edge_pid) || pid=
+open_edge
+if [ -z "$pid" ]; then
+    tries=0
+    until pid=$(edge_pid); do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 150 ]; then
+            say "Edge did not start (no lock in its profile after 30 s); stopping the proxy"
+            stop_proxy
+            exit 1
+        fi
+        sleep 0.2
+    done
+fi
+
+watch() {
+    while kill -0 "$pid" 2>/dev/null && kill -0 "$proxy_pid" 2>/dev/null; do
+        sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        say "the proxy stopped; Edge has no network until you run srt-edge again"
+    else
+        say "Edge quit; stopping the proxy"
+        stop_proxy
+    fi
+}
+
+if [ -n "$foreground" ]; then
+    trap 'stop_proxy; exit 130' INT TERM HUP
+    say "Edge is running (pid $pid); quit it, or press Ctrl-C, to stop the proxy"
+    watch
+else
+    # Outlives this script and the terminal: ignores the hangup when it closes.
+    (trap '' HUP; watch) </dev/null >/dev/null 2>&1 &
+    say "Edge is running (pid $pid); the proxy stops when Edge quits"
+fi

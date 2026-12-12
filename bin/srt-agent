@@ -54,6 +54,9 @@ Usage after installation:
     srt-agent project allow-host api.example.com:443      (running sessions, until they end)
     srt-agent project allow-host -w api.example.com:443   (also saved)
     srt-agent project deny-host api.example.com:443
+    srt-agent proxy                        (the project's network policy as an HTTP
+                                            proxy on 127.0.0.1, for host programs)
+    srt-agent proxy --detach               (in the background; prints its pid)
     srt-agent run claude
     srt-agent run codex
     srt-agent run pi
@@ -519,6 +522,7 @@ import shlex
 import shutil
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -615,7 +619,13 @@ AGENTS = {
 }
 AGENT_ALIASES = {"deepseek": "dsh"}
 AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,23}\Z")
-RESERVED_AGENT_NAMES = {"srt", "settings", "child-env", "pty"}
+# srt-agent proxy runs in a sandbox of its own, built like an agent's under
+# this name: the project's policy (imported file, global config, groups,
+# project file) and nothing an agent adds (no agent domains, variables,
+# servers or messaging). It gets agents/proxy storage like an agent, so
+# every agent's sandbox write-protects it. No agent may take the name.
+PROXY_PROFILE = "proxy"
+RESERVED_AGENT_NAMES = {"srt", "settings", "child-env", "pty", PROXY_PROFILE}
 # Passed for every agent: terminal and locale presentation only.
 BASE_PASS_ENV = [
     "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERMINFO",
@@ -812,6 +822,140 @@ if status is None:
 code = os.waitstatus_to_exitcode(status)
 sys.exit(128 - code if code < 0 else code)
 '''
+PROXY_CODE = r'''
+# srt-agent proxy, run inside srt by EXEC_CODE: an HTTP proxy on loopback for
+# programs outside the sandbox, such as a browser. Each request goes on to
+# srt's own proxy (HTTPS_PROXY, set by srt for this sandbox) with srt's
+# credentials added, so srt's allowlist decides every connection, and a
+# refusal reaches the client as srt's own answer. CONNECT tunnels (https,
+# wss) are spliced after srt accepts them; plain http requests are sent
+# with "Connection: close", one request per connection.
+import base64, os, re, socket, sys, threading
+from urllib.parse import unquote, urlsplit
+HEAD_LIMIT = 65536
+TARGET = re.compile(r"[\x21-\x7e]+\Z")
+HOP_BY_HOP = (b"proxy-authorization", b"proxy-connection", b"connection", b"keep-alive")
+host, port = sys.argv[1], int(sys.argv[2])
+upstream = urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
+if upstream.scheme != "http" or not upstream.hostname or not upstream.port:
+    sys.exit("srt-agent proxy: srt set no HTTP proxy (HTTPS_PROXY) in the sandbox")
+UPSTREAM = (upstream.hostname, upstream.port)
+AUTH = b""
+if upstream.username is not None:
+    token = (unquote(upstream.username) + ":" + unquote(upstream.password or "")).encode()
+    AUTH = b"Proxy-Authorization: Basic " + base64.b64encode(token) + b"\r\n"
+
+
+def read_head(sock):
+    # (head without the blank line, bytes after it), or (None, b"").
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk or len(data) + len(chunk) > HEAD_LIMIT:
+            return None, b""
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return head, rest
+
+
+def reply(sock, status):
+    try:
+        sock.sendall(b"HTTP/1.1 " + status + b"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    except OSError:
+        pass
+
+
+def pump(source, sink):
+    try:
+        while True:
+            chunk = source.recv(65536)
+            if not chunk:
+                break
+            sink.sendall(chunk)
+    except OSError:
+        pass
+    try:
+        sink.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+def splice(client, server):
+    back = threading.Thread(target=pump, args=(server, client), daemon=True)
+    back.start()
+    pump(client, server)
+    back.join()
+
+
+def handle(client):
+    server = None
+    try:
+        head, rest = read_head(client)
+        if head is None:
+            return
+        lines = head.split(b"\r\n")
+        parts = lines[0].split(b" ")
+        if len(parts) != 3 or not TARGET.match(parts[1].decode("latin-1")):
+            return reply(client, b"400 Bad Request")
+        method, target, version = parts
+        if method != b"CONNECT" and not target.lower().startswith(b"http://"):
+            return reply(client, b"400 Bad Request")
+        try:
+            server = socket.create_connection(UPSTREAM, timeout=30)
+        except OSError:
+            return reply(client, b"502 Bad Gateway")
+        server.settimeout(None)
+        if method == b"CONNECT":
+            server.sendall(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n" + AUTH + b"\r\n")
+            answer, extra = read_head(server)
+            if answer is None:
+                return reply(client, b"502 Bad Gateway")
+            status = answer.split(b"\r\n", 1)[0].split(b" ", 2)
+            if len(status) < 2 or status[1] != b"200":
+                # srt's refusal (403 for a host not on the allowlist), as is.
+                print("srt-agent proxy: refused " + target.decode("latin-1") + " ("
+                      + b" ".join(status[1:]).decode("latin-1", "replace") + ")", file=sys.stderr, flush=True)
+                client.sendall(answer + b"\r\n\r\n" + extra)
+                return
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n" + extra)
+            if rest:
+                server.sendall(rest)
+        else:
+            headers = [line for line in lines[1:]
+                       if line and line.split(b":", 1)[0].strip().lower() not in HOP_BY_HOP]
+            server.sendall(b" ".join(parts) + b"\r\n" + b"".join(h + b"\r\n" for h in headers)
+                           + AUTH + b"Connection: close\r\n\r\n" + rest)
+        splice(client, server)
+    except OSError:
+        pass
+    finally:
+        for sock in (client, server):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    listener.bind((host, port))
+except OSError as error:
+    sys.exit("srt-agent proxy: cannot listen on " + host + ":" + str(port) + ": " + error.strerror
+             + ("; is this project's proxy already running? (or choose another with --port)"
+                if error.errno in (48, 98) else ""))
+listener.listen(128)
+print("srt-agent proxy: listening on http://" + host + ":" + str(port) + "; Ctrl-C stops it", flush=True)
+try:
+    while True:
+        connection, _ = listener.accept()
+        threading.Thread(target=handle, args=(connection,), daemon=True).start()
+except KeyboardInterrupt:
+    pass
+'''
+
+
 CHECK_CODE = r'''
 import errno, json, os, pathlib, socket, sys, tempfile
 from urllib.parse import urlsplit
@@ -3278,9 +3422,12 @@ def live_control_blocker(args, profile, policy_data):
     # Why live network changes are off for this launch, or None.
     if not profile.get("networkApproval", {}).get("live"):
         return "off"
-    if args.command != "run" or args.check or args.show:
+    if args.command not in ("run", "proxy") or args.check or args.show:
         return "not for exec, --check or --show"
-    if args.no_pty_isolation or not (os.isatty(0) and os.isatty(1)):
+    # A detached proxy has no terminal at all (its own session, stdin
+    # /dev/null), and runs no agent: nothing inside can type into a terminal.
+    if not (args.command == "proxy" and getattr(args, "detach", False)) and (
+            args.no_pty_isolation or not (os.isatty(0) and os.isatty(1))):
         return "needs pty isolation and a terminal"
     network = policy_data.get("network", {}) if isinstance(policy_data, dict) else {}
     found = [k for k in CONTROL_INCOMPATIBLE if k in network or k in policy_data]
@@ -5999,14 +6146,99 @@ def all_agent_groups(project, settings, snapshot=None):
     return bound, shown
 
 
+PROXY_HOST = "127.0.0.1"
+PROXY_BASE_PORT = 30000
+
+
+def proxy_port(project):
+    # This project's default proxy port: 30000 + (the first 8 hex digits of
+    # its id, the sha256 of the resolved path) mod 10000. srt-edge in
+    # examples/groups/tool computes the same from the project folder.
+    digest = hashlib.sha256(os.fsencode(str(project))).hexdigest()
+    return PROXY_BASE_PORT + int(digest[:8], 16) % 10000
+
+
+PROXY_START_SECONDS = 30
+
+
+def proxy_log_path(project):
+    # Host-side, in srt-agent's state folder (agents can neither read nor
+    # write it): one log per project, replaced at every --detach start.
+    return private_dir(approval_directory(create=True).parent, "proxy") / (project_id(project) + ".log")
+
+
+def proxy_listening(port):
+    try:
+        socket.create_connection((PROXY_HOST, port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def detach_proxy(port, log_path):
+    # proxy --detach, after approval and before the live session and its
+    # helper exist (the helper follows the process that execs srt, so that
+    # must be the detached one). Returns only in the child: a new session
+    # with no controlling terminal, stdin /dev/null, stdout and stderr to the
+    # log. The parent waits until the proxy listens, prints its pid (also
+    # its process group) and exits; if the proxy stops or never listens, it
+    # says so with the log's tail and fails.
+    if proxy_listening(port):
+        fail("127.0.0.1:" + str(port) + " is already in use; is this project's proxy running? "
+             "(or choose another with --port)")
+    log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(null, 0)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+            os.close(null)
+            os.close(log)
+        except BaseException:
+            os._exit(1)
+        return
+    os.close(log)
+    deadline = time.monotonic() + PROXY_START_SECONDS
+    while True:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if proxy_listening(port):
+            print(pid)
+            print("srt-agent: proxy listening on http://" + PROXY_HOST + ":" + str(port) + " (pid " + str(pid)
+                  + "; stop it with kill -TERM -" + str(pid) + "); log: " + str(log_path), file=sys.stderr)
+            raise SystemExit(0)
+        if time.monotonic() > deadline:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGTERM)
+            break
+        time.sleep(0.1)
+    try:
+        tail = Path(log_path).read_text(errors="replace")[-2000:].strip()
+    except OSError:
+        tail = ""
+    fail("the proxy did not start (log: " + str(log_path) + ")" + ("\n" + tail if tail else ""))
+
+
 def canonical_agent(name):
     name = AGENT_ALIASES.get(name, name)
+    if name == PROXY_PROFILE:
+        return name
     if not AGENT_NAME.match(name) or name in RESERVED_AGENT_NAMES:
         fail("Invalid agent name: " + json.dumps(name, ensure_ascii=True))
     return name
 
 
 def agent_profile(name, custom):
+    if name == PROXY_PROFILE:
+        # Only what every sandbox has; agents.proxy cannot exist (reserved).
+        return {"binary": None, "homeEnv": {}, "allowedDomains": [], "passEnv": [], "setEnv": {},
+                "prependArgs": [], "allowRead": []}
     if name not in AGENTS and name not in custom:
         fail("Unknown agent " + json.dumps(name, ensure_ascii=True) + "; built-ins are "
              + ", ".join(sorted(AGENTS)) + " (define others under agents)")
@@ -6682,7 +6914,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     # What this project's remove dropped from inherited allows: a session
     # must not get it back live (allow-host restoring it applies at relaunch).
     profile["removed_domains"] = list(grants["remove"].get("network", {}).get("allowedDomains", []))
-    executable = find_binary(profile["binary"], agent, project)
+    # The proxy runs the sandbox's own Python (sandbox_python), already on
+    # every agent's PATH and readable; agents run their binary.
+    executable = "/usr/bin/python3" if agent == PROXY_PROFILE else find_binary(profile["binary"], agent, project)
     srt = find_binary("srt", "srt", project)
     storage = project_storage_path(project) if dry_run else project_storage(project)
     agent_root = ensure(storage, Path("agents") / agent)
@@ -7210,6 +7444,17 @@ def parse_cli(argv):
                          help="Attach the command directly to this terminal instead of a fresh pseudo-terminal")
     execute.add_argument("agent", metavar="AGENT", help="Agent whose sandbox, HOME and environment to use")
     execute.epilog = "The command must follow --; without one, $SHELL starts. Example: srt-agent exec claude -- pytest -q"
+    proxy = commands.add_parser("proxy", parents=[common], allow_abbrev=False,
+                                help="Serve an HTTP proxy on 127.0.0.1 that applies this project's network policy, "
+                                     "for programs outside the sandbox such as a browser")
+    proxy.add_argument("--show", action="store_true", help="Preview effective paths/policy without launching or approving")
+    proxy.add_argument("--port", type=int, default=None, metavar="PORT",
+                       help="Port to listen on (default: 30000-39999, fixed per project)")
+    proxy.add_argument("--no-pty-isolation", action="store_true",
+                       help="Attach the proxy directly to this terminal instead of a fresh pseudo-terminal")
+    proxy.add_argument("--detach", action="store_true",
+                       help="After approval, run in the background without a terminal: print the proxy's pid once "
+                            "it listens, log to srt-agent's state folder; stop it with kill -TERM -<pid>")
     args = parser.parse_args(launcher_argv)
     for name, default in (("allow_home", False), ("project", None), ("settings", None), ("venv_mode", None)):
         if not hasattr(args, name):
@@ -7240,6 +7485,22 @@ def parse_cli(argv):
             parser.error("--resume shorthand is for Claude; pass agent flags after --, e.g. run codex -- resume --last")
         shorthand = [] if args.resume is None else ["--resume"] + ([args.resume] if args.resume else [])
         args.agent_args = shorthand + forwarded
+    elif args.command == "proxy":
+        if forwarded:
+            parser.error("proxy takes no arguments after --")
+        if args.port is not None and not 1024 <= args.port <= 65535:
+            parser.error("--port must be between 1024 and 65535")
+        if args.detach and args.show:
+            parser.error("--detach cannot be combined with --show")
+        if args.detach:
+            args.no_pty_isolation = True  # no terminal to relay
+        args.agent = PROXY_PROFILE
+        args.allow_local_binding = True  # it listens on 127.0.0.1
+        args.check = False
+        args.unsafe = False
+        args.allow_cross_session_messaging = "off"
+        args.custom_messaging_socket = False
+        args.agent_args = []
     elif forwarded:
         parser.error("Only run and exec accept arguments after --")
     return args
@@ -7409,6 +7670,9 @@ def main(argv=None):
     prefix = [srt, "--settings", "<policy file written at launch>" if args.show else str(policy), "--", python, "-I", "-c"]
     if args.command == "exec":
         command = prefix + [EXEC_CODE] + agent_args
+    elif args.command == "proxy":
+        port = args.port or proxy_port(project)
+        command = prefix + [EXEC_CODE, python, "-I", "-c", PROXY_CODE, PROXY_HOST, str(port)]
     else:
         command = prefix + [EXEC_CODE, executable] + agent_args
     if args.check:
@@ -7463,17 +7727,23 @@ def main(argv=None):
                           "lsp_servers": shown_servers.get("lspServers", []), **extra,
                           "agent_home": {"mode": home_mode, "path": child_env["HOME"]},
                           "environment": child_env, "passed_host_variables": passed,
-                          "command": [part if part not in (EXEC_CODE, CHECK_CODE) else "<inline python>" for part in command],
+                          "command": [part if part not in (EXEC_CODE, CHECK_CODE, PROXY_CODE) else "<inline python>"
+                                      for part in command],
                           "policy": effective}, indent=2))
         return
-    if args.allow_local_binding:
+    if args.command == "proxy":
+        print("srt-agent: any program on this Mac can use the proxy; it reaches only what this project's policy "
+              "allows.", file=sys.stderr)
+    elif args.allow_local_binding:
         print("srt-agent: --allow-local-binding also lets the agent reach every service listening on localhost.",
               file=sys.stderr)
     if args.project:
         os.chdir(project)
+    if args.command == "proxy" and args.detach:
+        detach_proxy(port, proxy_log_path(project))  # returns only in the detached child
     notify = profile.get("notify")
     control, pipe_ids = None, set()
-    if live_off is None:  # only srt-agent run gets here with it on
+    if live_off is None:  # only srt-agent run and proxy get here with it on
         reader, writer = os.pipe()  # both non-inheritable
         pipe_ids = {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)}
         control = {"reader": reader, "writer": writer, "baseline": baseline,
@@ -7481,7 +7751,9 @@ def main(argv=None):
                    "removed": profile.get("removed_domains", []),
                    # Where allow-host/deny-host find this session.
                    "session": register_live_session(project, args.agent, profile.get("approval_digest") or "none")}
-    if (notify or control) and args.command == "run" and not args.check:
+    if args.command == "proxy":
+        notify = None  # no agent events: the helper serves live changes only
+    if (notify or control) and args.command in ("run", "proxy") and not args.check:
         fifo = start_notify_relay(notify, temp, args.agent, project, control)
         if fifo:
             child = json.loads(env["SRT_AGENT_CHILD_ENV"])
