@@ -335,7 +335,7 @@ class ProxyCommandTest(ProxyProject):
         group = GROUP.read_text()
         self.sa.flat_layer(self.sa.parse_jsonc(group.encode(), str(GROUP)), str(GROUP),
                            self.sa.GROUP_LAUNCHER_KEYS, ("remove", "extends"))
-        entry = self.sa.parse_jsonc(group.encode(), str(GROUP))["mcpServers"]["playwright"]
+        entry = self.sa.parse_jsonc(group.encode(), str(GROUP))["mcpServers"]["browser"]
         resolved = self.sa.resolve_server(entry, self.project)
         self.assertIsNone(self.sa.adapter_problem("mcpServers", resolved, "claude", "claude"))
         fake = self.base / "fake-npx"

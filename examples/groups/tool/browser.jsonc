@@ -26,7 +26,8 @@
     "allowedDomains": ["registry.npmjs.org:443"],
   },
   "mcpServers": {
-    "playwright": {
+    // The agent sees its tools as mcp__browser__browser_navigate and so on.
+    "browser": {
       // $1 is the project's cache folder, whose name ends in the project id
       // (24 hex digits). n = (its first 8 hex digits) mod 10000; srt-agent
       // and srt-edge compute the same from the project folder. No "${" here:
