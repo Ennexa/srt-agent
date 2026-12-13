@@ -665,6 +665,12 @@ from urllib.parse import urlsplit, urlunsplit
 # srt itself never runs with the agent-writable private HOME or PATH.
 child = json.loads(os.environ.pop("SRT_AGENT_CHILD_ENV"))
 isolate_pty = os.environ.pop("SRT_AGENT_PTY", "") == "1"
+# Only the launcher knows which variables it manages. Only here can we
+# also see names added by srt (including its per-launch proxy settings).
+mcp = json.loads(os.environ.pop("SRT_AGENT_CODEX_MCP", "null"))
+if mcp:
+    injected = os.environ.keys() - set(mcp["before"])
+    inherited = sorted(injected.union(mcp["managed"]))
 os.environ.update(child)
 # srt sets these after the launcher starts. Use the numeric loopback address
 # for its proxy so client token exchange does not depend on sandboxed DNS.
@@ -689,6 +695,14 @@ for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "GRPC_PROXY"
 if os.environ.get("CLOUDSDK_PROXY_ADDRESS") == "localhost":
     os.environ["CLOUDSDK_PROXY_ADDRESS"] = "127.0.0.1"
 argv = sys.argv[1:]
+if mcp:
+    flags = []
+    for server, explicit in mcp["servers"].items():
+        # npm, for example, treats npm_config_cache and NPM_CONFIG_CACHE alike.
+        overrides = {key.lower() for key in explicit}
+        names = [key for key in inherited if key.lower() not in overrides]
+        flags.extend(["-c", "mcp_servers." + server + ".env_vars=" + json.dumps(names)])
+    argv[1:1] = flags
 if not (isolate_pty and os.isatty(0) and os.isatty(1)):
     os.execvpe(argv[0], argv, os.environ)
 
@@ -5530,7 +5544,7 @@ def write_launch_files(directory, files):
 
 def launch_servers(plan, project, home, cwd, agent_args, sandbox_env, launch_dir=None, claude_config=None, probe=None,
                    dry_run=False):
-    # (flags, notices, launch dir) for one srt-agent run: collision checks,
+    # (flags, notices, launch dir, Codex stdio env keys) for one srt-agent run: collision checks,
     # the generated files (in launch_dir, made by prepare) and the agent's
     # flags. probe() runs Codex's server list inside the sandbox.
     # claude_config: Claude's config folder (CLAUDE_CONFIG_DIR). dry_run
@@ -5616,15 +5630,18 @@ def launch_servers(plan, project, home, cwd, agent_args, sandbox_env, launch_dir
             write_launch_files(launch_dir, encoded)
         directory = launch_dir
     flags = []
+    codex_stdio = {}
     if mcp and mcp_style == "claude":
         flags.append("--mcp-config=" + str(directory / "mcp.json"))  # one value (F10)
     if lsp:
         flags += ["--plugin-dir", str(directory / "lsp-plugin")]
     if mcp and mcp_style == "codex":
         flags += codex_flags(mcp)
+        codex_stdio = {item["name"]: list(item["config"].get("env", {}))
+                       for item in mcp if "command" in item["config"]}
     if mcp and mcp_style == "pi-extension":
         flags += ["-e", str(directory / "pi-mcp.js")]
-    return flags, notices, directory
+    return flags, notices, directory, codex_stdio
 
 
 CACHE_PLACEHOLDER = "${SRT_AGENT_PROJECT_CACHE_PATH}"
@@ -7658,13 +7675,19 @@ def main(argv=None):
             names, problem, seconds = run_codex_probe(probe_command, env, str(probe_cwd))
             record_probe_cost(project, args.agent, seconds)
             return names, problem, seconds
-        server_flags, server_notices, _ = launch_servers(
+        server_flags, server_notices, _, codex_stdio = launch_servers(
             plan, project, home, launch_cwd, args.agent_args, json.loads(env["SRT_AGENT_CHILD_ENV"]),
             launch_dir=profile.get("launch_dir"), claude_config=Path(child_env.get("CLAUDE_CONFIG_DIR", home / ".claude")),
             probe=probe, dry_run=args.show)
         if not args.show:
             for notice in server_notices:
                 print("srt-agent: " + notice, file=sys.stderr)
+        if codex_stdio and not args.show:
+            # Keep passEnv separate from managed settings. Never put values
+            # into the generated env_vars flags or affect the collision probe.
+            env["SRT_AGENT_CODEX_MCP"] = json.dumps({
+                "before": sorted(env), "managed": sorted(child_env), "servers": codex_stdio,
+            })
         agent_args = server_flags + agent_args
     # With --show, policy is the dict a launch would write to a fresh file.
     prefix = [srt, "--settings", "<policy file written at launch>" if args.show else str(policy), "--", python, "-I", "-c"]

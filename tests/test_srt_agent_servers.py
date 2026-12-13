@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -106,6 +107,7 @@ class ServersTest(unittest.TestCase):
             stack.enter_context(contextlib.redirect_stderr(err))
             with self.assertRaises(Launched):
                 self.sa.main(["run", agent] + (["--"] + list(forwarded) if forwarded else []))
+        self.launch_env = captured["env"]
         command = captured["command"]
         executable = str(self.bindir / agent)
         return command[command.index(executable) + 1:], err.getvalue()
@@ -508,6 +510,39 @@ class CodexTest(ServersTest):
 
     def probe(self, names=(), problem=None):
         return lambda command, env, cwd, timeout=10: (None if problem else list(names), problem, 0.1)
+
+    def test_stdio_inherits_managed_and_runtime_names_after_probe(self):
+        self.write_project({"setEnv": {"CUSTOM_RUNTIME": "private-value"},
+                            "mcpServers": {"app": {"command": "java"},
+                                           "browser": {"command": "node", "env": {"npm_config_cache": "/cache"}},
+                                           "web": {"url": "https://example.com/"},
+                                           "taken": {"command": "skip"}}})
+        with mock.patch.dict(os.environ, {"HOST_TOKEN": "secret"}):
+            self.write_global(passEnv=["HOST_TOKEN"])
+            args, _ = self.run_agent("codex", ["exec", "hi"], probe=self.probe(["taken"]))
+        # Keep the mocked exec in this process even when unittest runs in a terminal.
+        env = self.launch_env.copy()
+        env.pop("SRT_AGENT_PTY", None)
+        self.assertIn("HOST_TOKEN", json.loads(env["SRT_AGENT_CHILD_ENV"]))
+        env["NEW_RUNTIME_PROXY"] = "proxy-secret"
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                sys, "argv", ["-c", "codex"] + args), mock.patch.object(os, "execvpe", side_effect=Launched) as run:
+            with self.assertRaises(Launched):
+                exec(self.sa.EXEC_CODE, {})
+            _, argv, child = run.call_args[0]
+            self.assertNotIn("SRT_AGENT_CODEX_MCP", child)
+            self.assertEqual(child["NEW_RUNTIME_PROXY"], "proxy-secret")
+        self.assertEqual(argv[5:], args)
+        self.assertEqual(argv[1:5:2], ["-c", "-c"])
+        forwarded = dict(arg.split("=", 1) for arg in argv[2:5:2])
+        for server in ("app", "browser"):
+            names = json.loads(forwarded["mcp_servers." + server + ".env_vars"])
+            self.assertIn("CUSTOM_RUNTIME", names)
+            self.assertIn("NEW_RUNTIME_PROXY", names)
+            self.assertNotIn("HOST_TOKEN", names)
+            self.assertEqual("NPM_CONFIG_CACHE" in names, server == "app")
+        for value in ("private-value", "proxy-secret"):
+            self.assertNotIn(value, str(argv))
 
     def test_codex_gets_c_overrides_before_the_forwarded_arguments(self):
         self.write_project({"mcpServers": {"m": {"command": "node", "args": ["s.js"]}}})
