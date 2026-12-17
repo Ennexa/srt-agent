@@ -671,6 +671,10 @@ mcp = json.loads(os.environ.pop("SRT_AGENT_CODEX_MCP", "null"))
 if mcp:
     injected = os.environ.keys() - set(mcp["before"])
     inherited = sorted(injected.union(mcp["managed"]))
+    # Deliberately not forwarded: SRT_AGENT_NOTIFY is added to the child
+    # environment after "managed" is taken, and SRT_AGENT_BELL is set below,
+    # after these flags are built. Both are for the agent's hooks, not for MCP
+    # servers. List them in "managed" if a server ever needs them.
 os.environ.update(child)
 # srt sets these after the launcher starts. Use the numeric loopback address
 # for its proxy so client token exchange does not depend on sandboxed DNS.
