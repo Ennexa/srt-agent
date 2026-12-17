@@ -702,12 +702,56 @@ class HostGrammarTest(unittest.TestCase):
     def test_new_grants_name_one_exact_host_and_port(self):
         self.assertEqual(self.sa.parse_host_port("api.example.com:443"), "api.example.com:443")
         self.assertEqual(self.sa.parse_host_port("123.example.com:8443"), "123.example.com:8443")
+        self.assertEqual(self.sa.parse_host_port("*.example.com:443"), "*.example.com:443")
         for bad in ("API.example.com:443", "example.com", "example.com:0", "example.com:0443",
-                    "example.com:65536", "*.example.com:443", "1.2.3.4:80", "a.0x7f:80", "10.0.0.1.2:1",
+                    "example.com:65536", "*:443", "*.com:443", "*.*.example.com:443", "a.*.example.com:443",
+                    "*.1.2.3.4:80", "*.localhost:80", "*.xn--e1afmkfd.com:443", "1.2.3.4:80", "a.0x7f:80", "10.0.0.1.2:1",
                     "localhost:80", "dev.localhost:80", "xn--e1afmkfd.com:443", "example.com.:443",
                     "intranet:80", "a" * 64 + ".com:443", "a.b c:1", ""):
             with self.assertRaises(RuntimeError, msg=bad):
                 self.sa.parse_host_port(bad)
+
+    def test_command_line_takes_wildcards_urls_and_a_default_port(self):
+        arg = self.sa.host_argument
+        self.assertEqual(arg("api.example.com:8443"), "api.example.com:8443")
+        self.assertEqual(arg("api.example.com"), "api.example.com:443")
+        self.assertEqual(arg("*.google.com"), "*.google.com:443")
+        self.assertEqual(arg("*.google.com:80"), "*.google.com:80")
+        self.assertEqual(arg("https://google.com"), "google.com:443")
+        self.assertEqual(arg("https://google.com/search?q=1#x"), "google.com:443")
+        self.assertEqual(arg("HTTP://google.com/"), "google.com:80")
+        self.assertEqual(arg("http://google.com:8080/x"), "google.com:8080")
+        self.assertEqual(arg("https://google.com:/x"), "google.com:443")
+        self.assertEqual(arg("wss://ws.example.com"), "ws.example.com:443")
+        self.assertEqual(arg("https://*.example.com"), "*.example.com:443")
+        for bad in ("ftp://example.com", "https://user@example.com", "https://user:pw@example.com/",
+                    "https://", "https:///x", "https://example.com:0", "https://1.2.3.4/", "https://Example.com",
+                    "example.com/path", "//example.com", "*", "*.com", "https://localhost:8080",
+                    "https://[::1]/", "https://example.com:80:/", "https://example.com::80", "example.com:", ""):
+            with self.assertRaises(RuntimeError, msg=bad):
+                arg(bad)
+        with self.assertRaisesRegex(RuntimeError, '"https://1.2.3.4/...": an IP address'):
+            arg("https://1.2.3.4/")
+        for secret in ("https://user:hunter2@example.com/?token=s3cret", "ftp://user:hunter2@example.com/x?token=s3cret",
+                       "https://1.2.3.4/?token=s3cret#hunter2"):
+            with self.assertRaises(RuntimeError) as caught:
+                arg(secret)
+            self.assertNotIn("hunter2", str(caught.exception))
+            self.assertNotIn("s3cret", str(caught.exception))
+
+    def test_entry_containment(self):
+        contains = self.sa.domain_entry_contains
+        self.assertTrue(contains("*.example.com", "*.example.com:443"))
+        self.assertTrue(contains("*.example.com", "*.api.example.com:443"))
+        self.assertTrue(contains("*.example.com:443", "*.example.com:443"))
+        self.assertTrue(contains("*", "*.example.com:443"))
+        self.assertTrue(contains("*.example.com", "api.example.com:443"))
+        self.assertTrue(contains("api.example.com", "api.example.com:443"))
+        self.assertFalse(contains("*.example.com:80", "*.example.com:443"))
+        self.assertFalse(contains("api.example.com", "*.example.com:443"))  # only part of it
+        self.assertFalse(contains("*.api.example.com", "*.example.com:443"))
+        self.assertFalse(contains("*.example.com", "*.badexample.com:443"))
+        self.assertFalse(contains("*.example.com", "example.com:443"))
 
     def test_config_accepts_ports_on_names_and_wildcards(self):
         self.sa.validate_domains(["example.com", "*.example.com", "api.example.com:443", "*.example.com:8443"], "t")
@@ -869,6 +913,20 @@ class HostCommandTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already blocked"):
             self.run_command("deny", "bad.example.org:443")
 
+    def test_wildcards_and_urls_are_saved_as_entries(self):
+        self.write_project({"network": {"deniedDomains": ["*.bad.example.org"]}})
+        self.approve()
+        self.run_command("allow", "*.example.org", "https://api.example.net/v1?x=1")
+        self.assertEqual(json.loads(self.project_file())["network"]["allowedDomains"],
+                         ["*.example.org:443", "api.example.net:443"])
+        self.assertIn('+ allowedDomains "*.example.org:443"', self.output.getvalue())
+        with self.assertRaisesRegex(RuntimeError, "already allowed"):
+            self.run_command("allow", "*.api.example.org:443")
+        with self.assertRaisesRegex(RuntimeError, "remove that block first"):
+            self.run_command("allow", "*.x.bad.example.org")
+        with self.assertRaisesRegex(RuntimeError, "already blocked"):
+            self.run_command("deny", "http://a.bad.example.org/")
+
     def test_deny_host_tightens(self):
         self.approve()
         self.run_command("deny", "example.com:80")
@@ -979,7 +1037,9 @@ class ControlChannelTest(unittest.TestCase):
         self.assertEqual(network["allowedDomains"], ["example.com", "a.example.org:443"])
         self.assertEqual(network["deniedDomains"], ["example.com:80"])
         self.assertIs(network["allowLocalBinding"], False)
-        for allows in (["*.example.org:443"], ["example.org"], ["a.example.org:443", "a.example.org:443"]):
+        line = self.sa.control_line(self.BASELINE, ["*.example.org:443"], [])
+        self.assertEqual(json.loads(line)["network"]["allowedDomains"], ["example.com", "*.example.org:443"])
+        for allows in (["*:443"], ["*.org:443"], ["example.org"], ["a.example.org:443", "a.example.org:443"]):
             with self.assertRaises(RuntimeError, msg=repr(allows)):
                 self.sa.control_line(self.BASELINE, allows, [])
 
@@ -1040,7 +1100,8 @@ class ControlChannelTest(unittest.TestCase):
     def test_requests_are_decided_against_this_sessions_policy(self):
         channel, reader, _ = self.channel()
         self.assertEqual(channel.apply("open", "a.example.org:443"), "refused: unknown operation")
-        self.assertEqual(channel.apply("allow", "*.example.org:443"), "refused: not an exact host:port")
+        self.assertEqual(channel.apply("allow", "*:443"), "refused: not a host:port entry")
+        self.assertEqual(channel.apply("allow", "https://a.example.org"), "refused: not a host:port entry")
         self.assertTrue(channel.apply("allow", "example.com:443").startswith("skipped: already allowed"))
         self.assertEqual(channel.apply("deny", "a.example.org:443"), "sent")
         # A live deny wins over a later allow, as srt checks denies first.
@@ -1048,6 +1109,18 @@ class ControlChannelTest(unittest.TestCase):
         self.assertTrue(channel.apply("deny", "a.example.org:443").startswith("skipped: already blocked"))
         self.assertEqual(channel.apply("deny", "example.com:443"), "sent")  # narrows a launch allow
         self.assertEqual(len(os.read(reader, 1 << 20).splitlines()), 2)
+        channel.close("test")
+
+    def test_wildcards_are_decided_by_what_covers_all_of_them(self):
+        channel, reader, _ = self.channel()
+        self.assertEqual(channel.apply("deny", "bad.example.org:443"), "sent")
+        # A deny covering part of a wildcard keeps winning there; the rest is allowed.
+        self.assertEqual(channel.apply("allow", "*.example.org:443"), "sent")
+        self.assertTrue(channel.apply("allow", "*.api.example.org:443").startswith("skipped: already allowed"))
+        self.assertTrue(channel.apply("allow", "a.example.org:443").startswith("skipped: already allowed"))
+        self.assertEqual(channel.apply("deny", "*.ads.example.org:443"), "sent")
+        self.assertTrue(channel.apply("allow", "*.x.ads.example.org:443").startswith("refused: blocked"))
+        self.assertEqual(len(os.read(reader, 1 << 20).splitlines()), 3)
         channel.close("test")
 
     def test_a_change_is_sent_whole_or_not_at_all(self):
@@ -1221,7 +1294,9 @@ class LiveDeliveryTest(unittest.TestCase):
         parse = self.sa.parse_live_request
         good = {"id": "0" * 16, "op": "deny", "entries": ["a.example.org:443"], "from": self.A, "to": "none"}
         self.assertEqual(parse(json.dumps(good).encode()), good)
-        for change in ({"op": "open"}, {"entries": []}, {"entries": ["*.example.org:443"]},
+        wildcard = {**good, "entries": ["*.example.org:443"]}
+        self.assertEqual(parse(json.dumps(wildcard).encode()), wildcard)
+        for change in ({"op": "open"}, {"entries": []}, {"entries": ["*:443"]}, {"entries": ["https://a.example.org"]},
                        {"entries": ["a.example.org:443", "a.example.org:443"]}, {"from": "x"}, {"id": "zz"},
                        {"extra": 1}, {"entries": ["a.example.org:443"] * 0 + ["b.example.org"]}):
             self.assertIsNone(parse(json.dumps({**good, **change}).encode()), change)
@@ -1533,6 +1608,66 @@ class LiveDeliveryTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"], write=True)
         self.assertEqual(channel.calls[-1], ("deny", "b.example.org:443"))
+
+    def test_a_temporary_change_ignores_what_was_saved_after_launch(self):
+        # A host added to a group (or the project file) after a session
+        # started is not in that session; a temporary allow still reaches it.
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_token(self.project))
+        channel = self.Channel()
+        self.serve(live, channel)
+        out = self.temporary("allow", ["example.com:443"], answers=("y",))  # the global config allows it
+        self.assertIn("example.com:443: sent", out)
+        self.assertEqual(channel.calls, [("allow", "example.com:443")])
+
+    def test_a_temporary_change_reaches_sessions_from_before_a_reapproval(self):
+        # Edit and approve the project while a session runs: a temporary
+        # change still reaches the session, which stays under its old
+        # approval, so a saved change made from the new one does not.
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        launched = self.sa.approval_token(self.project)
+        live = self.session(approval=launched)
+        channel = self.Channel()
+        state = self.serve(live, channel, seconds=20)
+        self.write_project({"network": {"allowedDomains": ["api.example.org:443"]}})
+        HostCommandTest.approve(self)
+        self.assertNotEqual(self.sa.approval_token(self.project), launched)
+        out = self.temporary("allow", ["api.example.org:443"], answers=("y",))
+        self.assertIn("api.example.org:443: sent", out)
+        self.assertEqual(channel.calls, [("allow", "api.example.org:443")])
+        self.assertEqual(state["approval"], launched)
+        self.answers = ["y"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.sa.change_project_hosts(self.project, str(self.settings), "deny", ["b.example.org:443"], write=True)
+        self.assertIn("not sent: this session runs under other approved settings", out.getvalue())
+        self.assertEqual(channel.calls, [("allow", "api.example.org:443")])
+
+    def test_a_temporary_change_never_crosses_a_revocation(self):
+        self.current = None
+        HostCommandTest.setUp(self)
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_token(self.project))
+        channel = self.Channel()
+        self.serve(live, channel)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.sa.revoke_approval(self.project)
+        HostCommandTest.approve(self)  # the same settings again, in a new epoch
+        out = self.temporary("allow", ["b.example.org:443"], answers=("y",))
+        self.assertIn("b.example.org:443: not sent: the project's approval was revoked since this session started",
+                      out)
+        self.assertEqual(channel.calls, [])
+
+    def test_epochs(self):
+        same = self.sa.same_epoch
+        self.assertTrue(same("3:" + "a" * 64, "3:" + "b" * 64))
+        self.assertFalse(same("3:" + "a" * 64, "4:" + "a" * 64))
+        self.assertFalse(same("none", "none"))
+        self.assertFalse(same(None, "3:" + "a" * 64))
 
     def test_a_temporary_change_needs_a_session_and_a_yes(self):
         self.current = None

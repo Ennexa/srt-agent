@@ -224,9 +224,11 @@ ports are never accepted. Project files may also list allowedDomains and
 deniedDomains. Domain entries are lower-case host names, optionally
 *.example.com (strict subdomains) and optionally :port (that port only;
 without one every port matches), e.g. "api.example.com:443".
-srt-agent project allow-host / deny-host HOST:PORT... apply exact entries
-to the project's running sessions (networkApproval.live; all, or those
-named with --session ID from srt-agent project sessions) until they end,
+srt-agent project allow-host / deny-host HOST:PORT... apply host:port
+entries (also *.example.com:443 for subdomains, or a URL such as
+https://example.com/path; without a port, 443) to the project's running
+sessions (networkApproval.live; all, or those named with --session ID
+from srt-agent project sessions) until they end,
 after a terminal confirmation; nothing is saved. With -w/--write they are
 also added to network.allowedDomains / deniedDomains through the approval
 prompt, keeping the file's comments. Nothing is written unless it
@@ -391,7 +393,7 @@ Not available with --no-pty-isolation (where the agent owns the terminal).
 Live network changes: global "networkApproval": {"live": true,
 "controlWriteTimeoutSeconds": 2}. srt-agent run then passes srt a
 --control-fd pipe whose only writer is a host-side session helper; updates
-append exact host:port entries to the network lists and nothing else.
+append host:port entries to the network lists and nothing else.
 srt does not acknowledge updates: a written one is "sent". A live deny
 covers new connections through srt's proxy only. allow-host/deny-host hand
 a saved change to running sessions of the project (through
@@ -2277,6 +2279,13 @@ def approval_token_of(epoch, record):
     return str(epoch) + ":" + hashlib.sha256(record).hexdigest()
 
 
+def same_epoch(first, second):
+    # Both tokens from one approval epoch (no revocation between them).
+    if not isinstance(first, str) or not isinstance(second, str) or "none" in (first, second):
+        return False
+    return first.partition(":")[0] == second.partition(":")[0]
+
+
 def approval_token(project=None, key=None):
     key = key or project_key(project)
     epoch = read_epoch(key=key)
@@ -2297,7 +2306,7 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
     # confirms at the terminal first.
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("Project settings must be changed outside a running sandbox")
-    entries = list(dict.fromkeys(parse_host_port(a) for a in arguments))
+    entries = list(dict.fromkeys(host_argument(a) for a in arguments))
     if len(entries) > LIVE_MAX_ENTRIES:
         fail("At most " + str(LIVE_MAX_ENTRIES) + " hosts at a time")
     path, grants, data, raw = project_permissions(project, settings, allow_home=allow_home)
@@ -2307,17 +2316,23 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
     denied = list(network.get("deniedDomains", []) or []) + list(grants.get("deniedDomains", []))
     removed = grants["remove"].get("network", {}).get("allowedDomains", [])
     for entry in entries:
-        host, port = split_domain_entry(entry)
-        blocked = next((d for d in denied if domain_entry_covers(d, host, port)), None)
+        # A wildcard counts as blocked or allowed only if an entry covers all
+        # of it; a deny that covers part of it keeps winning there, as in srt.
+        blocked = next((d for d in denied if domain_entry_contains(d, entry)), None)
+        # "Already allowed/blocked" is judged by the saved settings only for
+        # a saved change. A running session keeps the policy it launched
+        # with, so a host since added to a group or the project file may be
+        # missing there: a temporary change goes to the sessions, and each
+        # one skips it if its own policy already has it.
         if operation == "deny":
-            if blocked is not None:
+            if blocked is not None and write:
                 fail(entry + " is already blocked by deniedDomains " + json.dumps(blocked, ensure_ascii=True))
             continue
         if blocked is not None:
             fail(entry + " is blocked by deniedDomains " + json.dumps(blocked, ensure_ascii=True)
                  + "; remove that block first if you mean to allow it")
-        covered = next((a for a in allowed if domain_entry_covers(a, host, port)), None)
-        if covered is not None:
+        covered = next((a for a in allowed if domain_entry_contains(a, entry)), None)
+        if covered is not None and write:
             fail(entry + " is already allowed by allowedDomains " + json.dumps(covered, ensure_ascii=True))
         dropped = next((r for r in removed if domain_entries_overlap(r, entry)), None)
         if dropped is not None and not write:
@@ -3272,7 +3287,7 @@ def check_control_line(baseline, line, allows, denies):
     old, new = shaped(baseline, "Launch policy"), shaped(line, "Control line")
     for entries in (allows, denies):
         if len(set(entries)) != len(entries) or any(parse_host_port(e) != e for e in entries):
-            fail("Control line entries must be distinct exact host:port values")
+            fail("Control line entries must be distinct host:port entries")
     old_network, new_network = dict(old.pop("network")), dict(new.pop("network"))
     for key, entries in (("allowedDomains", allows), ("deniedDomains", denies)):
         if exact(new_network.pop(key)) != exact(old_network.pop(key) + list(entries)):
@@ -3339,11 +3354,10 @@ class ControlChannel:
             return "refused: unknown operation"
         try:
             if parse_host_port(entry) != entry:
-                return "refused: not an exact host:port"
+                return "refused: not a host:port entry"
         except RuntimeError:
-            return "refused: not an exact host:port"
-        host, port = split_domain_entry(entry)
-        denied = next((d for d in self.launch_denies + self.denies if domain_entry_covers(d, host, port)), None)
+            return "refused: not a host:port entry"
+        denied = next((d for d in self.launch_denies + self.denies if domain_entry_contains(d, entry)), None)
         if operation == "deny":
             return None if denied is None else "skipped: already blocked by " + json.dumps(denied)
         if denied is not None:
@@ -3351,7 +3365,7 @@ class ControlChannel:
         dropped = next((r for r in self.removed if domain_entries_overlap(r, entry)), None)
         if dropped is not None:
             return "refused: this session's project removed " + json.dumps(dropped) + "; applies at its next launch"
-        allowed = next((a for a in self.launch_allows + self.allows if domain_entry_covers(a, host, port)), None)
+        allowed = next((a for a in self.launch_allows + self.allows if domain_entry_contains(a, entry)), None)
         return None if allowed is None else "skipped: already allowed by " + json.dumps(allowed)
 
     def apply(self, operation, entry):
@@ -3597,13 +3611,24 @@ def process_live_requests(session_dir, channel, state, log, announce):
                     # Launched after this saved change: its policy has it.
                     results = {entry: "skipped: already running under the saved approval"
                                for entry in request["entries"]}
-                elif request["from"] != state["approval"]:
-                    reason = ("not sent: this session runs under other approved settings"
-                              + ("; applies on its next launch" if saved else ""))
-                    results = {entry: reason for entry in request["entries"]}
+                elif request["from"] != state["approval"] and saved:
+                    # A saved change is made from the settings before it; a
+                    # session under other settings would not end up in step.
+                    results = {entry: "not sent: this session runs under other approved settings; "
+                                      "applies on its next launch" for entry in request["entries"]}
+                elif request["from"] != state["approval"] and not same_epoch(state["approval"], request["to"]):
+                    # A temporary change may go to a session launched under
+                    # older settings (the user confirmed it, and the session
+                    # checks it against its own policy), but never across a
+                    # revocation: that ends live changes for good.
+                    results = {entry: "not sent: the project's approval was revoked since this session started"
+                               for entry in request["entries"]}
                 else:
                     results = channel.apply_batch(request["op"], request["entries"])
-                    if all(r == "sent" or r.startswith("skipped") for r in results.values()):
+                    # Only a saved change moves the session to the approval
+                    # it led to; a temporary one leaves it where it was, so a
+                    # session under older settings is never taken as current.
+                    if saved and all(r == "sent" or r.startswith("skipped") for r in results.values()):
                         state["approval"] = request["to"]
                     elif saved:
                         # This session missed a saved change, so it now
@@ -3950,7 +3975,7 @@ def start_session_helper(command, fd, name, fifo, agent, project, control, fifo_
         def announce(operation, results):
             # One notification per live request: what was sent, or that it
             # may not have been. Skipped/refused ones are reported to the
-            # terminal that asked, not here. Entries are exact host:port.
+            # terminal that asked, not here. Entries are [*.]host:port.
             if command is None:
                 return
             sent = [e for e, r in results.items() if r == "sent"]
@@ -5832,21 +5857,71 @@ def validate_domains(values, label):
     return list(values)
 
 
+URL_DEFAULT_PORTS = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
+
+
+def host_argument(text):
+    # What allow-host/deny-host take on the command line, turned into the
+    # canonical entry parse_host_port accepts: "host:port", "*.host:port",
+    # either without a port (443), or a URL "https://host[:port][/path]"
+    # (the scheme gives the default port; path, query and fragment are
+    # dropped). Fails naming what is wrong.
+    if not isinstance(text, str):
+        fail(json.dumps(text, ensure_ascii=True) + ": use a host name and port, e.g. api.example.com:443")
+    value = text
+    match = re.fullmatch(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([/?#].*)?", value, re.S)
+    # Errors name a URL without its user name, password, path, query or
+    # fragment: any of them may hold a secret.
+    shown = json.dumps(text if not match else match.group(1) + "://"
+                       + ("***@" if "@" in match.group(2) else "") + match.group(2).rpartition("@")[2]
+                       + ("/..." if match.group(3) else ""), ensure_ascii=True)
+    if match:
+        scheme = match.group(1).lower()
+        if scheme not in URL_DEFAULT_PORTS:
+            fail(shown + ": only http, https, ws and wss URLs are allowed here")
+        value = match.group(2)
+        if "@" in value:
+            fail(shown + ": a URL with a user name or password is not allowed here")
+        if not value:
+            fail(shown + ": the URL names no host")
+        if value.count(":") > 1:
+            fail(shown + ": not a URL host with at most one port")
+        if value.endswith(":"):
+            value = value[:-1]
+        if not re.search(r":[0-9]*$", value):
+            value += ":" + URL_DEFAULT_PORTS[scheme]
+    elif "://" in value or "/" in value:
+        fail(shown + ": use a host name and port or an http(s) URL, e.g. api.example.com:443")
+    elif not re.search(r":[^:]*$", value):
+        value += ":443"
+    try:
+        return parse_host_port(value)
+    except RuntimeError as error:
+        # Name what the user typed, not the converted form.
+        message = str(error)
+        prefix = json.dumps(value, ensure_ascii=True)
+        fail(shown + message[len(prefix):] if message.startswith(prefix) else message)
+
+
 def parse_host_port(text):
-    # The narrower grammar for new grants and blocks (allow-host, deny-host):
-    # one exact host name with a required port. No wildcards, no IP
+    # The narrower grammar for new grants and blocks (allow-host, deny-host,
+    # and what running sessions accept live): one host name, or *. and a
+    # host name (its strict subdomains), with a required port. No IP
     # addresses or names a URL parser would read as one, no localhost, no
-    # punycode (a look-alike name could pass for another). Returns
-    # "host:port", or fails naming what is wrong.
+    # punycode (a look-alike name could pass for another), no bare "*".
+    # Returns "[*.]host:port", or fails naming what is wrong.
     shown = json.dumps(text, ensure_ascii=True)
-    if not isinstance(text, str) or not re.fullmatch(r"[a-z0-9.:-]+", text or ""):
-        fail(shown + ": use a lower-case host name and port, e.g. api.example.com:443")
+    if not isinstance(text, str) or not re.fullmatch(r"(\*\.)?[a-z0-9.:-]+", text or ""):
+        fail(shown + ": use a lower-case host name and port, e.g. api.example.com:443 or *.example.com:443")
     host, colon, port = text.rpartition(":")
     if not colon or not re.fullmatch(DOMAIN_PORT, port) or int(port) > 65535:
         fail(shown + ": needs a port from 1 to 65535, e.g. api.example.com:443")
-    if len(host) > 253 or not re.fullmatch(DOMAIN_NAME, host):
-        fail(shown + ": not a host name with at least one dot")
-    labels = host.split(".")
+    wildcard = host.startswith("*.")
+    name = host[2:] if wildcard else host
+    if len(name) > 253 or not re.fullmatch(DOMAIN_NAME, name):
+        fail(shown + ": not a host name with at least one dot"
+             + (" after *. (a wildcard needs at least example.com)" if wildcard else ""))
+    labels = name.split(".")
     if any(len(label) > 63 for label in labels):
         fail(shown + ": a name part is longer than 63 characters")
     # The WHATWG URL parser (srt canonicalizes hosts with it) reads a name
@@ -5875,6 +5950,23 @@ def domain_entry_covers(entry, host, port):
     if pattern.startswith("*."):
         return host.endswith(pattern[1:])
     return host == pattern
+
+
+def domain_entry_contains(entry, other):
+    # True if every host and port other matches, entry matches too (srt's
+    # matcher). other may be a wildcard: "*.x" is contained in "*" and in
+    # "*.y" when x is y or a subdomain of y; never in an exact name.
+    if not isinstance(entry, str) or not isinstance(other, str):
+        return False
+    (pattern, entry_port), (host, port) = split_domain_entry(entry), split_domain_entry(other)
+    if entry_port is not None and entry_port != port:
+        return False
+    pattern, host = pattern.lower(), host.lower()
+    if not host.startswith("*."):
+        return domain_entry_covers(entry, host, port if port is not None else entry_port)
+    if pattern == "*":
+        return True
+    return pattern.startswith("*.") and (host == pattern or host.endswith(pattern[1:]))
 
 
 def domain_entries_overlap(first, second):
@@ -7348,7 +7440,8 @@ def sandbox_python(child_env):
 
 def add_host_arguments(parser):
     parser.add_argument("hosts", nargs="+", metavar="HOST:PORT",
-                        help="An exact host name and port, e.g. api.example.com:443")
+                        help="A host name and port (api.example.com:443), its subdomains (*.example.com:443) "
+                             "or a URL (https://api.example.com/path); without a port, 443")
     parser.add_argument("-w", "--write", action="store_true",
                         help="Also save it to .srt-agent.jsonc for every future launch (after approval)")
     parser.add_argument("--session", action="append", metavar="ID[,ID...]",
