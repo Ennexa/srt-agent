@@ -2212,6 +2212,8 @@ def approve_with_groups(project, settings, with_groups, raw, data, grants, base_
     if (current_raw != raw or current_grants != grants or approval_token(project) != token
             or load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"]) != base_policy):
         fail("Settings, resolved paths or the project's approval changed during review; try again")
+    if venv is not None and detect_virtualenv(project, mode) != venv:
+        fail("Virtualenv or its resolved paths changed during review; review again")
     return token
 
 
@@ -2421,7 +2423,7 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
     removed = grants["remove"].get("network", {}).get("allowedDomains", [])
     for entry in entries:
         # A wildcard counts as blocked or allowed only if an entry covers all
-        # of it; a deny that covers part of it keeps winning there, as in srt.
+        # of it; a deny that covers part of it goes along (narrowing_denies).
         blocked = next((d for d in denied if domain_entry_contains(d, entry)), None)
         # "Already allowed/blocked" is judged by the saved settings only for
         # a saved change. A running session keeps the policy it launched
@@ -2478,7 +2480,14 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
             # registers from now on was launched under the new one.
             targets = live_sessions(project)
         else:
-            send_temporary(project, [(operation, entry, None, None) for entry in entries], sessions, wait,
+            changes = [(operation, entry, None, None) for entry in entries]
+            if operation == "allow":
+                narrowing, unsendable = narrowing_denies(entries, denied)
+                for entry, deny in unsendable.items():
+                    fail(entry + " includes " + json.dumps(deny, ensure_ascii=True) + ", which deniedDomains blocks "
+                         "and which cannot be sent to a running session; allow narrower hosts")
+                changes = narrowing + changes
+            send_temporary(project, changes, sessions, wait,
                            "Use --write to save it for future launches.", "add --write to keep it")
             return
         if not targets:
@@ -2507,10 +2516,47 @@ def send_temporary(project, changes, sessions, wait, otherwise, keep, notes=()):
         if not batches or batches[-1][0] != operation or len(batches[-1][1]) == LIVE_MAX_ENTRIES:
             batches.append((operation, []))
         batches[-1][1].append(entry)
+    mixed = len({operation for operation, _ in batches}) > 1
     for operation, entries in batches:
-        for line in deliver_live(project, operation, entries, token, token, wait, targets):
+        if not targets:
+            break
+        confirmed = set()
+        # The allows below depend on these denies: give even a session with
+        # liveReplySeconds 0 time to confirm them.
+        needed = mixed and operation == "deny"
+        for line in deliver_live(project, operation, entries, token, token,
+                                 max(wait, NETWORK_APPROVAL_LIMITS["liveReplySeconds"][2]) if needed else wait,
+                                 targets, confirmed):
             print("  " + line)
+        if needed:
+            # A deny may narrow a wildcard allow: a session that
+            # did not confirm the one never gets the other.
+            for directory, record in targets:
+                if directory not in confirmed:
+                    print("  " + str(record.get("agent", "agent")) + " (session " + directory.name[:8]
+                          + "): did not confirm the blocks, so the allowed hosts were not sent; try again")
+            targets = [target for target in targets if target[0] in confirmed]
     print("Temporary: until those sessions end. Nothing was saved; " + keep + ".")
+
+
+def narrowing_denies(allowed, denied):
+    # A session keeps the denies it was launched with, so it may lack one
+    # saved since. Returns (changes for send_temporary that block what denied
+    # blocks inside the wildcards in allowed (host:port), {the wildcards for
+    # which that cannot be done: the deny}). A session skips what it has.
+    changes, unsendable = {}, {}
+    for host in allowed:
+        for deny in denied:
+            if not domain_entries_overlap(deny, host):
+                continue
+            entry = split_domain_entry(deny)[0] + ":" + str(split_domain_entry(host)[1])
+            try:
+                parse_host_port(entry)
+            except RuntimeError:
+                unsendable.setdefault(host, deny)
+            else:
+                changes[entry] = ("deny", entry, "saved deniedDomains", None)
+    return list(changes.values()), unsendable
 
 
 def allow_group_hosts(project, settings, names, allow_home=False, sessions=None):
@@ -2580,6 +2626,14 @@ def group_host_changes(project, settings, names, denied, removed):
             notes.append("Left out: " + json.dumps(entry) + ", " + reason)
         elif host not in allowed:
             allowed[host] = (source, "the group allows every port; only 443 here" if portless else None)
+    narrowing, unsendable = narrowing_denies(allowed, denied)
+    for host, deny in unsendable.items():
+        notes.append("Left out: " + json.dumps(host) + ", it includes " + json.dumps(deny)
+                     + ", which deniedDomains blocks and which cannot be sent to a running session")
+        del allowed[host]
+    # Again, without the denies only those needed.
+    for _, host, source, note in narrowing_denies(allowed, denied)[0] if unsendable else narrowing:
+        blocked[host] = (source, note)
     # A deny without a port blocks every port in the group. Live: 80, 443
     # and every port allowed along with it. One that cannot be sent stops
     # the command: leaving it out would give more than the group does.
@@ -2864,6 +2918,15 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
     for kind in SERVER_KINDS:
         if kind in flat.get("srtAgent", {}):
             validate_servers(kind, flat["srtAgent"][kind], str(path))
+    # The file's own lists, before merging with groups: that would split a
+    # string into letters, take an object's keys, and drop 7878.0 as a
+    # duplicate of 7878. Groups were checked the same way (validate_group).
+    validate_local_ports(flat.get("network", {}).get("allowLocalPorts", []), "Project network.allowLocalPorts")
+    for section in ("filesystem", "network"):
+        for name, entries in flat.get(section, {}).items():
+            if not isinstance(entries, list):
+                fail("Project " + section + "." + name + " must be an array")
+    validate_removals(flat.get("remove", {}))
     effective = flat
     group_names = []
     group_domains = []
@@ -3712,11 +3775,20 @@ CONTROL_MIN_SRT = (0, 0, 81)
 LOCAL_PORTS_MIN_SRT = (0, 0, 84)
 
 
-def srt_control_blocker(srt, minimum=CONTROL_MIN_SRT):
+DARWIN_USER_TEMP_DIR = 65537  # _CS_DARWIN_USER_TEMP_DIR; Python has no name for it
+
+
+def srt_control_blocker(srt, env, minimum=CONTROL_MIN_SRT):
     # Why this srt cannot be used for live changes (or for another feature
-    # that needs at least the given release), or None.
+    # that needs at least the given release), or None. env: the host
+    # environment prepare() made for srt. This runs unsandboxed too, so your
+    # own PATH or NODE_OPTIONS must not decide what it executes.
+    env = {name: value for name, value in env.items() if name != "SRT_AGENT_CHILD_ENV"}  # may hold keys
+    # Not srt's /tmp alias: --show neither creates nor checks it, so it may
+    # be missing or someone else's. macOS's own per-user folder always exists.
+    env["TMPDIR"] = os.confstr(DARWIN_USER_TEMP_DIR)
     try:
-        result = subprocess.run([srt, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        result = subprocess.run([srt, "--version"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=30)
     except (OSError, subprocess.SubprocessError):
         return "could not run srt --version"
@@ -3919,11 +3991,12 @@ def live_sessions(project):
     return found
 
 
-def deliver_live(project, operation, entries, old_digest, new_digest, wait, sessions=None):
+def deliver_live(project, operation, entries, old_digest, new_digest, wait, sessions=None, confirmed=None):
     # After allow-host/deny-host confirmed a change (saved and approved, or
     # temporary: old_digest == new_digest): hand it to the given running
     # sessions (default: every one of the project) and report what each
-    # did. Returns the lines to print.
+    # did. Returns the lines to print. confirmed: a set that gets the
+    # directory of each session that answered it now has every entry.
     sessions = live_sessions(project) if sessions is None else sessions
     later = "; applies on next launch" if old_digest != new_digest else "; nothing was changed"
     if not sessions:
@@ -3963,6 +4036,10 @@ def deliver_live(project, operation, entries, old_digest, new_digest, wait, sess
             for entry in entries:
                 result = results.get(entry) if isinstance(results, dict) else None
                 lines.append(label + ": " + entry + ": " + (result if isinstance(result, str) else "no valid reply"))
+            if confirmed is not None and isinstance(results, dict) and all(
+                    isinstance(results.get(e), str) and (results[e] == "sent" or results[e].startswith("skipped"))
+                    for e in entries):
+                confirmed.add(directory)
             if isinstance(data, dict) and data.get("diverged"):
                 lines.append(label + ": now differs from the saved settings; further live changes wait for its "
                              "next launch")
@@ -8876,7 +8953,7 @@ def main(argv=None):
     )
     if profile["local_ports"]:
         # An older srt drops the key silently, and the ports just stay closed.
-        blocker = srt_control_blocker(srt, LOCAL_PORTS_MIN_SRT)
+        blocker = srt_control_blocker(srt, env, LOCAL_PORTS_MIN_SRT)
         if blocker is not None:
             problem = "network.allowLocalPorts needs srt " + ".".join(map(str, LOCAL_PORTS_MIN_SRT)) + " or later: " + blocker
             if not args.show:
@@ -8992,7 +9069,7 @@ def main(argv=None):
             # against them.
             baseline = read_regular(policy)
             policy_data = parse_jsonc(baseline, str(policy), comments=False)
-        live_off = live_control_blocker(args, profile, policy_data) or srt_control_blocker(srt)
+        live_off = live_control_blocker(args, profile, policy_data) or srt_control_blocker(srt, env)
         if live_off is not None and not args.show:
             print("srt-agent: live network changes are off for this launch: " + live_off, file=sys.stderr)
     key_names = []

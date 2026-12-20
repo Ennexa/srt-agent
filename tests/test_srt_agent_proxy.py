@@ -436,7 +436,7 @@ class DetachTest(ProxyProject):
                 mock.patch.object(self.sa.os, "setsid", lambda: calls.append("setsid")), \
                 mock.patch.object(self.sa.os, "dup2", lambda a, b, *rest: calls.append(("dup2", b))), \
                 mock.patch.object(self.sa, "proxy_listening", lambda port: False), \
-                mock.patch.object(self.sa, "srt_control_blocker", lambda srt: None), \
+                mock.patch.object(self.sa, "srt_control_blocker", lambda srt, env: None), \
                 mock.patch.object(self.sa, "start_notify_relay", start_relay), \
                 mock.patch.object(self.sa, "confirm_live_registration", lambda *a: True), \
                 mock.patch.object(self.sa.os, "execve", execve), contextlib.redirect_stderr(io.StringIO()):

@@ -554,6 +554,44 @@ class LauncherTest(unittest.TestCase):
                 with self.subTest(layer=layer, bad=bad), self.assertRaisesRegex(RuntimeError, "must be an array"):
                     self.show()
 
+    def test_the_srt_version_probe_gets_the_sanitized_environment(self):
+        self.write_project({"network": {"allowLocalPorts": [7878]}})
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "networkApproval": {"live": True}, "passEnv": ["MY_KEY"]}))
+        log = self.base / "probe.txt"
+        (self.base / "bin/srt").write_text("#!/bin/sh\n/usr/bin/env >> '" + str(log) + "'\necho 0.0.84\n")
+        planted = self.project / "bin"
+        planted.mkdir()
+        host = {"NODE_OPTIONS": "--require /planted.js", "MY_KEY": "secret",
+                "PATH": str(planted) + ":" + os.environ["PATH"]}
+        with mock.patch.dict(os.environ, host), \
+                mock.patch.object(self.sa, "live_control_blocker", lambda *args: None):
+            self.show()
+        probes = log.read_text()
+        self.assertEqual(probes.count("\nHOME=") + probes.startswith("HOME="), 2)  # ports, and live changes
+        # --show creates no temp folder for srt, so the probe gets one that exists.
+        temps = {line[len("TMPDIR="):] for line in probes.splitlines() if line.startswith("TMPDIR=")}
+        self.assertEqual(temps, {os.confstr(65537)})
+        for text in ("NODE_OPTIONS", "secret", "SRT_AGENT_CHILD_ENV", str(planted)):
+            self.assertNotIn(text, probes)
+
+    def test_project_lists_are_checked_before_merging_with_groups(self):
+        for extends in ({}, {"extends": []}):
+            for section, name in (("network", "allowLocalPorts"), ("network", "allowedDomains"),
+                                  ("network", "allowUnixSockets"), ("filesystem", "allowRead")):
+                for value in (123, {}, "ab"):
+                    for data in ({section: {name: value}}, {"remove": {section: {name: value}}}):
+                        with self.subTest(extends=extends, data=data):
+                            self.write_project({**extends, **data})
+                            with self.assertRaisesRegex(RuntimeError, "must be an array"):
+                                self.show()
+            for data in ({"network": {"allowLocalPorts": [7878, 7878.0]}},
+                         {"remove": {"network": {"allowLocalPorts": [7878, 7878.0]}}}):
+                with self.subTest(extends=extends, data=data):
+                    self.write_project({**extends, **data})
+                    with self.assertRaisesRegex(RuntimeError, "array of port numbers"):
+                        self.show()
+
     def test_local_ports_need_a_new_enough_srt(self):
         self.write_project({"network": {"allowLocalPorts": [7878]}})
         fake = self.base / "bin/srt"
@@ -935,6 +973,25 @@ class WithGroupTest(unittest.TestCase):
             return "y\n"
         with self.assertRaisesRegex(RuntimeError, "changed during review"):
             self.prepare(revoke)
+
+    def test_a_virtualenv_changed_during_the_prompt_is_refused(self):
+        first, second = self.base / "venv-a", self.base / "venv-b"
+        for venv in (first, second):
+            (venv / "bin").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+            (venv / "bin/python").symlink_to("/usr/bin/python3")
+        link = self.base / "venv"
+        link.symlink_to(first)
+        with mock.patch.dict(os.environ, {"VIRTUAL_ENV": str(link)}):
+            self.prepare("y", "y")  # the project with its virtualenv, then the group
+            self.assertEqual(self.answers, [])
+
+            def retarget():
+                link.unlink()
+                link.symlink_to(second)
+                return "y\n"
+            with self.assertRaisesRegex(RuntimeError, "Virtualenv or its resolved paths changed"):
+                self.prepare(retarget)
 
     def test_a_group_the_project_extends_is_not_asked_about(self):
         self.write_project({"extends": ["tool/foo"]})
@@ -1459,13 +1516,13 @@ class ControlChannelTest(unittest.TestCase):
         def fake(stdout, code=0):
             return lambda *a, **k: subprocess.CompletedProcess(a, code, stdout, "")
         with mock.patch.object(self.sa.subprocess, "run", fake("0.0.81\n")):
-            self.assertIsNone(self.sa.srt_control_blocker("srt"))
+            self.assertIsNone(self.sa.srt_control_blocker("srt", {}))
         with mock.patch.object(self.sa.subprocess, "run", fake("0.1.0\n")):
-            self.assertIsNone(self.sa.srt_control_blocker("srt"))
+            self.assertIsNone(self.sa.srt_control_blocker("srt", {}))
         with mock.patch.object(self.sa.subprocess, "run", fake("0.0.80\n")):
-            self.assertIn("older", self.sa.srt_control_blocker("srt"))
+            self.assertIn("older", self.sa.srt_control_blocker("srt", {}))
         with mock.patch.object(self.sa.subprocess, "run", fake("", 1)):
-            self.assertIn("version", self.sa.srt_control_blocker("srt"))
+            self.assertIn("version", self.sa.srt_control_blocker("srt", {}))
 
     def test_a_stuck_reader_times_out(self):
         channel, reader, _ = self.channel(timeout=1)
@@ -2140,6 +2197,58 @@ class LiveDeliveryTest(unittest.TestCase):
         out = self.allow_group("net/big")
         self.assertEqual(channel.calls, [("allow", host) for host in hosts])
         self.assertEqual(out.count(": sent"), 40)
+
+    def test_allow_group_withholds_allows_until_the_denies_are_confirmed(self):
+        # The deny narrows the wildcard: never the one without the other.
+        group = {"net/cdn": {"network": {"allowedDomains": ["*.example.org:443"],
+                                         "deniedDomains": ["bad.example.org:443"]}}}
+        for result in ("unknown", "closed", "not sent: x", "refused: x"):
+            with self.subTest(result=result):
+                _, channel = self.group_setup(group)
+                channel.result = result
+                out = self.allow_group("net/cdn", answers=("all",) if len(
+                    self.sa.live_sessions(self.project)) > 1 else ("y",))
+                self.assertTrue(channel.calls)
+                self.assertNotIn("allow", [operation for operation, _ in channel.calls])
+                self.assertIn("did not confirm the blocks", out)
+                for directory, _ in self.sa.live_sessions(self.project):
+                    shutil.rmtree(directory)
+        # One session cannot be reached, the other confirms: only it gets the allows.
+        good, channel = self.group_setup(group)
+        bad = self.session(approval=self.sa.approval_token(self.project))
+        (bad["dir"] / "in").rmdir()
+        out = self.allow_group("net/cdn", answers=("all",))
+        self.assertEqual(channel.calls, [("deny", "bad.example.org:443"), ("allow", "*.example.org:443")])
+        self.assertIn("(session " + bad["id"][:8] + "): did not confirm the blocks", out)
+        self.assertNotIn("(session " + good["id"][:8] + "): did not confirm", out)
+
+    def test_saved_denies_go_along_with_a_wildcard(self):
+        # Saved after the session started, so its own policy lacks them.
+        _, channel = self.group_setup({"net/cdn": {"network": {"allowedDomains": [
+            "bad.example.org:443", "*.example.org:443", "*.other.org:8443"]}}})
+        self.write_project({"network": {"deniedDomains": ["bad.example.org", "bad.other.org:443", "x.else.org"]}})
+        HostCommandTest.approve(self)
+        self.allow_group("net/cdn")
+        expected = [("deny", "bad.example.org:443"), ("allow", "*.example.org:443")]
+        # bad.other.org is blocked on another port than the one allowed.
+        self.assertEqual(channel.calls, expected + [("allow", "*.other.org:8443")])
+        self.assertIn("saved deniedDomains", self.output.getvalue())
+        channel.calls.clear()
+        self.temporary("allow", ["*.example.org:443"], answers=("y",))
+        self.assertEqual(channel.calls, expected)
+        channel.calls.clear()
+        channel.result = "unknown"
+        self.temporary("allow", ["*.example.org:443"], answers=("y",))
+        self.assertEqual(channel.calls, expected[:1])
+
+    def test_a_wildcard_is_withheld_when_a_saved_deny_cannot_be_sent(self):
+        _, channel = self.group_setup({"net/cdn": {"network": {"allowedDomains": [
+            "*.example.org:443", "a.other.org:443"]}}}, {"network": {"deniedDomains": ["xn--a.example.org"]}})
+        self.allow_group("net/cdn")
+        self.assertEqual(channel.calls, [("allow", "a.other.org:443")])
+        self.assertIn('Left out: "*.example.org:443"', self.output.getvalue())
+        with self.assertRaisesRegex(RuntimeError, "cannot be sent to a running session"):
+            self.temporary("allow", ["*.example.org:443"], answers=("y",))
 
     def test_allow_group_refusals(self):
         live, channel = self.group_setup({
