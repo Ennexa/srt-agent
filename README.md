@@ -174,7 +174,7 @@ All config files are JSONC: `//` and `/* */` comments and trailing commas are al
 
 | Key | Meaning |
 |---|---|
-| `network` | `allowedDomains`, `deniedDomains`, `allowUnixSockets`, `allowMachLookup`, and the switches `allowLocalBinding`, `allowAllUnixSockets` |
+| `network` | `allowedDomains`, `deniedDomains`, `allowUnixSockets`, `allowMachLookup`, [`allowLocalPorts`](#localhost-ports), and the switches `allowLocalBinding`, `allowAllUnixSockets` |
 | `filesystem` | `allowRead`, `denyRead`, `allowWrite`, `denyWrite` |
 | `allowAppleEvents`, `enableWeakerNestedSandbox`, `enableWeakerNetworkIsolation` | [switches](#switches); `allowPty` may appear only as `true` |
 | `agents` | per-agent additions, and custom agents ([below](#agents-homes-and-storage)) |
@@ -280,6 +280,7 @@ A group can bring its MCP and LSP servers with it. Write them once, in an agent-
 {
   "extends": ["tool/solidcraft"],
   "filesystem": {"allowRead": ["/Users/joyce/Library/Application Support/SolidCraft/control/7878.token"]},
+  "network": {"allowLocalPorts": [7878]},  // the app's control port
   "mcpServers": {
     "solidcraft-app": {
       "command": "sh",
@@ -457,7 +458,7 @@ With `live` on (default off), each `srt-agent run` session gets a host-side help
 What it does and does not promise:
 
 - **Sent, not confirmed.** srt never acknowledges an update, so a written update is reported as *sent*. srt applies it from the next connection it checks; it may exit before reading it.
-- **New connections only.** A live deny stops new connections through srt's proxy. Connections already open stay open, and anything that does not go through the proxy is not covered: a host service reachable through an allowed Unix socket (especially with `allowAllUnixSockets`) or a local listener (with `allowLocalBinding`) can still reach the network for the agent.
+- **New connections only.** A live deny stops new connections through srt's proxy. Connections already open stay open, and anything that does not go through the proxy is not covered: a host service reachable through an allowed Unix socket (especially with `allowAllUnixSockets`) or a local listener (with `allowLocalBinding` or `allowLocalPorts`) can still reach the network for the agent.
 - **Network lists only.** Filesystem rules cannot change while a session runs.
 - **Failures close the channel.** A write that fails or takes longer than `controlWriteTimeoutSeconds` (1–30) closes the channel for the rest of the session, and the result is reported as unknown: srt keeps the last policy it applied, which may or may not include that update.
 
@@ -559,6 +560,19 @@ srt's on/off settings may be set in any layer; later layers win (project last). 
 
 `--allow-local-binding` turns local binding on for one launch (for logins or a web UI). `allowPty` may appear only as `true` — agents run on their own pseudo-terminal. srt's proxy ports are never accepted.
 
+## Localhost ports
+
+`allowLocalPorts` in `network` lets agents connect to the localhost ports it names, and no others:
+
+```jsonc
+"network": {"allowLocalPorts": [7878]}
+```
+
+- **Prefer it to `allowLocalBinding`** when an agent only needs to reach a service that is already running, such as a desktop app's control port or a database. `allowLocalBinding` opens every localhost port and lets agents run listeners. With both, `allowLocalBinding` decides.
+- **Lists merge:** the ports of the imported srt file, the global config, the groups and the project add up. `"remove": {"network": {"allowLocalPorts": [7878]}}` in a project drops one the global config or the imported file allows.
+- **What listens there runs outside the sandbox**, so the agent can do whatever that service lets it do, and a local proxy on such a port carries traffic past the domain rules. Each new port is a MEDIUM line at approval.
+- **Needs srt 0.0.84 or later.** Older releases ignore the setting, so srt-agent refuses to launch with them.
+
 ## Approvals
 
 A launch with new or changed global or project settings stops for approval at the terminal. The prompt lists what changes for the agents since the last approval, one line per value, ranked by risk:
@@ -577,7 +591,7 @@ srt-agent: approval needed for "~/Projects/taskle" (settings changed)
 
 - The highest risk comes last, right above the questions, so it's still on screen when you answer.
 - The lines come from the effective policy and launcher settings, compared before and after with groups merged in: `path` in order, `setEnv` credited to the layer whose value wins, and `agentHome` as the mode the launch will use. A switch to `shared` is MEDIUM and says that agents can then read each other's credentials. So a change can't hide in formatting or inside an extended group. Each line says where it came from: a group, the global config, `project remove` (an inherited entry the project drops), or (no note) the project file. An added group shows up once, on the `Groups` line; what it grants is listed with `via group`. A first approval compares against the global settings *before* the project's `remove`, so dropping an inherited block shows as the block it drops, at its own risk level.
-- **HIGH:** switches that let code act outside the sandbox (`allowAllUnixSockets`, `allowAppleEvents`, the weaker-isolation switches), Unix sockets and Mach services, write access outside the project, and removed write blocks outside it. **MEDIUM:** domains, read access outside the project, removed read or domain blocks, `allowLocalBinding`, new or changed MCP and LSP servers, and changes to settings such as `setEnv`, `path`, `passEnv`, `agents` or `notify`. **low:** tightenings, access inside the project, and everything else.
+- **HIGH:** switches that let code act outside the sandbox (`allowAllUnixSockets`, `allowAppleEvents`, the weaker-isolation switches), Unix sockets and Mach services, write access outside the project, and removed write blocks outside it. **MEDIUM:** domains, read access outside the project, removed read or domain blocks, `allowLocalBinding`, `allowLocalPorts`, new or changed MCP and LSP servers, and changes to settings such as `setEnv`, `path`, `passEnv`, `agents` or `notify`. **low:** tightenings, access inside the project, and everything else.
 - Then come the questions, set apart from the summary. Each HIGH change gets its own step, and you must type `yes` in full. Everything else is approved together with one `y`, a step that's skipped when only HIGH changes remain. `d` at any question prints the full diff and resolved permissions, then asks again. Any other answer launches nothing and records nothing.
 
 The first approval of a project compares against your global settings, which are the baseline, so only what the project and its groups add is listed. Colors follow `NO_COLOR`, and every value from a config file is shown JSON-escaped, so a file can't spoof the prompt.
@@ -806,7 +820,7 @@ What it does not:
 
 - Agents of one project share the project's files and its `${SRT_AGENT_PROJECT_CACHE_PATH}`: separate homes keep credentials apart, not their work.
 - The macOS Keychain is not isolated by `HOME`.
-- `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones.
+- `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones. `allowLocalPorts` narrows that to the ports you name, but not what the service behind a port can do.
 - `srt-agent key-proxy` keeps keys out of the sandbox, not their use: a session can spend your quota with the providers its policy allows, and a program running as you can read a session's token from its environment. Live `deny-host` does not reach it.
 - `srt-agent proxy` limits only the programs that choose to use it. A program outside the sandbox that an agent controls (a browser through DevTools) can be steered around it.
 - Any Unix socket you grant is a door to a process outside the sandbox (Docker's socket means root). The approval prompt warns about the common ones.

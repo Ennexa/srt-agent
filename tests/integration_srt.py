@@ -19,8 +19,10 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -248,6 +250,28 @@ class SeatbeltTest(unittest.TestCase):
         self.allowed("cat '" + str(self.home / "shared-data/file.txt") + "'")
         self.refused("cat '" + str(self.home / "private/file.txt") + "'")
         self.refused("echo x > '" + str(self.home / "shared-data/planted") + "'")
+
+    def test_a_local_port_opens_that_port_only(self):
+        if tuple(int(n) for n in re.search(r"(\d+)\.(\d+)\.(\d+)", self.srt_version).groups()) \
+                < self.sa.LOCAL_PORTS_MIN_SRT:
+            self.skipTest("srt is older than allowLocalPorts")
+        listeners = []
+        for _ in range(2):
+            listener = socket.create_server(("127.0.0.1", 0))
+            self.addCleanup(listener.close)
+            listeners.append(listener.getsockname()[1])
+        listed, other = listeners
+
+        def python(code):
+            return "/usr/bin/python3 -I -c 'import socket; " + code + "'"
+
+        def connect(port):
+            return python('socket.create_connection(("127.0.0.1", ' + str(port) + "), 5)")
+        self.refused(connect(listed))
+        self.write_project({"network": {"allowLocalPorts": [listed]}})
+        self.allowed(connect(listed))
+        self.refused(connect(other))
+        self.refused(python('socket.create_server(("127.0.0.1", 0))'))
 
     # Network: no direct connections; only allowed domains, through srt's proxy.
 

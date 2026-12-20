@@ -7,8 +7,8 @@ Configuration (JSON with // and /* */ comments and trailing commas):
 Every file is flat: srt's two lists, "network" and "filesystem", sit next
 to the launcher's own keys. Only these srt lists are forwarded, and only
 the listed names inside them (network: allowedDomains, deniedDomains,
-allowUnixSockets, allowMachLookup; filesystem: allowRead, denyRead,
-allowWrite, denyWrite). Any other key, at any level, is refused.
+allowUnixSockets, allowMachLookup, allowLocalPorts; filesystem: allowRead,
+denyRead, allowWrite, denyWrite). Any other key, at any level, is refused.
     global:  network, filesystem, crossSessionMessaging, passEnv, agents,
              autoVenv, toolsVenv, path, setEnv, groups, agentHome, baseSettings,
              notify, networkApproval, mcpServers, lspServers, keyProxy
@@ -225,9 +225,12 @@ may be set in the imported srt file, the global config, groups and project
 files; later layers win (project last). A project file may turn on only
 allowLocalBinding; the others it may only turn off. --allow-local-binding turns
 local binding on for one launch. allowPty may appear only as true; proxy
-ports are never accepted. Project files may also list allowedDomains and
-deniedDomains. Domain entries are lower-case host names, optionally
-*.example.com (strict subdomains) and optionally :port (that port only;
+ports are never accepted. network.allowLocalPorts, e.g. [7878], lets the
+agent connect to those localhost ports and no others, without listeners
+(allowLocalBinding opens every port). Every layer's ports add up; what
+listens there runs outside the sandbox. Needs srt 0.0.84 or later.
+Project files may also list allowedDomains and deniedDomains. Domain
+entries are lower-case host names, optionally *.example.com (strict subdomains) and optionally :port (that port only;
 without one every port matches), e.g. "api.example.com:443".
 srt-agent project allow-host / deny-host HOST:PORT... apply host:port
 entries (also *.example.com:443 for subdomains, or a URL such as
@@ -296,8 +299,8 @@ project init from a subfolder without an override targets the Git root; use
 --project to create a subfolder project.
 Without an override the launcher refuses to start and creates no storage.
 The override accepts filesystem.allowRead, allowWrite, denyRead and denyWrite,
-network.allowedDomains, deniedDomains, allowUnixSockets and allowMachLookup,
-and the switches listed above. Read paths and socket
+network.allowedDomains, deniedDomains, allowUnixSockets, allowMachLookup and
+allowLocalPorts, and the switches listed above. Read paths and socket
 paths may be external. ~/ is expanded to the REAL account home before HOME
 changes. Write grants stay confined to this project. Denials may be external.
 Root reads and wildcard Mach
@@ -659,7 +662,7 @@ GLOBAL_SETTINGS = Path(".config/srt-agent/config.jsonc")  # relative to the acco
 TRUST_FORMAT = 5
 REMOVABLE_LISTS = {
     "filesystem": ("allowRead", "allowWrite", "denyRead", "denyWrite"),
-    "network": ("allowedDomains", "deniedDomains", "allowUnixSockets", "allowMachLookup"),
+    "network": ("allowedDomains", "deniedDomains", "allowUnixSockets", "allowMachLookup", "allowLocalPorts"),
 }
 GROUP_SEGMENT = r"[a-z0-9][a-z0-9-]{0,63}"
 # A group name may carry one namespace, e.g. "lang/php" or "tool/rg"; the
@@ -1618,6 +1621,7 @@ LOOSENING = (
     ("deniedDomains", "removed", "removed domain blocks"),
     ("allowUnixSockets", "added", "new Unix sockets (host services outside the sandbox)"),
     ("allowMachLookup", "added", "new Mach services (host services outside the sandbox)"),
+    ("allowLocalPorts", "added", "new localhost ports (host services outside the sandbox)"),
     ("allowRead", "added", "new read access"),
     ("allowWrite", "added", "new write access"),
     ("denyRead", "removed", "removed read blocks"),
@@ -1636,6 +1640,9 @@ def approval_summary(base_policy, grants):
     summary = {}
     for key in ("allowedDomains", "deniedDomains", "allowUnixSockets", "allowMachLookup"):
         summary[key] = sorted(set(network.get(key, []) or []) | set(grants.get(key, []) or []))
+    # As text, like every other entry here.
+    summary["allowLocalPorts"] = [str(port) for port in sorted(
+        set(network.get("allowLocalPorts", [])) | set(grants.get("allowLocalPorts", [])))]
     for key in ("allowRead", "allowWrite", "denyRead", "denyWrite"):
         summary[key] = sorted({text(e) for e in base_policy["filesystem"].get(key, [])}
                               | {text(e) for e in grants.get(key, [])})
@@ -1686,6 +1693,8 @@ def change_risk(key, loosens, value, project):
                         else "a host service outside the sandbox")
     if key == "allowMachLookup":
         return "high", "a host service outside the sandbox"
+    if key == "allowLocalPorts":
+        return "medium", "whatever listens there runs outside the sandbox"
     if key == "allowWrite":
         return ("low", "inside the project") if inside else ("high", "write access outside the project")
     if key == "denyWrite":
@@ -1732,6 +1741,8 @@ def change_sources(project, base_policy, extends, own=None):
 
     def spellings(entry):
         text = entry["path"] if isinstance(entry, dict) else entry
+        if type(text) is int:
+            return {str(text)}  # a localhost port
         if not isinstance(text, str):
             return set()
         try:
@@ -1846,6 +1857,8 @@ def approval_changes(project, previous, data, grants, base_policy, project_ok=Fa
                                                + ", ".join(json.dumps(r, ensure_ascii=True) for r in dropped))
                 if key == "switches":
                     sign, text = "~", value + ": " + ("off → on" if added else "on → off")
+                elif key == "allowLocalPorts":
+                    sign, text = ("+" if added else "-"), key + " " + value
                 else:
                     sign, text = ("+" if added else "-"), key + " " + json.dumps(short_path(value, project),
                                                                                 ensure_ascii=True)
@@ -2711,6 +2724,10 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
     for name in ("allowedDomains", "deniedDomains"):
         if network.get(name):
             permissions[name] = validate_domains(network[name], "Project network." + name)
+    ports = validate_local_ports(network.get("allowLocalPorts", []), "Project network.allowLocalPorts")
+    if ports:
+        # Recorded only when used, so existing approvals stay valid.
+        permissions["allowLocalPorts"] = ports
     if effective.get("switches"):
         permissions["switches"] = dict(effective["switches"])
     if "extends" in flat:
@@ -3479,8 +3496,13 @@ def live_control_blocker(args, profile, policy_data):
 CONTROL_MIN_SRT = (0, 0, 81)
 
 
-def srt_control_blocker(srt):
-    # Why this srt cannot be used for live changes, or None.
+# The first srt release with network.allowLocalPorts (macOS only).
+LOCAL_PORTS_MIN_SRT = (0, 0, 84)
+
+
+def srt_control_blocker(srt, minimum=CONTROL_MIN_SRT):
+    # Why this srt cannot be used for live changes (or for another feature
+    # that needs at least the given release), or None.
     try:
         result = subprocess.run([srt, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=30)
@@ -3489,8 +3511,8 @@ def srt_control_blocker(srt):
     match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", result.stdout or "")
     if result.returncode != 0 or not match:
         return "could not read srt's version"
-    if tuple(int(part) for part in match.groups()) < CONTROL_MIN_SRT:
-        return "srt " + match.group(0) + " is older than " + ".".join(map(str, CONTROL_MIN_SRT))
+    if tuple(int(part) for part in match.groups()) < minimum:
+        return "srt " + match.group(0) + " is older than " + ".".join(map(str, minimum))
     return None
 
 
@@ -4121,6 +4143,13 @@ def unique_entries(entries):
     return result
 
 
+def validate_local_ports(values, label):
+    # bool is an int in Python, and 7878.0 == 7878: exact integers only.
+    if not isinstance(values, list) or any(type(v) is not int or not 1 <= v <= 65535 for v in values):
+        fail(label + " must be an array of port numbers (1 to 65535), e.g. [7878]")
+    return unique_entries(values)
+
+
 def messaging_scope(value):
     if value is True:
         return "project"
@@ -4180,7 +4209,7 @@ SWITCHES = {
 HOST_ONLY_SWITCHES = ("allowAllUnixSockets", "enableWeakerNestedSandbox", "enableWeakerNetworkIsolation",
                       "allowAppleEvents")
 SRT_LISTS = {
-    "network": ("allowedDomains", "deniedDomains", "allowUnixSockets", "allowMachLookup"),
+    "network": ("allowedDomains", "deniedDomains", "allowUnixSockets", "allowMachLookup", "allowLocalPorts"),
     "filesystem": ("allowRead", "denyRead", "allowWrite", "denyWrite"),
 }
 
@@ -4266,6 +4295,7 @@ def validate_group(group, label):
         fail(label + ".network supports " + ", ".join(REMOVABLE_LISTS["network"]) + " only")
     validate_domains(network.get("allowedDomains", []), label + ".network.allowedDomains")
     validate_domains(network.get("deniedDomains", []), label + ".network.deniedDomains")
+    validate_local_ports(network.get("allowLocalPorts", []), label + ".network.allowLocalPorts")
     for name in ("allowUnixSockets", "allowMachLookup"):
         values = network.get(name, [])
         if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
@@ -7362,7 +7392,9 @@ def validate_removals(removals):
         for name, entries in values.items():
             if not isinstance(entries, list):
                 fail("Project remove." + section + "." + name + " must be an array")
-            for entry in entries:
+            if name == "allowLocalPorts":
+                validate_local_ports(entries, "Project remove.network.allowLocalPorts")
+            for entry in () if name == "allowLocalPorts" else entries:
                 if section == "filesystem" and isinstance(entry, dict):
                     if set(entry) == {"path", "literal"} and entry["literal"] is True and isinstance(entry["path"], str) and entry["path"]:
                         continue
@@ -7388,7 +7420,8 @@ def removed_entries(project, removals):
     for section, lists in split_server_removals(removals)[0].items():
         for name, targets in lists.items():
             if section != "filesystem":
-                out[name] = list(targets)
+                # Ports as text, the way the summary spells them.
+                out[name] = [str(t) if type(t) is int else t for t in targets]
                 continue
             try:
                 entries = global_filesystem(project, {name: targets}, allow_home=True).get(name, [])
@@ -7524,6 +7557,9 @@ def load_imported_base(project, spec, config_path):
             fail(label + "." + section + " has settings srt-agent controls itself or does not import: " + ", ".join(extra)
                  + ". Imported: " + ", ".join(allowed) + ".")
         for key, entries in lists.items():
+            if key == "allowLocalPorts":
+                validate_local_ports(entries, label + ".network.allowLocalPorts")
+                continue
             # srt's own file holds plain strings only; launcher-style path
             # objects are not srt syntax and are refused here, not later.
             if not isinstance(entries, list) or any(not isinstance(e, str) or not e or "\0" in e for e in entries):
@@ -7639,6 +7675,7 @@ def load_base_policy(project, settings, allow_home=False, removals=None):
     switches.update(merged.get("switches", {}))  # the global config wins over the import
     if not isinstance(merged.get("network"), dict):
         fail("Settings must contain a network object; refusing a policy fallback")
+    validate_local_ports(merged["network"].get("allowLocalPorts", []), "Global network.allowLocalPorts")
     removals = validate_removals({} if removals is None else removals)
     effective = remove_global_entries(merged, removals)
     removed = removed_entries(project, removals)
@@ -7946,6 +7983,12 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         if not isinstance(existing, list) or any(not isinstance(v, str) for v in existing):
             fail("Base network." + name + " must be an array of strings")
         network[name] = list(dict.fromkeys(existing + grants[name]))
+    # Every layer's ports add up. Left out when empty: srt before 0.0.84
+    # does not know the key (main() refuses to launch with ports there).
+    ports = sorted(set(network.pop("allowLocalPorts", []) + grants.get("allowLocalPorts", [])))
+    if ports:
+        network["allowLocalPorts"] = ports
+    profile["local_ports"] = ports
     if messaging_paths:
         # SRT uses subpath filters for Unix bind/connect. Grant only the
         # project inbox directory, whose socket names vary per session.
@@ -8546,6 +8589,14 @@ def main(argv=None):
         launch_files=args.command == "run" and not args.check,
         unsafe=args.command == "run" and args.unsafe and not args.check,
     )
+    if profile["local_ports"]:
+        # An older srt drops the key silently, and the ports just stay closed.
+        blocker = srt_control_blocker(srt, LOCAL_PORTS_MIN_SRT)
+        if blocker is not None:
+            problem = "network.allowLocalPorts needs srt " + ".".join(map(str, LOCAL_PORTS_MIN_SRT)) + " or later: " + blocker
+            if not args.show:
+                fail(problem + ". Update srt, or remove allowLocalPorts")
+            print("srt-agent: warning: " + problem, file=sys.stderr)
     messaging_directory = messaging["directory"]
     if args.command == "exec":
         # Resolved by execvpe inside the sandbox against the agent PATH, so

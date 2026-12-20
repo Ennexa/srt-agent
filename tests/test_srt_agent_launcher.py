@@ -383,6 +383,56 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(policy["network"]["allowLocalBinding"])
         self.assertFalse(policy["allowAppleEvents"])
 
+    def write_global(self, network, **extra):
+        (self.config / "config.jsonc").write_text(json.dumps({"network": network, **extra}))
+
+    def test_local_ports_of_every_layer_add_up(self):
+        self.assertNotIn("allowLocalPorts", self.show()["policy"]["network"])
+        imported = self.home / "srt.json"
+        imported.write_text(json.dumps({"network": {"allowLocalPorts": [1111]}}))
+        self.write_global({"allowLocalPorts": [5432]}, baseSettings=str(imported), groups={
+            "a": {"network": {"allowLocalPorts": [7878, 5432]}},
+            "b": {"extends": ["a"], "network": {"allowLocalPorts": [9000]}}})
+        self.write_project({"extends": ["b"], "network": {"allowLocalPorts": [3000]}})
+        network = self.show()["policy"]["network"]
+        self.assertEqual(network["allowLocalPorts"], [1111, 3000, 5432, 7878, 9000])
+        self.assertFalse(network["allowLocalBinding"])
+        self.write_project({"network": {"allowLocalBinding": True, "allowLocalPorts": [3000]},
+                            "remove": {"network": {"allowLocalPorts": [5432, 1111]}}})
+        network = self.show()["policy"]["network"]
+        self.assertEqual(network["allowLocalPorts"], [3000])
+        self.assertTrue(network["allowLocalBinding"])
+
+    def test_bad_local_ports_are_refused_in_every_layer(self):
+        for bad in ([0], [65536], ["7878"], [True], [7878.0], [[1]], 7878, {"7878": True}, None):
+            network = {"allowLocalPorts": bad}
+            imported = self.home / "srt.json"
+            imported.write_text(json.dumps({"network": network}))
+            for layer, configure in {
+                    "project": lambda: self.write_project({"network": network}),
+                    "global": lambda: self.write_global(network),
+                    "group": lambda: self.write_global({}, groups={"a": {"network": network}}),
+                    "import": lambda: self.write_global({}, baseSettings=str(imported)),
+                    "remove": lambda: self.write_project({"remove": {"network": network}})}.items():
+                self.write_global({})
+                self.write_project({})
+                configure()
+                with self.subTest(layer=layer, bad=bad), self.assertRaisesRegex(RuntimeError, "must be an array"):
+                    self.show()
+
+    def test_local_ports_need_a_new_enough_srt(self):
+        self.write_project({"network": {"allowLocalPorts": [7878]}})
+        fake = self.base / "bin/srt"
+        for version, works in (("0.0.83", False), ("0.0.84", True), ("0.1.0", True)):
+            fake.write_text("#!/bin/sh\necho " + version + "\n")
+            with self.subTest(version=version), mock.patch.object(self.sa, "require_approval", lambda *a, **k: None), \
+                    mock.patch.object(os, "execve", side_effect=InterruptedError("launched")) as launched, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(InterruptedError if works else RuntimeError,
+                                            "launched" if works else "0.0.83 is older than 0.0.84"):
+                    self.sa.main(["exec", "--no-pty-isolation", "claude", "--", "true"])
+                self.assertEqual(launched.called, works)
+
     def test_tmp_alias_kinds_never_collide(self):
         alias = lambda kind, name: self.sa.short_tmp(self.project, kind, name, None, create=False)
         self.assertNotEqual(alias("agent", "claude-srt"), alias("host", "claude"))
@@ -461,6 +511,23 @@ class ApprovalPromptTest(unittest.TestCase):
         self.assertEqual(levels[-1], "high")
         text = self.sa.render_approval(self.project, "settings changed", changes, False)
         self.assertIn('Groups: + "docker", + "lang/node"', text)
+
+    def test_local_ports_are_medium_and_attributed(self):
+        settings = json.loads((self.config / "config.jsonc").read_text())
+        settings["network"]["allowLocalPorts"] = [5432]
+        settings["groups"]["app"] = {"network": {"allowLocalPorts": [7878]}}
+        (self.config / "config.jsonc").write_text(json.dumps(settings))
+        changes = self.changes({}, {"extends": ["app"], "remove": {"network": {"allowLocalPorts": [5432]}}})
+        added = self.find(changes, "allowLocalPorts 7878")
+        self.assertEqual((added["level"], added["sign"], added["source"]), ("medium", "+", "via group app"))
+        self.assertIn("outside the sandbox", added["note"])
+        dropped = self.find(changes, "allowLocalPorts 5432")
+        self.assertEqual((dropped["level"], dropped["sign"], dropped["source"]), ("low", "-", "project remove"))
+        # A first approval compares against what is inherited.
+        grants, data, policy = self.state({"remove": {"network": {"allowLocalPorts": [5432]}}})
+        self.find(self.sa.approval_changes(self.project, {}, data, grants, policy), "allowLocalPorts 5432")
+        # Without ports the recorded permissions are what they were before.
+        self.assertNotIn("allowLocalPorts", self.state({})[0])
 
     def test_write_inside_the_project_is_low_outside_high(self):
         changes = self.changes({}, {"filesystem": {"allowWrite": ["./out"]}})
