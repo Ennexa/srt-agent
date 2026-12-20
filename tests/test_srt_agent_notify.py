@@ -4,6 +4,7 @@ Run: make test   (or: /usr/bin/python3 -I tests/test_srt_agent_notify.py)
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,8 +57,7 @@ def payload(event="stop", hook="Stop", pane="%12", **over):
 
 class NotifyTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = self.tmp.name
+        self.dir = tempfile.mkdtemp()
         self.bin = os.path.join(self.dir, "bin")
         os.mkdir(self.bin)
         for name, body in STUBS.items():
@@ -79,7 +79,16 @@ class NotifyTest(unittest.TestCase):
                     "FAKE_FRONT": WEZTERM, "FAKE_WEZTERM_JSON": '[{"focused_pane_id": 3}]'}
 
     def tearDown(self):
-        self.tmp.cleanup()
+        # The notifier leaves alerter running in the background: its fake may
+        # still create its log while the folder is being removed.
+        deadline = time.time() + 5
+        while True:
+            try:
+                return shutil.rmtree(self.dir)
+            except OSError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
 
     def run_notify(self, stdin, **env):
         e = dict(self.env, **env)
@@ -98,12 +107,15 @@ class NotifyTest(unittest.TestCase):
     def calls(self, name, wait=False):
         path = os.path.join(self.dir, name)
         deadline = time.time() + (5 if wait else 0)
-        while wait and not os.path.exists(path) and time.time() < deadline:
+        while True:
+            text = ""
+            if os.path.exists(path):
+                with open(path) as f:
+                    text = f.read()
+            # A fake writes line by line: a call is complete at its "---".
+            if text.endswith("---\n") or time.time() >= deadline:
+                break
             time.sleep(0.05)
-        if not os.path.exists(path):
-            return []
-        with open(path) as f:
-            text = f.read()
         return [c.strip("\n").split("\n") for c in text.split("---\n") if c.strip("\n")]
 
     def assert_alerter(self, group, persistent=True):
