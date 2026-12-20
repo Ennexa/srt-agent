@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -163,6 +164,22 @@ class LauncherTest(unittest.TestCase):
                     self.sa.main(["run", "--show", "--cross-session-messaging", scope, "claude"])
                 directory = json.loads(out.getvalue())["cross_session_messaging"]["directory"]
                 self.assertTrue(directory.startswith(str(Path("/tmp").resolve()) + "/sa-"), directory)
+
+    def test_runtime_dir_avoids_the_tmp_symlink(self):
+        runtime = self.show()["environment"]["XDG_RUNTIME_DIR"]
+        self.assertTrue(runtime.startswith(str(Path("/tmp").resolve()) + "/sa-"), runtime)
+        self.assertTrue(runtime.endswith("/run"), runtime)
+        # --check binds a socket there: its path must fit macOS's 103 bytes
+        # for the longest agent name, whatever the uid.
+        name = "a" * 24
+        self.assertTrue(self.sa.AGENT_NAME.match(name))
+        self.assertFalse(self.sa.AGENT_NAME.match(name + "a"))
+        probe = re.search(r'"(srt-check-)" \+ os\.urandom\((\d+)\)\.hex\(\) \+ "(\.sock)"', self.sa.CHECK_CODE)
+        longest = (runtime.replace("-a-claude/", "-a-" + name + "/").replace("sa-" + str(os.getuid()) + "-",
+                                                                           "sa-4294967295-")
+                   + "/" + probe[1] + "0" * (2 * int(probe[2])) + probe[3])
+        self.assertIn(name, longest)
+        self.assertLessEqual(len(longest), 103, longest)
 
     def test_unsafe_turns_on_project_messaging_for_claude(self):
         self.assertEqual(self.messaging_scope_for(["run", "--show", "claude"]), "off")

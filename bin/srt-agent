@@ -1274,11 +1274,27 @@ finally:
     _shutil.rmtree(compat, ignore_errors=True)
 runtime = os.environ.get("XDG_RUNTIME_DIR")
 if runtime:
-    sock_path = pathlib.Path(runtime) / ("srt-check-" + os.urandom(12).hex() + ".sock")
+    sock_path = pathlib.Path(runtime) / ("srt-check-" + os.urandom(4).hex() + ".sock")
+    try:
+        # A plain file first: the folder must be usable whatever the policy
+        # says about sockets.
+        sock_path.touch(exist_ok=False)
+        sock_path.unlink()
+        usable = True
+    except OSError as error:
+        print("FAIL: creating a file in XDG_RUNTIME_DIR:", error)
+        failures.append("XDG_RUNTIME_DIR")
+        usable = False
+if runtime and usable:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             server.bind(str(sock_path))
         print("PASS: Unix socket path fits macOS limits (" + str(len(str(sock_path))) + " bytes)")
+    except PermissionError:
+        # The path fits (a longer one fails before the sandbox is asked);
+        # sockets work only where allowUnixSockets grants them.
+        print("SKIP: Unix socket in XDG_RUNTIME_DIR (no allowUnixSockets entry covers it; the path fits, "
+              + str(len(str(sock_path))) + " bytes)")
     except OSError as error:
         print("FAIL: Unix socket in XDG_RUNTIME_DIR (" + str(len(str(sock_path))) + " bytes):", error)
         failures.append("socket path length")
@@ -8348,7 +8364,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"),
-        "XDG_RUNTIME_DIR": str(temp_link / "run"),
+        # Through /private/tmp: the sandbox may deny the /tmp symlink itself.
+        "XDG_RUNTIME_DIR": str(canonical_temp_link / "run"),
         "PYTHONPYCACHEPREFIX": str(home / ".cache/python"),
         "PYTHONUSERBASE": str(home / ".local"),
         "NPM_CONFIG_CACHE": str(home / ".npm"),
