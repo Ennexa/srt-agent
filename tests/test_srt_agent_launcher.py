@@ -715,6 +715,108 @@ class ApprovalPromptTest(unittest.TestCase):
         self.assertEqual([c["text"] for c in changes], ["resolved paths or bound files changed"])
 
 
+class WithGroupTest(unittest.TestCase):
+    """run --with-group: a group for one launch, approved every time."""
+
+    write_project = LauncherTest.write_project
+
+    def setUp(self):
+        HostCommandTest.setUp(self)
+        self.extra = self.base / "extra"
+        self.extra.mkdir()
+        group = self.config / "groups/tool/foo.jsonc"
+        group.parent.mkdir(parents=True)
+        group.write_text(json.dumps({"filesystem": {"allowRead": [str(self.extra)]},
+                                     "network": {"allowedDomains": ["foo.example.org:443"]},
+                                     "setEnv": {"FOO": "1"}}))
+
+    def prepare(self, *answers, groups=("tool/foo",)):
+        # (the policy srt would get, the launch's approval token)
+        self.answers = list(answers)
+        self.output.truncate(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = self.sa.prepare("claude", self.project, str(self.settings), with_groups=groups)
+        return json.loads(Path(result[2]).read_text()), result[7]["approval_digest"]
+
+    def test_everything_applies_to_this_launch_and_nothing_is_saved(self):
+        HostCommandTest.approve(self)
+        token = self.sa.approval_token(self.project)
+        before = (self.project / ".srt-agent.jsonc").read_text()
+        for _ in range(2):  # asked at every launch
+            policy, digest = self.prepare("y")
+            self.assertEqual(self.answers, [])
+            self.assertIn(str(self.extra), policy["filesystem"]["allowRead"])
+            self.assertIn("foo.example.org:443", policy["network"]["allowedDomains"])
+            self.assertEqual(digest, token)  # live changes keep matching the project's approval
+            prompt = self.output.getvalue()
+            self.assertIn("this launch only", prompt)
+            self.assertIn("foo.example.org:443", prompt)
+            self.assertIn('setEnv "FOO"', prompt)
+        self.assertEqual(self.sa.approval_token(self.project), token)
+        self.assertEqual((self.project / ".srt-agent.jsonc").read_text(), before)
+        # A launch without it asks nothing and gets nothing of the group.
+        policy, _ = self.prepare(groups=())
+        self.assertNotIn(str(self.extra), policy["filesystem"]["allowRead"])
+        self.assertNotIn("foo.example.org:443", policy["network"]["allowedDomains"])
+
+    def test_it_needs_a_yes_and_a_terminal(self):
+        HostCommandTest.approve(self)
+        for answer in ("n", "", None):
+            with self.assertRaisesRegex(RuntimeError, "extra groups were not approved"):
+                self.prepare(answer)
+        self.sa.interactive_terminal = lambda: False
+        with self.assertRaisesRegex(RuntimeError, "interactive terminal"):
+            self.prepare("y")
+
+    def test_an_unapproved_project_is_approved_on_its_own_first(self):
+        self.prepare("y", "y")
+        self.assertEqual(self.answers, [])
+        record = json.loads(self.sa.approval_path(self.project).read_text())
+        self.assertNotIn("foo.example.org:443", json.dumps(record))
+        self.prepare(groups=())  # approved: no prompt
+
+    def test_high_risk_grants_need_their_own_yes(self):
+        (self.config / "groups/tool/sock.jsonc").write_text(json.dumps({"network": {"allowAllUnixSockets": True}}))
+        HostCommandTest.approve(self)
+        with self.assertRaisesRegex(RuntimeError, "not approved"):
+            self.prepare("y", "y", groups=("tool/sock",))
+        policy, _ = self.prepare("yes", "y", groups=("tool/sock",))
+        self.assertTrue(policy["network"]["allowAllUnixSockets"])
+
+    def test_a_group_changed_during_the_prompt_is_refused(self):
+        HostCommandTest.approve(self)
+
+        def edit():
+            (self.config / "groups/tool/foo.jsonc").write_text(json.dumps(
+                {"network": {"allowedDomains": ["evil.example.org:443"]}}))
+            return "y\n"
+        with self.assertRaisesRegex(RuntimeError, "changed during review"):
+            self.prepare(edit)
+
+    def test_revoking_during_the_prompt_stops_the_launch(self):
+        HostCommandTest.approve(self)
+
+        def revoke():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.sa.revoke_approval(self.project)
+            return "y\n"
+        with self.assertRaisesRegex(RuntimeError, "changed during review"):
+            self.prepare(revoke)
+
+    def test_a_group_the_project_extends_is_not_asked_about(self):
+        self.write_project({"extends": ["tool/foo"]})
+        HostCommandTest.approve(self)
+        self.prepare()
+        with self.assertRaisesRegex(RuntimeError, "Unknown group tool/none"):
+            self.prepare(groups=("tool/none",))
+
+    def test_show_takes_the_option(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "--with-group", "tool/foo", "claude"])
+        self.assertIn(str(self.extra), json.loads(out.getvalue())["policy"]["filesystem"]["allowRead"])
+
+
 class RestoreRemovedTest(unittest.TestCase):
     """Giving back what a project's remove dropped is HIGH, however it is written."""
 
@@ -1842,6 +1944,84 @@ class LiveDeliveryTest(unittest.TestCase):
         out = self.temporary("deny", ["b.example.org:443"], answers=("all",))
         self.assertIn("(session " + second["id"][:8] + "): b.example.org:443: sent", out)
         self.assertIn("(session " + first["id"][:8] + "): no reply", out)  # nobody serves it here
+
+    def group_setup(self, groups, project=None):
+        # An approved project, one served session, and these group files.
+        self.current = None
+        HostCommandTest.setUp(self)
+        for name, group in groups.items():
+            path = self.config / "groups" / (name + ".jsonc")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(group))
+        self.write_project(project or {})
+        HostCommandTest.approve(self)
+        live = self.session(approval=self.sa.approval_token(self.project))
+        channel = self.Channel()
+        self.serve(live, channel, seconds=10)
+        return live, channel
+
+    def allow_group(self, *names, answers=("y",), sessions=()):
+        self.answers = list(answers)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.sa.main(["project", "allow-group-hosts", *names, *(a for i in sessions for a in ("--session", i))])
+        return out.getvalue()
+
+    def test_allow_group_sends_its_domain_lists_and_saves_nothing(self):
+        live, channel = self.group_setup({
+            "net/base": {"network": {"allowedDomains": ["base.example.org:443"]}},
+            "net/cdn": {"extends": ["net/base"], "filesystem": {"allowRead": ["/opt/x"]},
+                        "network": {"allowedDomains": ["*.cdn.example.org:8443", "any.example.org"],
+                                    "deniedDomains": ["bad.cdn.example.org"]}},
+            "net/pay": {"network": {"allowedDomains": ["pay.example.org:443", "base.example.org:443"]}}})
+        before = (self.project / ".srt-agent.jsonc").read_text()
+        token = self.sa.approval_token(self.project)
+        out = self.allow_group("net/cdn,net/pay", sessions=[live["id"][:6]])
+        # Denies first, on every port that is allowed along with them.
+        self.assertEqual(channel.calls, [
+            ("deny", "bad.cdn.example.org:80"), ("deny", "bad.cdn.example.org:443"),
+            ("deny", "bad.cdn.example.org:8443"), ("allow", "base.example.org:443"),
+            ("allow", "*.cdn.example.org:8443"), ("allow", "any.example.org:443"), ("allow", "pay.example.org:443")])
+        self.assertIn("pay.example.org:443: sent", out)
+        self.assertIn("Nothing was saved", out)
+        prompt = self.output.getvalue()
+        self.assertRegex(prompt, r'"base\.example\.org:443"\S*   \(via group net/base\)')
+        self.assertIn("only 443 here", prompt)
+        self.assertIn("other settings in net/cdn do not", prompt)
+        self.assertEqual((self.project / ".srt-agent.jsonc").read_text(), before)
+        self.assertEqual(self.sa.approval_token(self.project), token)
+
+    def test_allow_group_leaves_out_what_the_project_blocks_or_removed(self):
+        _, channel = self.group_setup(
+            {"net/cdn": {"network": {"allowedDomains": ["a.example.org:443", "b.example.org:443", "example.com:443",
+                                                        "xn--a.example.org:443"]}}},
+            {"network": {"deniedDomains": ["b.example.org"]},
+             "remove": {"network": {"allowedDomains": ["example.com"]}}})
+        self.allow_group("net/cdn")
+        self.assertEqual(channel.calls, [("allow", "a.example.org:443")])
+        self.assertEqual(self.output.getvalue().count("Left out: "), 3)
+
+    def test_allow_group_sends_large_groups_in_batches(self):
+        hosts = ["h" + str(i) + ".example.org:443" for i in range(40)]
+        _, channel = self.group_setup({"net/big": {"network": {"allowedDomains": hosts}}})
+        out = self.allow_group("net/big")
+        self.assertEqual(channel.calls, [("allow", host) for host in hosts])
+        self.assertEqual(out.count(": sent"), 40)
+
+    def test_allow_group_refusals(self):
+        live, channel = self.group_setup({
+            "net/cdn": {"network": {"allowedDomains": ["a.example.org:443"]}},
+            "net/ip": {"network": {"allowedDomains": ["a.example.org:443"], "deniedDomains": ["10.0.0.1"]}},
+            "tool/x": {"filesystem": {"allowRead": ["/opt/x"]}}})
+        for name, answer, message in (("net/none", "y", "Unknown group net/none"), ("../x", "y", "Invalid group name"),
+                                      ("tool/x", "y", "No allowedDomains or deniedDomains"),
+                                      ("net/ip", "y", "Cannot apply deniedDomains"), ("net/cdn", "n", "Not confirmed")):
+            with self.assertRaisesRegex(RuntimeError, message):
+                self.allow_group(name, answers=(answer,))
+        self.assertEqual(channel.calls, [])
+        shutil.rmtree(live["dir"])
+        with self.assertRaisesRegex(RuntimeError, "nowhere to go"):
+            self.allow_group("net/cdn")
 
     def test_restoring_a_removed_host_cannot_be_temporary(self):
         self.current = None

@@ -54,6 +54,9 @@ Usage after installation:
     srt-agent project allow-host api.example.com:443      (running sessions, until they end)
     srt-agent project allow-host -w api.example.com:443   (also saved)
     srt-agent project deny-host api.example.com:443
+    srt-agent project allow-group-hosts net/cdn  (a group's domain lists, for
+                                            running sessions, until they end)
+    srt-agent run --with-group tool/foo claude   (extend a group for one launch)
     srt-agent proxy                        (the project's network policy as an HTTP
                                             proxy on 127.0.0.1, for host programs)
     srt-agent proxy --detach               (in the background; prints its pid)
@@ -246,6 +249,12 @@ is a HIGH change, also when edited by hand. The file is staged in
 srt-agent's state folder (same filesystem required) and moved into place
 only if it still holds what was reviewed. Changes apply from the next
 launch, and with networkApproval.live also to running sessions.
+srt-agent project allow-group-hosts GROUP... gives running sessions the
+allowedDomains and deniedDomains of global groups (and the groups they
+extend) the same temporary way; nothing else in the groups applies.
+srt-agent run --with-group GROUP launches as if the project also extended
+GROUP, with everything it grants, after a prompt that is asked every time:
+the project file and its saved approval stay as they are.
 Approval prompt: one line per changed value since the last approval,
 ranked HIGH (host-level switches, sockets, Mach services, writes outside
 the project), MEDIUM (domains, reads outside the project, setEnv/path/...)
@@ -1984,7 +1993,7 @@ def render_approval(project, reason, changes, color, first=False):
     return out
 
 
-def approval_steps(changes, ask, write, details, color):
+def approval_steps(changes, ask, write, details, color, scope="for this project"):
     # One step per high-risk change, each needing "yes"; then one step for
     # the rest, skipped when only high-risk changes remain. True if all
     # accepted; any other answer cancels the whole approval.
@@ -2009,7 +2018,7 @@ def approval_steps(changes, ask, write, details, color):
         write("\n" + rule)
         if high:
             write("High-risk changes accepted. ")
-        if not prompt("Approve " + ("the other changes" if high else "these settings") + " for this project? [y/N/d] ",
+        if not prompt("Approve " + ("the other changes" if high else "these settings") + " " + scope + "? [y/N/d] ",
                       ("y", "yes")):
             return False
     return True
@@ -2127,6 +2136,57 @@ def require_approval(project, path, raw, data, grants, base_policy, allow_home=F
             return approval_token_of(epoch, record)
     with project_lock(project):
         return approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit)
+
+
+def approve_with_groups(project, settings, with_groups, raw, data, grants, base_policy, allow_home=False, venv=None,
+                        mode="env"):
+    # run --with-group: the project's own settings are approved as for any
+    # launch (and recorded); what the extra groups add to them is then shown
+    # and approved for this launch only, never recorded. raw, data, grants
+    # and base_policy are the launch's, resolved with the groups. Returns the
+    # token of the project's own approval, so live changes keep working.
+    path, plain_grants, plain_data, plain_raw = project_permissions(project, settings, allow_home=allow_home)
+    plain_policy = load_base_policy(project, settings, allow_home=allow_home, removals=plain_grants["remove"])
+    token = require_approval(project, path, plain_raw, plain_data, plain_grants, plain_policy,
+                             allow_home=allow_home, venv=venv, mode=mode)
+    if plain_raw != raw:
+        fail("Project settings changed while launching; try again")
+    if grants == plain_grants and base_policy == plain_policy:
+        return token  # the project extends these groups already
+    if not interactive_terminal():
+        fail("--with-group needs approval in an interactive terminal, at every launch")
+    previous = {"configuration": plain_data, "base_configuration": plain_policy["configuration"],
+                "summary": approval_summary(plain_policy, plain_grants)}
+    changes = approval_changes(project, previous, data, grants, base_policy)
+    color = not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
+    with terminal_handles() as (terminal_input, terminal):
+        # Only input typed after the prompt counts, as in approve_locked.
+        try:
+            import termios
+            termios.tcflush(terminal_input.fileno(), termios.TCIFLUSH)
+        except (ImportError, OSError, ValueError):
+            pass
+
+        def write(text):
+            terminal.write(text)
+            terminal.flush()
+
+        def details():
+            write("Resolved project permissions with " + ", ".join(with_groups) + ":\n"
+                  + json.dumps(grants, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+            for entry in risky_ipc(base_policy, grants):
+                write("WARNING: " + json.dumps(entry, ensure_ascii=True)
+                      + " can usually run commands or use credentials as you, outside the sandbox.\n")
+        write(render_approval(project, "--with-group, this launch only", changes, color))
+        accepted = approval_steps(changes, terminal_input.readline, write, details, color, scope="for this launch only")
+    if not accepted:
+        fail("The extra groups were not approved; nothing was launched")
+    _, current_grants, _, current_raw = project_permissions(project, settings, allow_home=allow_home,
+                                                            with_groups=with_groups)
+    if (current_raw != raw or current_grants != grants or approval_token(project) != token
+            or load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"]) != base_policy):
+        fail("Settings, resolved paths or the project's approval changed during review; try again")
+    return token
 
 
 def approve_locked(project, path, raw, data, grants, base_policy, allow_home, venv, mode, commit):
@@ -2392,23 +2452,127 @@ def change_project_hosts(project, settings, operation, arguments, allow_home=Fal
             # registers from now on was launched under the new one.
             targets = live_sessions(project)
         else:
-            targets = select_live_sessions(project, sessions)
-            if not targets:
-                fail("No running session of this project has live network changes on, so a temporary change has "
-                     "nowhere to go. Use --write to save it for future launches.")
-            old_token = new_token = approval_token(project)
-            if old_token == "none":
-                fail("This project is not approved; run srt-agent project approve first")
-            # One session: nothing to choose, just a yes/no naming it.
-            targets = confirm_temporary(project, operation, entries, targets,
-                                        choose=sessions is None and len(targets) > 1)
-        if not targets and sessions is None:
+            send_temporary(project, [(operation, entry, None, None) for entry in entries], sessions, wait,
+                           "Use --write to save it for future launches.", "add --write to keep it")
+            return
+        if not targets:
             print("  No running session of this project has live network changes on; applies on next launch.")
             return
         for line in deliver_live(project, operation, entries, old_token, new_token, wait, targets):
             print("  " + line)
-        if not write:
-            print("Temporary: until those sessions end. Nothing was saved; add --write to keep it.")
+
+
+def send_temporary(project, changes, sessions, wait, otherwise, keep, notes=()):
+    # Confirm changes [(operation, entry, source or None, note or None)] and
+    # hand them to running sessions; nothing is saved. Call it holding the
+    # project lock. Sent in the order given, at most LIVE_MAX_ENTRIES hosts
+    # of one operation per request: what every running session accepts.
+    targets = select_live_sessions(project, sessions)
+    if not targets:
+        fail("No running session of this project has live network changes on, so a temporary change has "
+             "nowhere to go. " + otherwise)
+    token = approval_token(project)
+    if token == "none":
+        fail("This project is not approved; run srt-agent project approve first")
+    # One session: nothing to choose, just a yes/no naming it.
+    targets = confirm_temporary(project, changes, targets, choose=sessions is None and len(targets) > 1, notes=notes)
+    batches = []
+    for operation, entry, _, _ in changes:
+        if not batches or batches[-1][0] != operation or len(batches[-1][1]) == LIVE_MAX_ENTRIES:
+            batches.append((operation, []))
+        batches[-1][1].append(entry)
+    for operation, entries in batches:
+        for line in deliver_live(project, operation, entries, token, token, wait, targets):
+            print("  " + line)
+    print("Temporary: until those sessions end. Nothing was saved; " + keep + ".")
+
+
+def allow_group_hosts(project, settings, names, allow_home=False, sessions=None):
+    # srt-agent project allow-group-hosts GROUP...: the groups' allowedDomains
+    # and deniedDomains go to running sessions until they end, as if the
+    # project extended them. Nothing else in the groups applies, and nothing
+    # is saved.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("Project settings must be changed outside a running sandbox")
+    _, grants, _, _ = project_permissions(project, settings, allow_home=allow_home)
+    base_policy = load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"])
+    network = base_policy["effective_configuration"].get("network", {})
+    denied = list(network.get("deniedDomains", []) or []) + list(grants.get("deniedDomains", []))
+    removed = grants["remove"].get("network", {}).get("allowedDomains", [])
+    changes, notes = group_host_changes(project, settings, names, denied, removed)
+    wait = base_policy["launcher_options"].get("networkApproval", {}).get(
+        "liveReplySeconds", NETWORK_APPROVAL_LIMITS["liveReplySeconds"][2])
+    with project_lock(project):
+        send_temporary(project, changes, sessions, wait, "To keep a group, add it to the project's extends.",
+                       "add the group to the project's extends to keep it", notes)
+
+
+def group_host_changes(project, settings, names, denied, removed):
+    # The domain lists of the named groups and the groups they extend, as
+    # (changes for send_temporary, notes for the prompt). Denies come first,
+    # so a session never has an allow without the deny that narrows it.
+    # Allows that denied or removed (the project's own) cover are left out,
+    # as they would have no effect if the project extended the group.
+    for name in names:
+        if not GROUP_NAME.fullmatch(name):
+            fail("Invalid group name: " + json.dumps(name, ensure_ascii=True))
+    groups = global_groups(project, settings)
+    allows, denies, dropped, partial = {}, {}, [], []
+    for name in expand_groups(names, groups, group_directory(project, settings)):
+        group = groups[name]
+        network = group.get("network", {})
+        for key, target in (("allowedDomains", allows), ("deniedDomains", denies)):
+            for entry in network.get(key, []):
+                target.setdefault(entry, "via group " + name)
+        dropped.extend(group.get("remove", {}).get("network", {}).get("allowedDomains", []))
+        if (any(group.get(k) for k in ("filesystem", "remove", "srtAgent", "switches"))
+                or any(v for k, v in network.items() if k not in ("allowedDomains", "deniedDomains"))):
+            partial.append(name)
+    if not allows and not denies:
+        fail("No allowedDomains or deniedDomains in " + ", ".join(names))
+    notes, allowed, blocked = [], {}, {}
+    for entry, source in allows.items():
+        reason = None
+        # Live entries always name a port. An allow without one gets 443
+        # only, as in allow-host: narrower than the group, never wider.
+        portless = split_domain_entry(entry)[1] is None
+        host = entry + ":443" if portless else entry
+        deny = next((d for d in denied + list(denies) if domain_entry_contains(d, host)), None)
+        drop = next((r for r in removed if domain_entries_overlap(r, host)), None)
+        if deny is not None:
+            reason = "blocked by deniedDomains " + json.dumps(deny)
+        elif drop is not None:
+            reason = "dropped by this project's remove " + json.dumps(drop)
+        elif entry in dropped:
+            reason = "dropped by a group's remove"
+        else:
+            try:
+                parse_host_port(host)
+            except RuntimeError as error:
+                reason = str(error).partition(": ")[2]
+        if reason is not None:
+            notes.append("Left out: " + json.dumps(entry) + ", " + reason)
+        elif host not in allowed:
+            allowed[host] = (source, "the group allows every port; only 443 here" if portless else None)
+    # A deny without a port blocks every port in the group. Live: 80, 443
+    # and every port allowed along with it. One that cannot be sent stops
+    # the command: leaving it out would give more than the group does.
+    ports = sorted({80, 443} | {split_domain_entry(host)[1] for host in allowed})
+    for entry, source in denies.items():
+        portless = split_domain_entry(entry)[1] is None
+        for host in ([entry + ":" + str(port) for port in ports] if portless else [entry]):
+            try:
+                parse_host_port(host)
+            except RuntimeError as error:
+                fail("Cannot apply deniedDomains " + json.dumps(entry) + " (" + source + ") to a running session: "
+                     + str(error).partition(": ")[2])
+            blocked.setdefault(host, (source, None))
+    if not allowed and not blocked:
+        fail("Nothing in " + ", ".join(names) + " can be applied. " + "; ".join(notes))
+    if partial:
+        notes.append("Only the domain lists apply; other settings in " + ", ".join(partial) + " do not")
+    return ([("deny", host, *rest) for host, rest in blocked.items()]
+            + [("allow", host, *rest) for host, rest in allowed.items()], notes)
 
 
 def select_live_sessions(project, names):
@@ -2443,16 +2607,14 @@ def list_live_sessions(project):
         print(describe_session(project, directory, record))
 
 
-def confirm_temporary(project, operation, entries, targets, choose):
-    # The terminal confirmation for a temporary change: what, and for which
-    # sessions; nothing is saved. choose: the user picks among targets
+def confirm_temporary(project, changes, targets, choose, notes=()):
+    # The terminal confirmation for a temporary change: what (changes, as in
+    # send_temporary, and notes), and for which sessions; nothing is saved. choose: the user picks among targets
     # (Enter: all of them); otherwise a plain yes/no for targets. Returns
     # the sessions to change.
     if not interactive_terminal():
         fail("A temporary network change needs confirming in an interactive terminal")
     color = not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
-    key = "allowedDomains" if operation == "allow" else "deniedDomains"
-    level, note = ("medium", None) if operation == "allow" else ("low", "tightens")
     with terminal_handles() as (terminal_input, terminal):
         try:
             import termios
@@ -2461,9 +2623,13 @@ def confirm_temporary(project, operation, entries, targets, choose):
             pass
         out = "\n" + paint("srt-agent: temporary network change for " + json.dumps(
             short_path(str(project), None), ensure_ascii=True), "bold", color) + "\n"
-        for entry in entries:
+        for operation, entry, source, note in changes:
+            key, level = ("allowedDomains", "medium") if operation == "allow" else ("deniedDomains", "low")
             out += render_change({"level": level, "sign": "+", "text": key + " " + json.dumps(entry),
-                                  "note": note, "source": None}, color)
+                                  "note": note or (None if operation == "allow" else "tightens"),
+                                  "source": source}, color)
+        for note in notes:
+            out += "  " + note + "\n"
         if choose:
             out += "  Until the chosen sessions end (nothing is saved):\n"
             for number, (directory, record) in enumerate(targets, 1):
@@ -2646,9 +2812,10 @@ def init_project(project, settings=None, extends=()):
         print("Extends:", ", ".join(references))
 
 
-def project_permissions(project, base_settings, allow_home=False, raw_override=None):
+def project_permissions(project, base_settings, allow_home=False, raw_override=None, with_groups=()):
     # raw_override: resolve a candidate version of the project file (not
-    # yet written) instead of the file on disk.
+    # yet written) instead of the file on disk. with_groups: resolve as if
+    # the file also extended these, after its own (run --with-group).
     if project in home_directories() and not allow_home:
         fail("Home project settings require --allow-home")
     path = project_settings_path(project)
@@ -2678,12 +2845,18 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
     # mcpServers/lspServers per layer, in order, credited to it: merged with
     # the global config's by merge_servers (map semantics, not lists).
     servers = []
-    if "extends" in flat:
+    if "extends" in flat or with_groups:
         # Global groups first, in the order listed, then this file last.
-        extends = flat["extends"]
+        extends = flat.get("extends", [])
         if not isinstance(extends, list) or any(
                 not isinstance(e, str) or not GROUP_NAME.fullmatch(e) for e in extends):
             fail('Project extends must be an array of group names like "lang/rust"')
+        if with_groups:
+            for name in with_groups:
+                if not GROUP_NAME.fullmatch(name):
+                    fail("Invalid group name: " + json.dumps(name, ensure_ascii=True))
+            extends = list(dict.fromkeys(extends + list(with_groups)))
+            data = {**data, "extends": extends}
         if base_settings is None:
             fail("Project extends needs the global settings file that defines its groups")
         groups, group_sources = global_groups(project, base_settings, with_sources=True)
@@ -2730,7 +2903,7 @@ def project_permissions(project, base_settings, allow_home=False, raw_override=N
         permissions["allowLocalPorts"] = ports
     if effective.get("switches"):
         permissions["switches"] = dict(effective["switches"])
-    if "extends" in flat:
+    if "extends" in flat or with_groups:
         # Recorded only when used, so existing approvals stay valid.
         permissions["groups"] = group_names
         permissions.setdefault("allowedDomains", [])
@@ -7800,7 +7973,7 @@ def short_tmp(root, kind, name, target, create=True):
 
 def prepare(agent, project, settings, allow_local_binding=False, require_project_approval=True, allow_home=False,
             allow_cross_session_messaging=None, custom_messaging_socket=False, activate_messaging=True,
-            requested_venv_mode=None, dry_run=False, launch_files=False, unsafe=False):
+            requested_venv_mode=None, dry_run=False, launch_files=False, unsafe=False, with_groups=()):
     # dry_run (--show): build the same policy and environment, but create,
     # write or install nothing; the policy comes back as a dict, not a file.
     # launch_files (run): clean up ended sessions' launch dirs, and create
@@ -7812,7 +7985,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
 
     requested_scope = None if allow_cross_session_messaging is None else messaging_scope(allow_cross_session_messaging)
     # Validate explicit opt-in before creating storage or temporary aliases.
-    override_path, grants, project_data, project_raw = project_permissions(project, settings, allow_home=allow_home)
+    # with_groups (run --with-group): as if the project extended these too.
+    override_path, grants, project_data, project_raw = project_permissions(project, settings, allow_home=allow_home,
+                                                                           with_groups=with_groups)
     base_policy = load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"])
     options = base_policy["launcher_options"]
     profile = agent_profile(agent, options["agents"])
@@ -7854,7 +8029,11 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     check_server_targets(project, base_policy, grants)
     profile["servers"] = server_plan(project, base_policy, grants, agent)
     profile["servers_show"] = server_show(project, base_policy, grants, agent)
-    if require_project_approval:
+    if require_project_approval and with_groups:
+        profile["approval_digest"] = approve_with_groups(project, base_policy["path"], with_groups, project_raw,
+                                                         project_data, grants, base_policy, allow_home=allow_home,
+                                                         venv=venv, mode=mode)
+    elif require_project_approval:
         profile["approval_digest"] = require_approval(project, override_path, project_raw, project_data, grants,
                                                       base_policy, allow_home=allow_home, venv=venv, mode=mode)
     # What this project's remove dropped from inherited allows: a session
@@ -8277,15 +8456,19 @@ def sandbox_python(child_env):
     return str(real)
 
 
+def add_session_argument(parser, note=""):
+    parser.add_argument("--session", action="append", metavar="ID[,ID...]",
+                        help="Only these running sessions, without asking which (ids from srt-agent project "
+                             "sessions, comma-separated or repeated)" + note)
+
+
 def add_host_arguments(parser):
     parser.add_argument("hosts", nargs="+", metavar="HOST:PORT",
                         help="A host name and port (api.example.com:443), its subdomains (*.example.com:443) "
                              "or a URL (https://api.example.com/path); without a port, 443")
     parser.add_argument("-w", "--write", action="store_true",
                         help="Also save it to .srt-agent.jsonc for every future launch (after approval)")
-    parser.add_argument("--session", action="append", metavar="ID[,ID...]",
-                        help="Only these running sessions, without asking which (ids from srt-agent project "
-                             "sessions, comma-separated or repeated). Not with --write")
+    add_session_argument(parser, ". Not with --write")
 
 
 def split_session_arguments(args):
@@ -8294,8 +8477,19 @@ def split_session_arguments(args):
     # settings and take no further live changes until relaunched.
     if args.session and args.write:
         fail("--session is for temporary changes; a change saved with --write goes to every running session")
-    ids = [i for value in args.session for i in value.split(",") if i] if args.session else None
-    return list(args.hosts), ids
+    return list(args.hosts), session_ids(args)
+
+
+def group_names(values):
+    # Group arguments, each one name or several separated by commas.
+    names = [name.strip() for value in values for name in value.split(",") if name.strip()]
+    if values and not names:
+        fail("No group named")
+    return names
+
+
+def session_ids(args):
+    return [i for value in args.session for i in value.split(",") if i] if args.session else None
 
 
 def parse_cli(argv):
@@ -8328,7 +8522,7 @@ def parse_cli(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     project_parser = commands.add_parser("project", parents=[common], allow_abbrev=False, help="Manage project configuration and approval")
     actions = project_parser.add_subparsers(dest="project_action", required=True,
-                                            metavar="{init,approve,revoke,allow-host,deny-host,sessions}")
+                                            metavar="{init,approve,revoke,allow-host,deny-host,allow-group-hosts,sessions}")
     for action, description in (
         ("init", "Create the project override without replacing an existing file"),
         ("approve", "Review and approve this project's current configuration"),
@@ -8337,11 +8531,18 @@ def parse_cli(argv):
                        "with -w, also save it to network.allowedDomains (after approval)"),
         ("deny-host", "Block HOST:PORT for this project's running sessions until they end; "
                       "with -w, also save it to network.deniedDomains (after approval)"),
+        ("allow-group-hosts", "Apply the allowedDomains and deniedDomains of global groups to this project's "
+                              "running sessions until they end"),
         ("sessions", "List this project's running sessions that take live network changes"),
     ):
         action_parser = actions.add_parser(action, parents=[common], allow_abbrev=False, help=description, description=description)
         if action in ("allow-host", "deny-host"):
             add_host_arguments(action_parser)
+        if action == "allow-group-hosts":
+            action_parser.add_argument("groups", nargs="+", metavar="GROUP",
+                                       help="Group from the global groups (repeatable or comma-separated), "
+                                            "e.g. net/cdn")
+            add_session_argument(action_parser)
         if action == "init":
             action_parser.add_argument("-e", "--extends", metavar="GROUP", action="append", default=[],
                                        help="Group from the global groups to extend (repeatable or "
@@ -8371,6 +8572,9 @@ def parse_cli(argv):
     run.add_argument("-l", "--allow-local-binding", action="store_true", help="Allow local listeners/loopback for this launch (e.g. login, dsh web)")
     run.add_argument("--no-pty-isolation", action="store_true",
                      help="Attach the agent directly to this terminal instead of a fresh pseudo-terminal")
+    run.add_argument("--with-group", action="append", default=[], metavar="GROUP",
+                     help="Also extend this global group, for this launch only (repeatable or comma-separated): all it "
+                          "grants, after a prompt at every launch; nothing is saved")
     run.add_argument("--unsafe", action="store_true",
                      help="Pass the agent's own permission-bypass flag (Claude: --allow-dangerously-skip-permissions, "
                           "Codex: --dangerously-bypass-approvals-and-sandbox, dsh: DSH_PERMISSION_MODE=danger-full-access, "
@@ -8552,6 +8756,8 @@ def main(argv=None):
             hosts, ids = split_session_arguments(args)
             change_project_hosts(project, settings, "deny" if args.project_action == "deny-host" else "allow", hosts,
                                  allow_home=args.allow_home, write=args.write, sessions=ids)
+        elif args.project_action == "allow-group-hosts":
+            allow_group_hosts(project, settings, group_names(args.groups), allow_home=args.allow_home, sessions=session_ids(args))
         elif args.project_action == "sessions":
             list_live_sessions(project)
         else:
@@ -8588,6 +8794,7 @@ def main(argv=None):
         dry_run=args.show,
         launch_files=args.command == "run" and not args.check,
         unsafe=args.command == "run" and args.unsafe and not args.check,
+        with_groups=group_names(args.with_group) if args.command == "run" else (),
     )
     if profile["local_ports"]:
         # An older srt drops the key silently, and the ports just stay closed.
