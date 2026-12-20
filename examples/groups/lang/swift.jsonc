@@ -1,0 +1,25 @@
+// srt-agent group "lang/swift": build Swift with the Command Line Tools.
+// Copy this file to ~/.config/srt-agent/groups/lang/swift.jsonc.
+// Projects use it with "extends": ["lang/swift"].
+//
+// Why each setting:
+// - The xcrun shims (/usr/bin/swiftc, /usr/bin/swift) set TMPDIR to your
+//   real per-user temp folder (/var/folders/.../T), which the sandbox does not
+//   let agents write, so the compiler stops with couldNotFindTmpDir. Call
+//   $SWIFTC, the compiler itself, instead: it keeps the agent's TMPDIR.
+//   Makefiles that use $(SWIFTC) pick it up from the environment.
+//   /usr/bin/make is such a shim too, so under make every command sees the
+//   real temp folder: a Makefile has to set TMPDIR for the compiler itself,
+//   e.g. TMPDIR=$(CURDIR)/build/tmp $(SWIFTC) ...
+// - Without xcrun, the compiler needs SDKROOT to find the SDK.
+// - The module cache defaults to /var/folders/.../C, also out of reach; it
+//   goes in the project's cache folder instead.
+// Not covered: Swift packages (swift build) and Xcode.app.
+{
+  "filesystem": {"allowRead": ["/Library/Developer/CommandLineTools"]},
+  "setEnv": {
+    "SWIFTC": "/Library/Developer/CommandLineTools/usr/bin/swiftc",
+    "SDKROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+    "CLANG_MODULE_CACHE_PATH": "${SRT_AGENT_PROJECT_CACHE_PATH}/clang-module-cache",
+  },
+}
