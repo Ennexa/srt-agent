@@ -231,14 +231,14 @@ class LauncherTest(unittest.TestCase):
     def test_a_project_can_go_back_to_the_default_temp_folder(self):
         (self.config / "config.jsonc").write_text(json.dumps(
             {"network": {}, "setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}}))
-        self.write_project({"setEnv": {"TMPDIR": "/private/tmp"}})
+        self.write_project({"setEnv": {"TMPDIR": "${SRT_AGENT_TEMP_PATH}"}})
         result = self.launch()
         env, temp = result[3], result[5]
         self.assertEqual(temp, self.sa.agent_temp(self.project, "claude", create=False))
         for name in ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"):
             self.assertEqual(env[name], str(temp), name)
         rules = json.loads(Path(result[2]).read_text())["filesystem"]
-        self.assertNotIn("/private/tmp", rules["allowWrite"] + rules["allowRead"])
+        self.assertNotIn("SRT_AGENT_TEMP_PATH", json.dumps([rules, env]))
         self.assertFalse((result[12] / "tmp").exists())
 
     def test_anchors_keep_the_temp_folders_from_the_nightly_cleanup(self):
@@ -252,11 +252,13 @@ class LauncherTest(unittest.TestCase):
             self.assertTrue(os.readlink(anchor).startswith("/var/empty/"))
             self.assertIn(str(anchor), denied)
 
-    def test_the_storage_placeholder_names_only_the_temp_folder(self):
+    def test_the_temp_placeholders_name_only_the_agents_own_folders(self):
         for name, value in (("TMPDIR", "${SRT_AGENT_STORAGE_PATH}"), ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/home"),
                             ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/tmp/../home"),
                             ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/../codex/tmp"), ("TMPDIR", "/tmp"),
-                            ("TMPDIR", "/private/tmp/x"),
+                            ("TMPDIR", "/private/tmp"), ("TMPDIR", "/private/tmp/x"),
+                            ("TMPDIR", "${SRT_AGENT_TEMP_PATH}/.."), ("TMPDIR", "${SRT_AGENT_TEMP_PATH}/x"),
+                            ("OTHER", "${SRT_AGENT_TEMP_PATH}"),
                             ("OTHER", "${SRT_AGENT_STORAGE_PATH}/tmp")):
             with self.subTest(name=name, value=value):
                 self.write_project({"setEnv": {name: value}})

@@ -631,7 +631,7 @@ The file must be strict JSON (no comments) with srt's lists and switches only; a
 
 The environment is deny-by-default. Only terminal and locale variables, each agent's own documented settings (Claude: `ANTHROPIC_*`, `CLAUDE_CODE_*`; Codex: `OPENAI_*`; dsh: `DEEPSEEK_API_KEY`, `DSH_*`; pi: `PI_*`; agy: `AGY_*`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`) and names listed in `passEnv` reach the sandbox. Cloud, GitHub and SSH-agent credentials are not inherited unless listed. `srt` runs outside the sandbox, and of your variables it gets only the terminal and locale ones as real environment variables. Agent settings and `passEnv` values travel inside a single variable, `SRT_AGENT_CHILD_ENV`, and only the launcher's wrapper inside the sandbox turns them back into variables. So host-side tools never run with them (a passed `NODE_OPTIONS`, for example, doesn't affect `srt`'s own Node). They do still pass through `srt` and its host-side children as that one variable, so you're trusting the installed `srt` with your provider keys, as you would with any launcher.
 
-`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `${SRT_AGENT_PROJECT_CACHE_PATH}` or be exactly `${SRT_AGENT_STORAGE_PATH}/tmp` or `/private/tmp` (see [Temp folders](#agents-homes-and-storage)).
+`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `${SRT_AGENT_PROJECT_CACHE_PATH}` or be exactly `${SRT_AGENT_STORAGE_PATH}/tmp` or `${SRT_AGENT_TEMP_PATH}` (see [Temp folders](#agents-homes-and-storage)).
 
 `${SRT_AGENT_PROJECT_CACHE_PATH}` names the project's own cache folder, `~/Library/Caches/srt-agent/<project>-<id>`, writable only for this project. It is outside the project, where srt's built-in blocks on `.vscode`, `.idea` and Git hooks do not apply, so crates and packages that ship such files unpack:
 
@@ -639,7 +639,7 @@ The environment is deny-by-default. Only terminal and locale variables, each age
 "setEnv": {"CARGO_HOME": "${SRT_AGENT_PROJECT_CACHE_PATH}/cargo", "TMPDIR": "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"}
 ```
 
-srt-agent replaces it itself, before the agent starts, wherever it appears in a value, so it also works inside options (`"JDK_JAVA_OPTIONS": "-Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}"`). Each one must start a path that stays inside the folder: it is followed by `/`, a separator (space, `:`, `;`, `,`, `=`, a quote) or the end of the value, and `..` is refused. Nothing else is expanded: `$HOME` or `${HOME}` stay as written. `${SRT_AGENT_` is reserved, so a misspelt name is an error rather than passed on. It was called `{cache}` before; a value still starting with `{cache}` is refused with the new name. `TMPDIR` must still start with it.
+srt-agent replaces it itself, before the agent starts, wherever it appears in a value, so it also works inside options (`"JDK_JAVA_OPTIONS": "-Djava.io.tmpdir=${SRT_AGENT_PROJECT_CACHE_PATH}"`). Each one must start a path that stays inside the folder: it is followed by `/`, a separator (space, `:`, `;`, `,`, `=`, a quote) or the end of the value, and `..` is refused. Nothing else is expanded: `$HOME` or `${HOME}` stay as written. `${SRT_AGENT_` is reserved, so a misspelt name is an error rather than passed on. It was called `{cache}` before; a value still starting with `{cache}` is refused with the new name. `TMPDIR` takes it only at the start, or one of the two values above.
 
 ## Python
 
@@ -689,14 +689,21 @@ To keep temp files until you delete them, as earlier versions did, set `TMPDIR` 
 To use that for most projects but let macOS clear the ones that fill up the disk, set it in the global config and the default again in those projects' `.srt-agent.jsonc`:
 
 ```jsonc
-"setEnv": {"TMPDIR": "/private/tmp"}
+"setEnv": {"TMPDIR": "${SRT_AGENT_TEMP_PATH}"}
 ```
 
-This stands for the agent's own folder in `/private/tmp`, described above, not for `/private/tmp` itself. An agent's entry (`agents.<name>.setEnv`) wins over the project file, so set the storage path globally, not per agent.
+`${SRT_AGENT_TEMP_PATH}` is the running agent's own folder in `/private/tmp`, described above. It too works only in this exact value. An agent's entry (`agents.<name>.setEnv`) wins over the project file, so set the storage path globally, not per agent.
 
 `TMPDIR` may also point into the project cache (`${SRT_AGENT_PROJECT_CACHE_PATH}/tmp`), which all agents of the project share; Claude's own files then stay in `/private/tmp`. Any other location is refused.
 
-Temp files left in the storage by earlier versions are not moved or deleted. Without this setting they are unused: once every session started by an older version has ended, remove them with `rm -rf ~/.local/share/srt-agent/projects/*/agents/*/tmp`.
+Temp files left in the storage by earlier versions are not moved or deleted. A project that does not set `TMPDIR` to `${SRT_AGENT_STORAGE_PATH}/tmp` no longer uses them, also after you switch it back to the default. Delete them per project, once none of its sessions is running:
+
+```sh
+du -sh ~/.local/share/srt-agent/projects/*/agents/*/tmp | sort -h     # what is there
+rm -rf ~/.local/share/srt-agent/projects/<name>-<id>/agents/*/tmp     # one project
+```
+
+Do not delete them for all projects at once if any uses the storage setting: these are then the live temp folders of its running sessions.
 
 **Storage** lives under `~/.local/share/srt-agent/projects/<name>-<id>/`, where `<id>` is derived from the project's resolved path: renaming or moving a project starts fresh. An agent may write only its own `home` and `tmp`. Delete a retired project's storage and cache folders yourself.
 

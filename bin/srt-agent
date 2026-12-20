@@ -277,8 +277,9 @@ TMPDIR may be redirected, but only into ${SRT_AGENT_PROJECT_CACHE_PATH}
 (shared by the project's agents), or to exactly
 "${SRT_AGENT_STORAGE_PATH}/tmp": agents/<agent>/tmp in the project's storage,
 private to each agent. Nothing clears either one: delete them yourself when
-you retire a project. "/private/tmp" selects the default again, e.g. in a
-project when the global config sets another.
+you retire a project. "${SRT_AGENT_TEMP_PATH}", the agent's own folder in
+/private/tmp, selects the default again, e.g. in a project when the global
+config sets another.
 Without it, CARGO_HOME stays in the private HOME, so each project has its own crate
 cache, and ~/.cargo (with credentials.toml) stays hidden.
 network.allowedDomains and filesystem.allowRead (absolute or ~/ paths)
@@ -3127,9 +3128,11 @@ CACHE_ONLY_ENV = {"TMPDIR"}
 # The one value ${SRT_AGENT_STORAGE_PATH} (the running agent's own folder in
 # the project's storage) may appear in: its home is in the same folder.
 STORAGE_TMPDIR = "${SRT_AGENT_STORAGE_PATH}/tmp"
-# Both stand for the running agent's own folder: in the storage, or (the
-# default, so a project can undo a global setting) agent_temp() in /private/tmp.
-AGENT_TMPDIRS = (STORAGE_TMPDIR, "/private/tmp")
+# The running agent's agent_temp() in /private/tmp: the default, so a project
+# can undo a global setting.
+DEFAULT_TMPDIR = "${SRT_AGENT_TEMP_PATH}"
+# Compared whole, never used as a path: prepare() picks the folder itself.
+AGENT_TMPDIRS = (STORAGE_TMPDIR, DEFAULT_TMPDIR)
 
 
 def check_tmpdir(value, where):
@@ -6050,8 +6053,8 @@ def check_cache_references(value, where):
 def expand_env_value(value, project=None):
     # A leading ~/ (your account home) and every ${SRT_AGENT_PROJECT_CACHE_PATH} (this project's
     # cache folder) expand; anything else is passed through as written.
-    # STORAGE_TMPDIR differs per agent: prepare() resolves it.
-    if value == STORAGE_TMPDIR:
+    # AGENT_TMPDIRS differ per agent: prepare() resolves them.
+    if value in AGENT_TMPDIRS:
         return value
     if value.startswith("~/"):
         value = str(account_home() / value[2:])
