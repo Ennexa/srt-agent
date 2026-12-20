@@ -488,6 +488,63 @@ With `notify` configured, the session helper also runs it once per change it sen
 - **`--detach`:** the approval prompt, if any, comes first, in your terminal. The proxy then runs in a session of its own with no terminal (stdin `/dev/null`), logging to `~/.local/state/srt-agent/proxy/<project>-<id>.log`, which agents can neither read nor write and which each start replaces. The command returns once the proxy listens and prints its pid, which is also its process group: stop it with `kill -TERM -<pid>`. If the proxy stops or doesn't listen within 30 seconds, it fails with the log's last lines. Live changes stay on without the terminal: the terminal rule exists so that nothing inside a sandbox can type into your terminal to approve its own requests, and a detached proxy runs no agent and has no terminal.
 - **Limits:** any program on this Mac can use the proxy while it runs; it reaches only what the project allows. It decides only for programs that use it: a program outside the sandbox can always connect directly instead.
 
+### Keeping API keys out of the sandbox (`srt-agent key-proxy`)
+
+An agent that holds an API key in its environment shows it to every command it runs, and to every model it talks to. `srt-agent key-proxy` keeps the keys in a process on the host instead. Agents send their requests to it with a placeholder where the key goes and their session's token; it puts the real key in and sends the request on. No key ever enters a sandbox, and only running srt-agent sessions can use it, each for the providers its own network policy allows.
+
+Configure it in the global config (`~/.config/srt-agent/config.jsonc`):
+
+```jsonc
+"keyProxy": {
+  "port": 40000,             // optional; 40000 by default
+  "agents": ["pi"],          // optional; every agent by default
+  "keys": {
+    "anthropic": {"upstream": "https://api.anthropic.com", "env": "ANTHROPIC_API_KEY"},
+    "openai":    {"upstream": "https://api.openai.com/v1", "env": "OPENAI_API_KEY"},
+    "google":    {"upstream": "https://generativelanguage.googleapis.com/v1beta", "env": "GEMINI_API_KEY"}
+  }
+},
+"agents": {"pi": {"network": {"allowedDomains": ["api.anthropic.com", "api.openai.com"]}}}
+```
+
+A session may use a key only if its own policy allows that key's upstream host, as srt would decide a direct connection: an `allowedDomains` entry covers it and no `deniedDomains` entry does. So list the hosts for the agent as above, and a project can still take a provider away with `remove` or `deniedDomains`. Here pi gets `anthropic` and `openai`, not `google`. `--show` lists a launch's names under `key_proxy`.
+
+Launch the agent with the keys in the launcher's environment, for example through keychain-env:
+
+```sh
+alias pi='KEYCHAIN_ENV=pi keychain-env run srt-agent run pi'
+```
+
+The launch takes every variable named under `keyProxy.keys` out of its own environment before anything else reads it, so they never reach the sandbox, whatever `passEnv` says. If no key proxy is running, it starts one in the background with those keys, and that one stops by itself once the last session using it has ended. Later launches find it running and only hand it their session. Without keys and without a running key proxy, the launch goes ahead with a warning, and the agent's requests fail.
+
+Then point the agent's provider at `http://localhost.localdomain:40000`, with `srt-agent-key-proxy:<name>` as the API key and the session token, which srt-agent puts in the sandbox as `SRT_AGENT_KEY_PROXY_TOKEN`, in an `X-SRT-Agent-Key-Proxy` header. For pi, in `~/.config/srt-agent/home/pi/.pi/agent/models.json` (a [template home](#the-template-home) file; pi expands `$NAME` in header values):
+
+```json
+{"providers": {
+  "openai":    {"baseUrl": "http://localhost.localdomain:40000", "apiKey": "srt-agent-key-proxy:openai",
+                "headers": {"X-SRT-Agent-Key-Proxy": "$SRT_AGENT_KEY_PROXY_TOKEN"},
+                "compat": {"supportsDeveloperRole": true, "supportsStore": true}},
+  "anthropic": {"baseUrl": "http://localhost.localdomain:40000", "apiKey": "srt-agent-key-proxy:anthropic",
+                "headers": {"X-SRT-Agent-Key-Proxy": "$SRT_AGENT_KEY_PROXY_TOKEN"},
+                "compat": {"supportsMessageThreads": true}}
+}}
+```
+
+The `compat` flags matter: pi turns some features on only for the providers' own URLs. Remove any key pi saved for these providers (`/logout`): a saved key wins over `models.json`, and the key proxy refuses a request without the placeholder.
+
+- **What it replaces:** only a value that is exactly `srt-agent-key-proxy:<name>`, in `Authorization` (also as `Bearer …`), `x-api-key`, `x-goog-api-key`, `api-key` or a `key=` query parameter. The real key goes where the placeholder was. Any other value, a real key included, is left alone.
+- **Who may use it:** a request needs the token of a running session, and a key name that session's policy allows. Without a valid token it is refused (401), with a name the session may not use too (403). Each launch gets a new token; the key proxy keeps only its SHA-256, and never forwards the header. A token stops working within seconds of its session ending. Live `deny-host` on a running session does not reach the key proxy: the names are fixed at launch.
+- **Where it sends:** to the `upstream` of that name, which only the global config sets. A request without a placeholder, with an unknown name, or with two different names is refused (401 or 400) and goes nowhere. The upstream's base path is put before the request's path, so `"upstream": "https://api.openai.com/v1"` turns `/chat/completions` into `https://api.openai.com/v1/chat/completions`.
+- **How agents reach it:** through srt's proxy, by the name `localhost.localdomain`. `localhost` and `127.0.0.1` would not work: they are in `NO_PROXY`, so programs would connect directly, which only `--allow-local-binding` allows (and that opens every local port). srt refuses a name that resolves to a local address unless that address is allowed too, so each agent `keyProxy` serves gets exactly two entries: `localhost.localdomain:PORT` and `127.0.0.1:PORT`. No other local port opens, and live network changes keep working. `localhost.localdomain` must resolve to `127.0.0.1`: macOS does not list it by default, so add `127.0.0.1 localhost.localdomain` to `/etc/hosts`. The key proxy warns at startup if it is missing.
+- **Keys:** taken from the variables named by `env` and handed to the key proxy on a pipe, never in its environment: macOS lets every process of yours read the environment another was started with (`ps -E`). Started in the terminal, `srt-agent key-proxy` restarts itself the same way. A name whose variable is unset is refused with a warning; with none set, it does not start. It never logs a key.
+- **Streaming:** responses are passed on as they arrive, so streamed (server-sent event) replies are not held back.
+- **Browsers:** a request with `Origin` or `Sec-Fetch-Site`, which only browsers send, is refused, as is any `Host` other than `localhost.localdomain:PORT` or `127.0.0.1:PORT`. A web page cannot use it through your browser.
+- **By hand:** `srt-agent key-proxy --detach` (with the keys in its environment) starts one in the background that runs until `--stop`; `srt-agent key-proxy` alone runs in the terminal until Ctrl-C. `srt-agent key-proxy --stop` stops whichever is running.
+- **`--reload`**, run with the keys in its environment like a start (`KEYCHAIN_ENV=pi keychain-env run srt-agent key-proxy --reload`), replaces the running key proxy with one holding the current keys and config, in the same mode (stopping with its sessions, or running until `--stop`). The old one stops listening at once and finishes the requests it is serving first, so a streaming reply is not cut off. Use it after changing a key or `keyProxy`. With none running, it starts one.
+- **Its state:** the running key proxy and the sessions using it are recorded in `~/.local/state/srt-agent/proxy/` (`key-proxy.json`, `key-proxy-leases.json`), and it logs to `key-proxy.log` there. Agents can neither read nor write that folder. A session counts as using it from its launch until its process ends, so sleep does not stop it.
+- **Where it runs:** on the host, not in srt: it must be able to reach the providers and is refused inside a sandbox. It is one process for your account, not per project.
+- **Limits:** a session can spend your quota on any endpoint of the providers it may use, not only inference. Its token is in its own environment, so a program running as you outside the sandbox could read it there (`ps -E`) and use the key proxy until that session ends. None can read the keys. Use keys with spending limits all the same.
+
 ## Switches
 
 srt's on/off settings may be set in any layer; later layers win (project last). Turning one on is asked about at approval. A project file lives in the repository the agent can write, so it may turn on only `allowLocalBinding`. The other switches let code act outside the sandbox: a project file may turn them off, but only the global config, a group or the imported srt file may turn them on.
@@ -600,6 +657,7 @@ srt-agent project allow-host | deny-host [--session ID[,ID...]] HOST:PORT... # t
 srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # saved
 srt-agent project sessions
 srt-agent proxy [--port PORT] [--detach] [--show]    # the project's network policy as an HTTP proxy
+srt-agent key-proxy [--detach | --stop | --reload]   # holds inference API keys outside every sandbox
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--no-path] [--force]
 srt-agent group update NAME
 ```
@@ -749,6 +807,7 @@ What it does not:
 - Agents of one project share the project's files and its `${SRT_AGENT_PROJECT_CACHE_PATH}`: separate homes keep credentials apart, not their work.
 - The macOS Keychain is not isolated by `HOME`.
 - `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones.
+- `srt-agent key-proxy` keeps keys out of the sandbox, not their use: a session can spend your quota with the providers its policy allows, and a program running as you can read a session's token from its environment. Live `deny-host` does not reach it.
 - `srt-agent proxy` limits only the programs that choose to use it. A program outside the sandbox that an agent controls (a browser through DevTools) can be steered around it.
 - Any Unix socket you grant is a door to a process outside the sandbox (Docker's socket means root). The approval prompt warns about the common ones.
 - An agent can run `sudo`; it still needs your password. Never approve a password or Touch ID prompt you did not start yourself.

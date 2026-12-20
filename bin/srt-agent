@@ -11,7 +11,7 @@ allowUnixSockets, allowMachLookup; filesystem: allowRead, denyRead,
 allowWrite, denyWrite). Any other key, at any level, is refused.
     global:  network, filesystem, crossSessionMessaging, passEnv, agents,
              autoVenv, toolsVenv, path, setEnv, groups, agentHome, baseSettings,
-             notify, networkApproval, mcpServers, lspServers
+             notify, networkApproval, mcpServers, lspServers, keyProxy
     group:   network, filesystem, remove, path, setEnv, mcpServers, lspServers
     agent:   network, filesystem, passEnv, setEnv, binary, homeEnv (custom
              agents also mcp, lsp)
@@ -57,6 +57,11 @@ Usage after installation:
     srt-agent proxy                        (the project's network policy as an HTTP
                                             proxy on 127.0.0.1, for host programs)
     srt-agent proxy --detach               (in the background; prints its pid)
+    KEYCHAIN_ENV=pi keychain-env run srt-agent run pi
+                                           (with keyProxy: starts the key proxy,
+                                            which holds the keys outside every
+                                            sandbox, and stops with the sessions)
+    srt-agent key-proxy --stop | --reload
     srt-agent run claude
     srt-agent run codex
     srt-agent run pi
@@ -1662,7 +1667,7 @@ def risky_ipc(base_policy, grants):
 RISK_LEVELS = ("high", "medium", "low")
 # Launcher keys whose changes matter for security even outside the policy.
 SENSITIVE_SETTINGS = ("setEnv", "path", "passEnv", "agents", "notify", "networkApproval", "toolsVenv", "baseSettings", "agentHome",
-                      "crossSessionMessaging", "autoVenv")
+                      "crossSessionMessaging", "autoVenv", "keyProxy")
 # Shown through their effect on the policy instead (plus every switch).
 SUMMARIZED_SETTINGS = ("network", "filesystem", "extends", "allowPty")
 
@@ -4156,7 +4161,8 @@ def validate_set_env(values, label):
 
 
 GLOBAL_LAUNCHER_KEYS = ("crossSessionMessaging", "passEnv", "agents", "autoVenv", "toolsVenv", "path", "setEnv",
-                        "groups", "agentHome", "baseSettings", "notify", "networkApproval", "mcpServers", "lspServers")
+                        "groups", "agentHome", "baseSettings", "notify", "networkApproval", "mcpServers", "lspServers",
+                        "keyProxy")
 GROUP_LAUNCHER_KEYS = ("path", "setEnv", "mcpServers", "lspServers")
 PROJECT_LAUNCHER_KEYS = ("path", "setEnv", "agentHome", "mcpServers", "lspServers")
 # srt's on/off settings. Any layer may set them (imported srt file, global
@@ -6288,7 +6294,7 @@ def proxy_listening(port):
         return False
 
 
-def detach_proxy(port, log_path):
+def detach_proxy(port, log_path, name="proxy", running="this project's proxy"):
     # proxy --detach, after approval and before the live session and its
     # helper exist (the helper follows the process that execs srt, so that
     # must be the detached one). Returns only in the child: a new session
@@ -6297,7 +6303,7 @@ def detach_proxy(port, log_path):
     # its process group) and exits; if the proxy stops or never listens, it
     # says so with the log's tail and fails.
     if proxy_listening(port):
-        fail("127.0.0.1:" + str(port) + " is already in use; is this project's proxy running? "
+        fail("127.0.0.1:" + str(port) + " is already in use; is " + running + " running? "
              "(or choose another with --port)")
     log = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     sys.stdout.flush()
@@ -6323,7 +6329,7 @@ def detach_proxy(port, log_path):
             break
         if proxy_listening(port):
             print(pid)
-            print("srt-agent: proxy listening on http://" + PROXY_HOST + ":" + str(port) + " (pid " + str(pid)
+            print("srt-agent: " + name + " listening on http://" + PROXY_HOST + ":" + str(port) + " (pid " + str(pid)
                   + "; stop it with kill -TERM -" + str(pid) + "); log: " + str(log_path), file=sys.stderr)
             raise SystemExit(0)
         if time.monotonic() > deadline:
@@ -6335,7 +6341,759 @@ def detach_proxy(port, log_path):
         tail = Path(log_path).read_text(errors="replace")[-2000:].strip()
     except OSError:
         tail = ""
-    fail("the proxy did not start (log: " + str(log_path) + ")" + ("\n" + tail if tail else ""))
+    fail("the " + name + " did not start (log: " + str(log_path) + ")" + ("\n" + tail if tail else ""))
+
+
+# srt-agent key-proxy: inference API keys stay outside every sandbox. A
+# provider entry in an agent's own config names its key with a marker in
+# place of the key, "srt-agent-key-proxy:<name>", and points its base URL at
+# http://localhost.localdomain:<port>. The key proxy runs on the host with
+# the keys in its environment (started through keychain-env, say). It
+# replaces the marker with the real key where it found it and sends the
+# request to that name's upstream, which only the global config sets.
+# Without a marker, or with an unknown name, nothing is forwarded: a real
+# key sent here is never swapped and never leaves this Mac.
+#
+# Agents reach it through srt's proxy by name. NO_PROXY covers localhost
+# and 127.0.0.1, which would connect directly (that needs
+# allowLocalBinding, and opens every loopback port), but not
+# localhost.localdomain. srt refuses a name resolving to loopback unless
+# the address itself is allowed, so agents get both entries, for this one
+# port.
+KEY_PROXY_HOSTNAME = "localhost.localdomain"
+KEY_PROXY_DEFAULT_PORT = 40000
+KEY_PROXY_SETTINGS = ("port", "keys", "agents")
+KEY_PROXY_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+KEY_PROXY_MARKER = "srt-agent-key-proxy:"
+# Where a marker is looked for (and the key put back): the headers
+# providers take keys in, and Google's ?key= parameter.
+KEY_PROXY_HEADERS = ("authorization", "x-api-key", "x-goog-api-key", "api-key")
+KEY_PROXY_QUERY = "key"
+# Each launch gets a session token (in the sandbox as KEY_PROXY_TOKEN_ENV),
+# sent in KEY_PROXY_TOKEN_HEADER. Its lease holds only the token's SHA-256
+# and the key names the session's network policy allows; the proxy serves
+# a request only for a live session's token and one of its names, and
+# never forwards the header.
+KEY_PROXY_TOKEN_ENV = "SRT_AGENT_KEY_PROXY_TOKEN"
+KEY_PROXY_TOKEN_HEADER = "x-srt-agent-key-proxy"
+KEY_PROXY_BODY_LIMIT = 64 * 1024 * 1024
+KEY_PROXY_CONNECT_SECONDS = 30
+KEY_PROXY_READ_SECONDS = 600
+KEY_PROXY_UPSTREAM = re.compile(r"https://(?P<host>" + DOMAIN_NAME + r")(?::(?P<port>" + DOMAIN_PORT + r"))?"
+                                r"(?P<path>(/[A-Za-z0-9._~!$&'()*+,;=:@%-]*)*)\Z")
+HOP_BY_HOP = frozenset(("connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+                        "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"))
+
+
+def key_proxy_upstream(value, label):
+    # "https://host[:port][/base/path]": TLS only; no user name, query or
+    # fragment. The request's own path is appended to the base path.
+    match = KEY_PROXY_UPSTREAM.fullmatch(value) if isinstance(value, str) else None
+    if not match or int(match.group("port") or 443) > 65535:
+        fail(label + " must be an https:// URL with a lower-case host name, optionally a port and a base path, "
+             "e.g. https://api.openai.com")
+    return {"url": value, "host": match.group("host"), "port": int(match.group("port") or 443),
+            "path": match.group("path").rstrip("/")}
+
+
+def validate_key_proxy(value):
+    # "keyProxy": {"port": 40000, "agents": ["pi"],
+    #              "keys": {"openai": {"upstream": "https://api.openai.com", "env": "OPENAI_API_KEY"}}}
+    label = "Global keyProxy"
+    if not isinstance(value, dict) or set(value) - set(KEY_PROXY_SETTINGS):
+        fail(label + " supports " + ", ".join(KEY_PROXY_SETTINGS) + " only")
+    port = value.get("port", KEY_PROXY_DEFAULT_PORT)
+    if type(port) is not int or not 1024 <= port <= 65535:
+        fail(label + ".port must be a whole number from 1024 to 65535")
+    keys = value.get("keys")
+    if not isinstance(keys, dict) or not keys:
+        fail(label + '.keys must name at least one key, e.g. {"openai": {"upstream": "https://api.openai.com", '
+             '"env": "OPENAI_API_KEY"}}')
+    result = {}
+    for name, entry in keys.items():
+        if not KEY_PROXY_NAME.match(name):
+            fail(label + ".keys: " + json.dumps(name) + " is not a valid name; use lower-case letters, digits, "
+                 "- and _ (at most 64, starting with a letter or digit)")
+        where = label + ".keys." + name
+        if not isinstance(entry, dict) or set(entry) != {"upstream", "env"}:
+            fail(where + " must be an object with exactly upstream and env")
+        if not isinstance(entry["env"], str) or not ENV_NAME.match(entry["env"]):
+            fail(where + ".env must be an environment variable name")
+        result[name] = {"upstream": key_proxy_upstream(entry["upstream"], where + ".upstream"), "env": entry["env"]}
+    agents = value.get("agents")
+    if agents is not None:
+        if not isinstance(agents, list) or not agents or any(
+                not isinstance(a, str) or not AGENT_NAME.match(AGENT_ALIASES.get(a, a)) for a in agents):
+            fail(label + ".agents must be a non-empty array of agent names (leave it out for every agent)")
+        agents = sorted({AGENT_ALIASES.get(a, a) for a in agents})
+    return {"port": port, "keys": result, "agents": agents}
+
+
+def key_proxy_domains(options, agent):
+    # The allowlist entries that let this agent reach the key proxy.
+    config = options.get("keyProxy")
+    if not config or agent == PROXY_PROFILE or (config["agents"] is not None and agent not in config["agents"]):
+        return []
+    return [KEY_PROXY_HOSTNAME + ":" + str(config["port"]), "127.0.0.1:" + str(config["port"])]
+
+
+class KeyProxyRefusal(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def key_proxy_marker_name(value):
+    # The name in a marker ("srt-agent-key-proxy:<name>", optionally after
+    # "Bearer "), or None for any other value.
+    text = value.strip()
+    scheme, _, rest = text.partition(" ")
+    if rest and scheme.lower() == "bearer":
+        text = rest.strip()
+    return text[len(KEY_PROXY_MARKER):] if text.startswith(KEY_PROXY_MARKER) else None
+
+
+def key_proxy_printable(text):
+    return json.dumps(text[:80], ensure_ascii=True)
+
+
+def key_proxy_rewrite(target, headers, keys, port, sessions):
+    # One request: (name, upstream, path with query, headers to send), or
+    # KeyProxyRefusal. keys maps a name to (upstream, key); sessions maps a
+    # live session token's SHA-256 to the names it may use. headers is the
+    # list of (name, value) pairs received. Only a marker is ever replaced;
+    # a real key is left alone, and with no marker nothing is sent.
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+    lower = [(name.lower(), value) for name, value in headers]
+    # A web page could point a browser on this Mac here: refuse what only
+    # browsers send (Node's fetch sends sec-fetch-mode, never these), and any
+    # other Host (DNS rebinding).
+    if any(name in ("origin", "sec-fetch-site") for name, _ in lower):
+        raise KeyProxyRefusal(403, "requests from browsers are refused")
+    hosts = [value.strip().lower() for name, value in lower if name == "host"]
+    if len(hosts) != 1 or hosts[0] not in (KEY_PROXY_HOSTNAME + ":" + str(port), "127.0.0.1:" + str(port)):
+        raise KeyProxyRefusal(403, "use http://" + KEY_PROXY_HOSTNAME + ":" + str(port))
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", target):  # absolute-form, as some proxies forward
+        parts = urlsplit(target)
+        target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if not target.startswith("/") or any(c in target for c in "\r\n\0 "):
+        raise KeyProxyRefusal(400, "unsupported request target")
+    path, _, query = target.partition("?")
+    names = [key_proxy_marker_name(value) for name, value in lower if name in KEY_PROXY_HEADERS]
+    pairs = parse_qsl(query, keep_blank_values=True) if query else []
+    names += [key_proxy_marker_name(value) for name, value in pairs if name == KEY_PROXY_QUERY]
+    names = set(n for n in names if n is not None)
+    if not names:
+        raise KeyProxyRefusal(401, "no " + KEY_PROXY_MARKER + "<name> key in the request; set the provider's "
+                              "API key to one of: " + ", ".join(sorted(keys)))
+    if len(names) > 1:
+        raise KeyProxyRefusal(400, "the request names more than one key: "
+                              + ", ".join(key_proxy_printable(n) for n in sorted(names)))
+    name = names.pop()
+    if name not in keys:
+        raise KeyProxyRefusal(401, "no key named " + key_proxy_printable(name) + "; known: " + ", ".join(sorted(keys)))
+    tokens = [value.strip() for header, value in lower if header == KEY_PROXY_TOKEN_HEADER]
+    session = sessions.get(hashlib.sha256(tokens[0].encode()).hexdigest()) if len(tokens) == 1 else None
+    if session is None:
+        raise KeyProxyRefusal(401, "no live srt-agent session token in " + KEY_PROXY_TOKEN_HEADER + "; send $"
+                              + KEY_PROXY_TOKEN_ENV + " in that header (srt-agent sets it in the agent's sandbox)")
+    if name not in session:
+        raise KeyProxyRefusal(403, "this session's network policy does not allow " + keys[name][0]["host"]
+                              + ", the upstream of " + key_proxy_printable(name))
+    upstream, key = keys[name]
+    marker = KEY_PROXY_MARKER + name
+    sent = []
+    for (original, value), (name_lower, _) in zip(headers, lower):
+        if name_lower in HOP_BY_HOP or name_lower in ("host", "content-length", KEY_PROXY_TOKEN_HEADER):
+            continue
+        if name_lower in KEY_PROXY_HEADERS and key_proxy_marker_name(value) == name:
+            value = value.replace(marker, key)
+        sent.append((original, value))
+    sent.append(("Host", upstream["host"] + ("" if upstream["port"] == 443 else ":" + str(upstream["port"]))))
+    if any(n == KEY_PROXY_QUERY and key_proxy_marker_name(v) == name for n, v in pairs):
+        query = urlencode([(n, key if n == KEY_PROXY_QUERY and key_proxy_marker_name(v) == name else v)
+                           for n, v in pairs])
+    return name, upstream, upstream["path"] + path + ("?" + query if query else ""), sent
+
+
+def key_proxy_log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S") + " " + message, file=sys.stderr, flush=True)
+
+
+def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
+    # A threading HTTP server on host:port. sessions() returns the live
+    # sessions (token SHA-256 -> names). connect(upstream) returns an
+    # unopened http.client connection (tests pass plain HTTP); by default
+    # TLS with the system's certificates.
+    import http.client
+    import http.server
+    import ssl
+
+    if connect is None:
+        context = ssl.create_default_context()
+
+        def connect(upstream):
+            return http.client.HTTPSConnection(upstream["host"], upstream["port"],
+                                               timeout=KEY_PROXY_CONNECT_SECONDS, context=context)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "srt-agent-key-proxy"
+        sys_version = ""
+
+        def log_message(self, *args):
+            pass
+
+        def refuse(self, status, message):
+            body = json.dumps({"error": {"type": "srt_agent_key_proxy",
+                                         "message": "srt-agent key-proxy: " + message}}).encode()
+            self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            key_proxy_log(self.command + " " + self.path.partition("?")[0][:200] + " -> " + str(status) + " " + message)
+
+        def read_body(self):
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                body = b""
+                while True:
+                    size = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
+                    if size == 0:
+                        while self.rfile.readline(8192) not in (b"\r\n", b"\n", b""):
+                            pass
+                        return body
+                    if len(body) + size > KEY_PROXY_BODY_LIMIT:
+                        raise KeyProxyRefusal(413, "request body larger than 64 MiB")
+                    body += self.rfile.read(size)
+                    self.rfile.readline(1024)
+            length = self.headers.get("Content-Length")
+            if length is None:
+                return None
+            if not length.isdigit():
+                raise KeyProxyRefusal(400, "invalid Content-Length")
+            if int(length) > KEY_PROXY_BODY_LIMIT:
+                raise KeyProxyRefusal(413, "request body larger than 64 MiB")
+            return self.rfile.read(int(length))
+
+        def handle_request(self):
+            with server.idle:
+                server.active += 1
+            try:
+                self.forward()
+            finally:
+                with server.idle:
+                    server.active -= 1
+                    server.idle.notify_all()
+
+        def forward(self):
+            started = time.monotonic()
+            self.close_connection = True
+            try:
+                body = self.read_body()
+                name, upstream, path, headers = key_proxy_rewrite(self.path, list(self.headers.items()), keys, port,
+                                                                  sessions())
+            except KeyProxyRefusal as refusal:
+                self.refuse(refusal.status, str(refusal))
+                return
+            except ValueError:
+                self.refuse(400, "malformed request body")
+                return
+            connection = connect(upstream)
+            try:
+                connection.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
+                for header, value in headers:
+                    connection.putheader(header, value)
+                if body is not None or self.command in ("POST", "PUT", "PATCH"):
+                    connection.putheader("Content-Length", str(len(body or b"")))
+                connection.endheaders(body or None)
+                if connection.sock is not None:
+                    connection.sock.settimeout(KEY_PROXY_READ_SECONDS)
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException) as error:
+                connection.close()
+                self.refuse(502, upstream["host"] + ": " + (str(error) or type(error).__name__))
+                return
+            try:
+                self.relay(response)
+            except OSError:
+                pass  # the agent went away
+            finally:
+                connection.close()
+            key_proxy_log(self.command + " " + name + " " + upstream["host"] + path.partition("?")[0][:200] + " -> "
+                          + str(response.status) + " (" + str(round(time.monotonic() - started, 1)) + "s)")
+
+        def relay(self, response):
+            # Streamed as it arrives (server-sent events): with a length as
+            # is, otherwise re-chunked.
+            self.send_response_only(response.status, response.reason)
+            no_body = self.command == "HEAD" or response.status in (204, 304) or 100 <= response.status < 200
+            length = response.getheader("Content-Length")
+            chunked = not no_body and (length is None or response.chunked)
+            for header, value in response.getheaders():
+                if header.lower() in HOP_BY_HOP or (chunked and header.lower() == "content-length"):
+                    continue
+                self.send_header(header, value)
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if no_body:
+                return
+            while True:
+                data = response.read1(65536)
+                if not data:
+                    break
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
+                self.wfile.flush()
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = handle_request
+
+    import threading
+    server = http.server.ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.active = 0  # requests being served, for --reload's drain
+    server.idle = threading.Condition()
+    return server
+
+
+# Lifecycle. One key proxy per account, recorded in srt-agent's state folder
+# (agents can neither read nor write it):
+#   key-proxy.json         the running proxy: pid, start time, port, mode
+#   key-proxy-leases.json  launches that depend on it: pid and start time
+#                          (the launcher execs srt, so its pid is the
+#                          session's), its token's SHA-256 and its key names
+#   key-proxy.lock         taken while leases change and while a proxy starts
+#                          or decides to stop, so a launch never finds one
+#                          that is about to go
+# Started by a launch ("auto"), it stops once no leased session is alive;
+# started with --detach or --reload of a manual one, it runs until --stop.
+KEY_PROXY_RECORD = "key-proxy.json"
+KEY_PROXY_LEASES = "key-proxy-leases.json"
+KEY_PROXY_LOCK = "key-proxy.lock"
+KEY_PROXY_START_SECONDS = 10
+KEY_PROXY_WATCH_SECONDS = 5
+KEY_PROXY_GRACE_SECONDS = 10
+KEY_PROXY_DRAIN_SECONDS = 3600
+
+
+def key_proxy_state():
+    return private_dir(approval_directory(create=True).parent, "proxy")
+
+
+def key_proxy_log_path():
+    return key_proxy_state() / "key-proxy.log"
+
+
+@contextlib.contextmanager
+def key_proxy_lock():
+    fd = os.open(key_proxy_state() / KEY_PROXY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def key_proxy_read(name):
+    try:
+        return json.loads(read_regular(key_proxy_state() / name))
+    except (FileNotFoundError, ValueError, RuntimeError):
+        return None
+
+
+def key_proxy_write(name, data):
+    state = key_proxy_state()
+    temporary = state / (name + "." + os.urandom(6).hex())
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle)
+    os.replace(temporary, state / name)
+
+
+def key_proxy_alive(record, exact=False):
+    # A recorded process that still runs. exact: its start time must be
+    # known and match (before sending it a signal, not merely counting it).
+    if not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0 \
+            or not isinstance(record.get("start"), str):
+        return False
+    start = process_start(record["pid"])
+    if start is None:
+        return False
+    if start == "unknown" or record["start"] == "unknown":
+        # No start time to compare (ps unavailable). Before a signal, the
+        # process must at least still serve the port it recorded.
+        return not exact or (type(record.get("port")) is int and proxy_listening(record["port"]))
+    return start == record["start"]
+
+
+def key_proxy_live_leases():
+    leases = key_proxy_read(KEY_PROXY_LEASES)
+    return [lease for lease in (leases if isinstance(leases, list) else []) if key_proxy_alive(lease)]
+
+
+def key_proxy_session_map(leases):
+    return {lease["token"]: frozenset(lease["names"]) for lease in leases
+            if isinstance(lease.get("token"), str) and isinstance(lease.get("names"), list)}
+
+
+def key_proxy_sessions_reader():
+    # The live sessions for each request, read again only when the lease
+    # file changes (launches add to it; the watcher prunes it every few
+    # seconds, so a session that ended stops working within that time).
+    cache = {"stamp": None, "sessions": {}}
+    path = key_proxy_state() / KEY_PROXY_LEASES
+
+    def read():
+        try:
+            info = os.stat(path)
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        except FileNotFoundError:
+            return {}
+        if stamp != cache["stamp"]:
+            leases = key_proxy_read(KEY_PROXY_LEASES)
+            cache["sessions"] = key_proxy_session_map([lease for lease in (leases if isinstance(leases, list) else [])
+                                                       if isinstance(lease, dict)])
+            cache["stamp"] = stamp
+        return cache["sessions"]
+    return read
+
+
+def key_proxy_allowed_names(config, network):
+    # The key names whose upstream this session's policy allows: allowed by
+    # an allowedDomains entry and denied by no deniedDomains entry, as srt
+    # would decide a direct connection.
+    allowed, denied = network.get("allowedDomains", []), network.get("deniedDomains", [])
+    return sorted(name for name, entry in config["keys"].items()
+                  if any(domain_entry_covers(e, entry["upstream"]["host"], entry["upstream"]["port"]) for e in allowed)
+                  and not any(domain_entry_covers(e, entry["upstream"]["host"], entry["upstream"]["port"])
+                              for e in denied))
+
+
+def key_proxy_running():
+    record = key_proxy_read(KEY_PROXY_RECORD)
+    return record if key_proxy_alive(record) and type(record.get("port")) is int else None
+
+
+def key_proxy_config(settings):
+    path = Path(os.path.expanduser(settings)).resolve(strict=True)
+    data = flat_global(parse_jsonc(read_regular(path), str(path)), str(path))
+    raw = data.get("srtAgent", {}).get("keyProxy")
+    return None if raw is None else validate_key_proxy(raw)
+
+
+def key_proxy_required(settings):
+    config = key_proxy_config(settings)
+    if config is None:
+        fail("No keyProxy in " + str(settings) + '; add e.g. "keyProxy": {"keys": {"openai": '
+             '{"upstream": "https://api.openai.com/v1", "env": "OPENAI_API_KEY"}}}')
+    return config
+
+
+def take_key_proxy_keys(config):
+    # Removes every keyProxy variable from this process's environment.
+    # Returns the ones that were set (variable -> key) and the names
+    # without a key.
+    found, missing = {}, []
+    for name, entry in sorted(config["keys"].items()):
+        value = os.environ.pop(entry["env"], "")
+        if not value:
+            missing.append(name + " (" + entry["env"] + ")")
+        elif any(c in value for c in "\r\n\0"):
+            fail(entry["env"] + " holds a line break or NUL; it cannot be sent in a header")
+        else:
+            found[entry["env"]] = value
+    return found, missing
+
+
+def key_proxy_command(settings, auto):
+    return [sys.executable, "-I", str(Path(__file__).resolve()), "--settings",
+            os.path.abspath(os.path.expanduser(settings)), "key-proxy", "--serve", "auto" if auto else "manual"]
+
+
+def key_proxy_key_pipe(key_env):
+    # The keys for a "key-proxy --serve" process, on a pipe it reads as its
+    # standard input. Never in its environment: macOS lets every process of
+    # yours read the environment another one was started with (ps -E).
+    reader, writer = os.pipe()
+    data = json.dumps(key_env).encode()
+    if len(data) > 60000:  # stays within the pipe's buffer: written before the reader runs
+        fail("the keyProxy keys are too large to hand over")
+    os.write(writer, data)
+    os.close(writer)
+    return reader
+
+
+KEY_PROXY_SERVE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+
+
+def spawn_key_proxy(settings, config, key_env, auto):
+    # Starts "key-proxy --serve" detached (its own session, no terminal,
+    # reparented to launchd: nothing of the caller's is inherited), the
+    # keys on its standard input. Returns once it listens.
+    log = os.open(key_proxy_log_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    command = key_proxy_command(settings, auto)
+    keys = key_proxy_key_pipe(key_env)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+            os.dup2(keys, 0)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+            os.closerange(3, min(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 65536))
+            os.execve(command[0], command, KEY_PROXY_SERVE_ENV)
+        finally:
+            os._exit(1)
+    os.close(log)
+    os.close(keys)
+    os.waitpid(pid, 0)
+    deadline = time.monotonic() + KEY_PROXY_START_SECONDS
+    while time.monotonic() < deadline:
+        if proxy_listening(config["port"]):
+            return True
+        time.sleep(0.1)
+    try:
+        tail = key_proxy_log_path().read_text(errors="replace")[-2000:].strip()
+    except OSError:
+        tail = ""
+    print("srt-agent: the key proxy did not start (log: " + str(key_proxy_log_path()) + ")"
+          + ("\n" + tail if tail else ""), file=sys.stderr)
+    return False
+
+
+def key_proxy_for_launch(settings, agent):
+    # run/exec, before anything else reads the environment: for an agent
+    # keyProxy serves, take its keys out of this process (they go only to
+    # a key proxy this launch starts). Returns (config, keys) or (None, {}).
+    config = key_proxy_config(settings)
+    if config is None or (config["agents"] is not None and AGENT_ALIASES.get(agent, agent) not in config["agents"]):
+        return None, {}
+    return config, take_key_proxy_keys(config)[0]
+
+
+def ensure_key_proxy(settings, config, key_env, names):
+    # Leases this launch (its pid becomes srt's) with a new session token
+    # for the key names its policy allows, and starts the key proxy if none
+    # listens. Returns the token for the sandbox. Never stops the launch:
+    # the agent's requests fail instead.
+    token = os.urandom(32).hex()
+    with key_proxy_lock():
+        leases = key_proxy_live_leases() + [{
+            "pid": os.getpid(), "start": process_start(os.getpid()) or "unknown",
+            "token": hashlib.sha256(token.encode()).hexdigest(), "names": names}]
+        key_proxy_write(KEY_PROXY_LEASES, leases)
+        if proxy_listening(config["port"]):
+            return token
+        if not key_env:
+            print("srt-agent: warning: the key proxy is not running and this launch has no keys to start it; "
+                  "start it through keychain-env (e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent run ...) "
+                  "or with srt-agent key-proxy --detach", file=sys.stderr)
+            return token
+        if os.environ.get("SANDBOX_RUNTIME") == "1":
+            print("srt-agent: warning: the key proxy is not running and cannot be started inside a sandbox",
+                  file=sys.stderr)
+            return token
+        if spawn_key_proxy(settings, config, key_env, auto=True):
+            print("srt-agent: started the key proxy on http://" + KEY_PROXY_HOSTNAME + ":" + str(config["port"])
+                  + " (stops with the last session using it)", file=sys.stderr)
+    return token
+
+
+def run_key_proxy_here(settings):
+    # srt-agent key-proxy in the terminal: started with the keys in its
+    # environment (through keychain-env), which every process of yours can
+    # read for as long as it runs. Start the server afresh instead, with a
+    # clean environment and the keys on a pipe; it keeps the terminal.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("key-proxy holds your API keys and must run outside the sandbox")
+    config = key_proxy_required(settings)
+    key_env, missing = take_key_proxy_keys(config)
+    if not key_env:
+        fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
+             "e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent key-proxy")
+    command = key_proxy_command(settings, False)
+    keys = key_proxy_key_pipe(key_env)
+    os.dup2(keys, 0)
+    os.close(keys)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(command[0], command, {**KEY_PROXY_SERVE_ENV, **{k: v for k, v in os.environ.items()
+                                                              if k in ("TERM", "LANG")}})
+
+
+def read_key_proxy_keys(config):
+    # --serve: the keys come on standard input (see key_proxy_key_pipe).
+    if sys.stdin.isatty():
+        fail("--serve is internal: it reads its keys from a pipe")
+    try:
+        key_env = json.loads(sys.stdin.buffer.read(65536) or b"{}")
+    except ValueError:
+        fail("--serve could not read its keys")
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    if not isinstance(key_env, dict):
+        fail("--serve could not read its keys")
+    wanted = {entry["env"] for entry in config["keys"].values()}
+    key_env = {k: v for k, v in key_env.items() if k in wanted and isinstance(v, str) and v}
+    missing = [name + " (" + entry["env"] + ")" for name, entry in sorted(config["keys"].items())
+               if entry["env"] not in key_env]
+    return key_env, missing
+
+
+def serve_key_proxy(settings, auto):
+    # The key proxy itself, in this process, until stopped.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("key-proxy holds your API keys and must run outside the sandbox")
+    import threading
+    config = key_proxy_required(settings)
+    key_env, missing = read_key_proxy_keys(config)
+    keys = {name: (entry["upstream"], key_env[entry["env"]])
+            for name, entry in config["keys"].items() if entry["env"] in key_env}
+    if not keys:
+        fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
+             "e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent key-proxy --detach")
+    del key_env
+    try:
+        loopback = all(a[4][0] in ("127.0.0.1", "::1")
+                       for a in socket.getaddrinfo(KEY_PROXY_HOSTNAME, config["port"], proto=socket.IPPROTO_TCP))
+    except OSError:
+        loopback = False
+    if not loopback:
+        key_proxy_log("warning: " + KEY_PROXY_HOSTNAME + " does not resolve to 127.0.0.1, so agents cannot reach "
+                      "the key proxy; add this line to /etc/hosts:  127.0.0.1 " + KEY_PROXY_HOSTNAME)
+    for name in missing:
+        key_proxy_log("warning: no key for " + name + "; requests naming it are refused")
+    port = config["port"]
+    try:
+        server = make_key_proxy_server(port, keys, key_proxy_sessions_reader())
+    except OSError as error:
+        fail("cannot listen on 127.0.0.1:" + str(port) + " (" + (error.strerror or str(error))
+             + "); is the key proxy already running? (srt-agent key-proxy --stop)")
+    me = {"pid": os.getpid(), "start": process_start(os.getpid()) or "unknown", "port": port, "auto": auto}
+    key_proxy_write(KEY_PROXY_RECORD, me)
+    state = {"draining": False, "stopping": False}
+
+    def stop(drain):
+        # From a thread of its own: shutdown() waits for serve_forever.
+        def run():
+            state["draining"] = drain
+            state["stopping"] = True
+            server.shutdown()
+            server.server_close()
+        threading.Thread(target=run, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, lambda *_: stop(False))
+    signal.signal(signal.SIGINT, lambda *_: stop(False))
+    signal.signal(signal.SIGHUP, lambda *_: stop(True))  # --reload: finish what is in flight
+
+    def watch():
+        time.sleep(KEY_PROXY_GRACE_SECONDS)
+        while not state["stopping"]:
+            with key_proxy_lock():
+                if state["stopping"]:
+                    return
+                live = key_proxy_live_leases()
+                key_proxy_write(KEY_PROXY_LEASES, live)
+                if auto and not live:
+                    # Under the lock: a launch either leased before this
+                    # check, or finds the port closed and starts a new one.
+                    state["stopping"] = True
+                    server.shutdown()
+                    server.server_close()
+                    key_proxy_log("no session uses the key proxy any more; stopping")
+                    return
+            time.sleep(KEY_PROXY_WATCH_SECONDS)
+
+    # Prunes ended sessions (their tokens stop working); in auto mode also
+    # stops once none is left.
+    threading.Thread(target=watch, daemon=True).start()
+    key_proxy_log("key proxy " + ("(stops with its last session) " if auto else "") + "listening on http://"
+                  + KEY_PROXY_HOSTNAME + ":" + str(port) + " for "
+                  + ", ".join(name + " -> " + keys[name][0]["url"] for name in sorted(keys)))
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        if state["draining"]:
+            key_proxy_log("reloading: finishing requests in flight")
+            with server.idle:
+                server.idle.wait_for(lambda: server.active == 0, timeout=KEY_PROXY_DRAIN_SECONDS)
+        with key_proxy_lock():
+            record = key_proxy_read(KEY_PROXY_RECORD)
+            if isinstance(record, dict) and record.get("pid") == me["pid"]:
+                with contextlib.suppress(FileNotFoundError):
+                    (key_proxy_state() / KEY_PROXY_RECORD).unlink()
+        key_proxy_log("key proxy stopped")
+
+
+def key_proxy_signal(record, signum, what):
+    # Signals the recorded proxy, only if it is certainly that process.
+    if not key_proxy_alive(record, exact=True):
+        fail("cannot confirm that pid " + str(record["pid"]) + " is still the key proxy; stop it yourself")
+    os.kill(record["pid"], signum)
+    deadline = time.monotonic() + KEY_PROXY_START_SECONDS
+    while proxy_listening(record["port"]):
+        if time.monotonic() > deadline:
+            fail("the key proxy (pid " + str(record["pid"]) + ") did not " + what + " within "
+                 + str(KEY_PROXY_START_SECONDS) + " seconds")
+        time.sleep(0.1)
+
+
+def stop_key_proxy():
+    record = key_proxy_running()
+    if record is None:
+        print("srt-agent: the key proxy is not running", file=sys.stderr)
+        return
+    key_proxy_signal(record, signal.SIGTERM, "stop")
+    print("srt-agent: stopped the key proxy (pid " + str(record["pid"]) + ")", file=sys.stderr)
+
+
+def start_key_proxy(settings, reload=False):
+    # --detach and --reload: from your shell, with the keys in the
+    # environment (through keychain-env). --reload replaces a running proxy
+    # with one holding the current keys and config, in the same mode; its
+    # requests in flight finish first. Without one running, it starts one.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("key-proxy holds your API keys and must run outside the sandbox")
+    config = key_proxy_required(settings)
+    key_env, missing = take_key_proxy_keys(config)
+    if not key_env:
+        fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
+             "e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent key-proxy " + ("--reload" if reload else "--detach"))
+    with key_proxy_lock():
+        record = key_proxy_running()
+        replaced = record is not None
+        auto = False
+        if replaced:
+            if not reload:
+                fail("the key proxy is already running (pid " + str(record["pid"]) + "); use --reload to restart it "
+                     "with the current keys and config, or --stop")
+            auto = bool(record.get("auto"))
+            key_proxy_signal(record, signal.SIGHUP, "stop listening")
+        if proxy_listening(config["port"]):
+            fail("127.0.0.1:" + str(config["port"]) + " is in use by another program")
+        if not spawn_key_proxy(settings, config, key_env, auto=auto):
+            raise SystemExit(1)
+    for name in missing:
+        print("srt-agent: warning: no key for " + name + "; requests naming it are refused", file=sys.stderr)
+    record = key_proxy_running()
+    print("srt-agent: key proxy " + ("reloaded" if replaced else "started")
+          + " on http://" + KEY_PROXY_HOSTNAME + ":" + str(config["port"])
+          + (" (pid " + str(record["pid"]) + ")" if record else "")
+          + ("; it stops with the last session using it" if auto else "; stop it with srt-agent key-proxy --stop")
+          + "; log: " + str(key_proxy_log_path()), file=sys.stderr)
 
 
 def canonical_agent(name):
@@ -6869,6 +7627,8 @@ def load_base_policy(project, settings, allow_home=False, removals=None):
         options["notify"] = validate_notify(launcher_options["notify"])
     if "networkApproval" in launcher_options:
         options["networkApproval"] = validate_network_approval(launcher_options["networkApproval"])
+    if "keyProxy" in launcher_options:
+        options["keyProxy"] = validate_key_proxy(launcher_options["keyProxy"])
     if "setEnv" in launcher_options:
         options["setEnv"] = validate_set_env(launcher_options["setEnv"], "Global setEnv")
     for kind in SERVER_KINDS:
@@ -6998,6 +7758,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
             agent_extra.get("network", {}).get("allowedDomains", []) + profile["allowedDomains"]))
         profile["setEnv"] = {**launcher.get("setEnv", {}), **profile["setEnv"]}
         profile["path"] = list(launcher.get("path", []))
+    profile["allowedDomains"] = list(dict.fromkeys(profile["allowedDomains"] + key_proxy_domains(options, agent)))
     if requested_scope not in (None, "off") and not profile.get("messaging"):
         fail("--allow-cross-session-messaging is supported for Claude only")
     settings_name = Path(base_policy["path"])
@@ -7569,6 +8330,20 @@ def parse_cli(argv):
     proxy.add_argument("--detach", action="store_true",
                        help="After approval, run in the background without a terminal: print the proxy's pid once "
                             "it listens, log to srt-agent's state folder; stop it with kill -TERM -<pid>")
+    key_proxy = commands.add_parser("key-proxy", parents=[common], allow_abbrev=False,
+                                    help="Hold inference API keys outside every sandbox and add them to agents' "
+                                         "requests (run it on the host, e.g. through keychain-env)")
+    key_proxy_mode = key_proxy.add_mutually_exclusive_group()
+    key_proxy_mode.add_argument("--detach", action="store_true",
+                                help="Run in the background until --stop, logging to srt-agent's state folder")
+    key_proxy_mode.add_argument("--stop", action="store_true", help="Stop the running key proxy")
+    key_proxy_mode.add_argument("--reload", action="store_true",
+                                help="Restart the running key proxy with the keys and config of this command; "
+                                     "requests in flight finish first (starts one if none runs)")
+    key_proxy_mode.add_argument("--serve", choices=("auto", "manual"), default=None, help=argparse.SUPPRESS)
+    key_proxy.epilog = ("Configure it under keyProxy in the global config. A launch of an agent it serves starts "
+                        "it when its keys are in the environment, e.g. "
+                        "KEYCHAIN_ENV=pi keychain-env run srt-agent run pi")
     args = parser.parse_args(launcher_argv)
     for name, default in (("allow_home", False), ("project", None), ("settings", None), ("venv_mode", None)):
         if not hasattr(args, name):
@@ -7615,6 +8390,8 @@ def parse_cli(argv):
         args.allow_cross_session_messaging = "off"
         args.custom_messaging_socket = False
         args.agent_args = []
+    elif args.command == "key-proxy" and forwarded:
+        parser.error("key-proxy takes no arguments after --")
     elif forwarded:
         parser.error("Only run and exec accept arguments after --")
     return args
@@ -7669,6 +8446,16 @@ def main(argv=None):
     settings = args.settings or os.environ.get("SRT_AGENT_SETTINGS") or str(account_home() / GLOBAL_SETTINGS)
     if not args.settings and not os.environ.get("SRT_AGENT_SETTINGS") and not os.path.lexists(settings):
         fail("No global srt-agent config at " + settings)
+    if args.command == "key-proxy":
+        if args.stop:
+            stop_key_proxy()
+        elif args.detach or args.reload:
+            start_key_proxy(settings, reload=args.reload)
+        elif args.serve:
+            serve_key_proxy(settings, auto=args.serve == "auto")
+        else:
+            run_key_proxy_here(settings)
+        return
     if args.command == "group":
         if os.environ.get("SANDBOX_RUNTIME") == "1":
             fail("Groups must be managed outside a running sandbox")
@@ -7705,6 +8492,9 @@ def main(argv=None):
     agent_args = args.agent_args
     allow_home = args.allow_home
     project = project_root(args.project, allow_home=allow_home)
+    # Before prepare reads the environment: keys for the key proxy never
+    # reach the sandbox, whatever passEnv says.
+    key_proxy, key_env = (None, {}) if args.command == "proxy" else key_proxy_for_launch(settings, args.agent)
     srt, executable, policy, child_env, env, temp, messaging, profile, passed, path_dirs, venv, tools, agent_root, home_mode = prepare(
         args.agent, project, settings, allow_local_binding=args.allow_local_binding,
         require_project_approval=not args.show,
@@ -7830,10 +8620,22 @@ def main(argv=None):
         live_off = live_control_blocker(args, profile, policy_data) or srt_control_blocker(srt)
         if live_off is not None and not args.show:
             print("srt-agent: live network changes are off for this launch: " + live_off, file=sys.stderr)
+    key_names = []
+    if key_proxy is not None:
+        # The names whose upstream this session's own policy allows: the
+        # key proxy serves this session only for those.
+        key_names = key_proxy_allowed_names(
+            key_proxy, (policy if args.show else parse_jsonc(read_regular(policy), str(policy), comments=False))
+            .get("network", {}))
     if args.show:
         effective = policy
         shown_servers = profile.get("servers_show") or {}
         extra = {}
+        if key_proxy is not None:
+            extra["key_proxy"] = {"url": "http://" + KEY_PROXY_HOSTNAME + ":" + str(key_proxy["port"]),
+                                  "names": key_names}
+            if key_names:
+                child_env = {**child_env, KEY_PROXY_TOKEN_ENV: "<new for each launch>"}
         if server_notices:
             extra["server_notices"] = server_notices
         if server_probe:
@@ -7851,6 +8653,20 @@ def main(argv=None):
                                       for part in command],
                           "policy": effective}, indent=2))
         return
+    if key_proxy is not None and not args.check:
+        if not key_names:
+            print("srt-agent: warning: this agent's network policy allows none of the keyProxy upstreams ("
+                  + ", ".join(sorted({e["upstream"]["host"] for e in key_proxy["keys"].values()}))
+                  + "), so the key proxy will not serve it; allow them, e.g. in agents." + args.agent
+                  + ".network.allowedDomains", file=sys.stderr)
+        else:
+            # Before the helpers and pipes below exist: the key proxy is
+            # started from a clean fork and inherits none of them.
+            token = ensure_key_proxy(settings, key_proxy, key_env, key_names)
+            child = json.loads(env["SRT_AGENT_CHILD_ENV"])
+            child[KEY_PROXY_TOKEN_ENV] = token
+            env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
+    key_env = None
     if args.command == "proxy":
         print("srt-agent: any program on this Mac can use the proxy; it reaches only what this project's policy "
               "allows.", file=sys.stderr)
