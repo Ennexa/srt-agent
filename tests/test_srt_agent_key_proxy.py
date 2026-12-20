@@ -97,8 +97,10 @@ class ConfigTest(unittest.TestCase):
 class RewriteTest(unittest.TestCase):
     keys = keys_for(CONFIG, {"openai": "sk-real-openai", "google": "g-real"})
     host = [("Host", "localhost.localdomain:40123"), ("X-SRT-Agent-Key-Proxy", "session-token")]
-    sessions = {hashlib.sha256(b"session-token").hexdigest(): frozenset({"openai", "google"}),
-                hashlib.sha256(b"openai-only").hexdigest(): frozenset({"openai"})}
+    urls = {name: upstream["url"] for name, (upstream, _) in keys.items()}
+    sessions = {hashlib.sha256(b"session-token").hexdigest(): dict(urls),
+                hashlib.sha256(b"openai-only").hexdigest(): {"openai": urls["openai"]},
+                hashlib.sha256(b"before-reload").hexdigest(): {"openai": "https://old.example.com/v1"}}
 
     def rewrite(self, target, headers):
         return sa.key_proxy_rewrite(target, self.host + headers, self.keys, 40123, self.sessions)
@@ -125,8 +127,8 @@ class RewriteTest(unittest.TestCase):
     def test_header_and_query_forms(self):
         headers = self.rewrite("/v1beta/models?alt=sse", [("x-goog-api-key", "srt-agent-key-proxy:google")])[3]
         self.assertIn(("x-goog-api-key", "g-real"), headers)
-        _, _, path, _ = self.rewrite("/v1beta/models/x:stream?alt=sse&key=srt-agent-key-proxy%3Agoogle", [])
-        self.assertEqual(path, "/v1beta/models/x:stream?alt=sse&key=g-real")
+        # Never in the URL: a redirect or an error could carry it back.
+        self.refused("/v1beta/models/x:stream?alt=sse&key=srt-agent-key-proxy%3Agoogle", [], 401)
         _, _, path, _ = self.rewrite("/m?alt=sse", [("x-api-key", "srt-agent-key-proxy:google")])
         self.assertEqual(path, "/m?alt=sse")  # a query without a marker is kept as sent
 
@@ -147,6 +149,21 @@ class RewriteTest(unittest.TestCase):
     def test_marker_only_in_known_places(self):
         self.refused("/models", [("X-Other", "srt-agent-key-proxy:openai")], 401)
         self.refused("/models?api_key=srt-agent-key-proxy:openai", [], 401)
+
+    def test_upstream_changed_since_launch(self):
+        # A reload that points a name at another host must not inherit the
+        # policy check made for the old one.
+        headers = [("Host", "localhost.localdomain:40123"), ("X-SRT-Agent-Key-Proxy", "before-reload"),
+                   ("Authorization", "Bearer srt-agent-key-proxy:openai")]
+        with self.assertRaises(sa.KeyProxyRefusal) as refused:
+            sa.key_proxy_rewrite("/m", headers, self.keys, 40123, self.sessions)
+        self.assertEqual(refused.exception.status, 403)
+        self.assertIn("changed after this session started", str(refused.exception))
+
+    def test_leases_without_upstreams_serve_nothing(self):
+        self.assertEqual(sa.key_proxy_session_map([{"token": "t", "names": ["openai"]}]), {})
+        self.assertEqual(sa.key_proxy_session_map([{"token": "t", "names": {"openai": "https://x"}}]),
+                         {"t": {"openai": "https://x"}})
 
     def test_unknown_and_conflicting_names(self):
         message = self.refused("/m", [("Authorization", "Bearer srt-agent-key-proxy:nope")], 401)
@@ -216,6 +233,7 @@ class FakeUpstream:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(reply)))
                 self.send_header("X-Upstream", "yes")
+                self.send_header("X-Echo-Auth", self.headers.get("Authorization", ""))
                 self.end_headers()
                 self.wfile.write(reply)
 
@@ -240,7 +258,7 @@ class ServerTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.log = log
-        sessions = {hashlib.sha256(b"session-token").hexdigest(): frozenset({"openai"})}
+        sessions = {hashlib.sha256(b"session-token").hexdigest(): {"openai": self.keys["openai"][0]["url"]}}
         self.server = sa.make_key_proxy_server(0, self.keys, lambda: sessions, connect=connect)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -264,12 +282,26 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(reply, {"path": "/v1/chat/completions", "body": '{"model": "x"}'})
         path, headers, _ = self.upstream.received[0]
         self.assertEqual(headers["Authorization"], "Bearer sk-real-openai")
+        # An upstream that repeats the key in a header does not hand it back.
+        self.assertEqual(response.getheader("X-Echo-Auth"), "Bearer srt-agent-key-proxy:openai")
         # The log line is written once the reply is relayed: allow for that.
         deadline = time.monotonic() + 3
         while "-> 200" not in self.log.getvalue() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertIn("openai api.openai.com/v1/chat/completions -> 200", self.log.getvalue())
         self.assertNotIn("sk-real-openai", self.log.getvalue())
+
+    def test_refuses_before_reading_the_body(self):
+        # No token: refused at once, without waiting for a body never sent.
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", "/chat/completions", skip_host=True)
+        connection.putheader("Host", "127.0.0.1:" + str(self.port))
+        connection.putheader("Authorization", "Bearer srt-agent-key-proxy:openai")
+        connection.putheader("Content-Length", "1000000")
+        with mock.patch.object(sa, "key_proxy_rewrite", self.rewrite_any_port):
+            connection.endheaders()
+            self.assertEqual(connection.getresponse().status, 401)
 
     def test_streams_without_buffering(self):
         with mock.patch.object(sa, "key_proxy_rewrite", self.rewrite_any_port):
@@ -436,10 +468,16 @@ class CommandTest(Scratch):
         os.environ["TEST_OPENAI_KEY"] = "sk"
         self.command("--detach")
         old = self.record()["pid"]
-        # A request still sending its body when the reload comes.
+        # A live session (this process), so the request passes the token
+        # check and is still sending its body when the reload comes.
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
+            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()) or "unknown",
+            "token": hashlib.sha256(b"reload-token").hexdigest(),
+            "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=30)
         self.addCleanup(sock.close)
         sock.sendall(b"POST /models HTTP/1.1\r\nHost: 127.0.0.1:" + str(self.port).encode()
+                     + b"\r\nX-SRT-Agent-Key-Proxy: reload-token"
                      + b"\r\nAuthorization: Bearer srt-agent-key-proxy:openai\r\nContent-Length: 4\r\n\r\n{}")
         time.sleep(0.3)
         os.environ["TEST_OPENAI_KEY"] = "sk-new"
@@ -448,9 +486,11 @@ class CommandTest(Scratch):
         self.assertIsNotNone(self.sa.process_start(old))  # still finishing
         sock.sendall(b"{}")
         reply = sock.recv(200)
-        # Any HTTP answer (the provider's, or 502 without network) shows the
-        # old proxy kept the request; a dropped one gives nothing.
+        # Any HTTP answer but a refusal (the provider's, or 502 without
+        # network) shows the old proxy kept the request; a dropped one gives
+        # nothing.
         self.assertTrue(reply.startswith(b"HTTP/1.1 "), reply)
+        self.assertNotIn(reply[9:12], (b"400", b"401", b"403"), reply)
         self.wait_for(lambda: self.sa.process_start(old) is None, seconds=40)
 
     def test_in_the_terminal_it_restarts_without_the_keys_in_its_environment(self):
@@ -520,10 +560,46 @@ class AutoStartTest(Scratch):
         self.assertEqual(self.send({**google, **token})[0], 403)  # not this session's
         # Accepted: forwarded upstream, whatever that answers (502 without network).
         self.assertNotIn(self.send({**openai, **token})[0], (401, 403))
+        lease = self.sa.key_proxy_live_leases()[-1]
+        self.assertEqual(lease["names"], {"openai": CONFIG["keys"]["openai"]["upstream"]})
         session.kill()
         session.wait()
         # A token stops working once its session has ended.
         self.wait_for(lambda: self.sa.key_proxy_live_leases() == [] and not self.listening())
+
+    def test_another_program_on_the_port_stops_the_launch(self):
+        # Something else listening there is not the key proxy: the agent
+        # would send it its requests, so the launch does not go ahead.
+        other = socket.socket()
+        self.addCleanup(other.close)
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", self.port))
+        other.listen()
+        with self.assertRaisesRegex(RuntimeError, "not the key proxy"):
+            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        self.assertEqual(self.sa.key_proxy_live_leases(), [])
+        self.assertIsNone(self.sa.key_proxy_running())
+
+    def test_a_key_proxy_on_another_port_stops_the_launch(self):
+        # Starting a second one would overwrite the first one's record.
+        self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        first = self.record()
+        new_port = free_port()
+        self.config.write_text(json.dumps({"keyProxy": {**CONFIG, "port": new_port}}))
+        with self.assertRaisesRegex(RuntimeError, "--stop"):
+            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        self.assertEqual(self.record(), first)
+        self.assertFalse(self.sa.proxy_listening(new_port))
+
+    def test_a_second_key_proxy_refuses_to_start(self):
+        # Whatever its port: it would overwrite the running one's record.
+        self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        first = self.record()
+        self.config.write_text(json.dumps({"keyProxy": {**CONFIG, "port": free_port()}}))
+        with mock.patch.object(self.sa, "read_key_proxy_keys", lambda config: ({"TEST_OPENAI_KEY": "sk"}, [])), \
+                self.assertRaisesRegex(RuntimeError, "already runs"):
+            self.sa.serve_key_proxy(str(self.config), auto=False)
+        self.assertEqual(self.record(), first)
 
     def test_keys_are_not_in_the_proxys_environment(self):
         self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk-secret"})
@@ -623,6 +699,20 @@ class LaunchTest(unittest.TestCase):
                 shown = self.show("pi")
                 self.assertEqual(shown["key_proxy"]["names"], [])
                 self.assertNotIn("SRT_AGENT_KEY_PROXY_TOKEN", shown["environment"])
+
+    def test_relative_settings_are_read_from_the_project(self):
+        # As load_base_policy reads them: the key proxy config must come
+        # from the same file, whatever the current directory.
+        (self.project / "other.jsonc").write_text(json.dumps({
+            "network": {"allowedDomains": ["api.openai.com"]},
+            "keyProxy": {**CONFIG, "port": 40124, "agents": ["pi"]}}))
+        os.chdir(self.base)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--project", str(self.project), "--settings", "other.jsonc", "--show", "pi"])
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown["key_proxy"]["url"], "http://localhost.localdomain:40124")
+        self.assertIn("localhost.localdomain:40124", shown["policy"]["network"]["allowedDomains"])
 
     def test_keys_never_reach_a_served_agent(self):
         # passEnv names the variable for both; only the unserved agent gets it.
