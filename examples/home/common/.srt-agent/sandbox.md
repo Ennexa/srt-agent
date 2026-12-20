@@ -1,7 +1,8 @@
 # Sandbox
 You run inside a macOS sandbox (srt-agent).
 - Your home is a private agent home, not the user's: `~` means $HOME.
-- Write temporary files only under $TMPDIR; /tmp is not writable.
+- Write temporary files only under $TMPDIR; the rest of /tmp is not writable.
+  Files there unused for 3 days are deleted, and all of them at a restart.
 - "Operation not permitted" means the sandbox blocked it. Report the path
   instead of working around it.
 - Network access is limited to an allowlist. A blocked host shows up as

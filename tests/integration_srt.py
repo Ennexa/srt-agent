@@ -10,7 +10,7 @@ Run on the host, never inside a sandbox (sandboxes do not nest):
 
 Uses a scratch account home (config, approvals, agent storage) under $TMPDIR,
 never yours. Approval prompts are skipped: tests/test_srt_agent_launcher.py
-covers them. The /tmp aliases a launch creates are removed afterwards.
+covers them. The /tmp folders and aliases a launch creates are removed afterwards.
 """
 import contextlib
 import importlib.machinery
@@ -55,6 +55,14 @@ def load_launcher():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+def remove_tmp(sa, project):
+    # What launches in project created in /tmp.
+    link = sa.short_tmp(project, "host", AGENT, None, create=False)
+    if link.is_symlink() and link.lstat().st_uid == os.getuid():
+        link.unlink()
+    shutil.rmtree(sa.agent_temp(project, AGENT, create=False), ignore_errors=True)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
@@ -120,10 +128,7 @@ class SeatbeltTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         os.chdir(cls.cwd)
-        for kind in ("agent", "host"):
-            link = cls.sa.short_tmp(cls.project, kind, AGENT, None, create=False)
-            if link.is_symlink() and link.lstat().st_uid == os.getuid():
-                link.unlink()
+        remove_tmp(cls.sa, cls.project)
         shutil.rmtree(cls.base, ignore_errors=True)
 
     def setUp(self):
@@ -220,6 +225,40 @@ class SeatbeltTest(unittest.TestCase):
         self.assertTrue(host_temp.is_dir())
         self.refused("ls '" + str(host_temp) + "'")
         self.refused("echo x > '" + str(host_temp / "planted") + "'")
+
+    def test_the_temp_folder_is_in_tmp_and_cannot_be_replaced(self):
+        temp = self.sa.agent_temp(self.project, AGENT, create=False)
+        self.allowed('test "$TMPDIR" = "' + str(temp) + '" && echo ok > "$XDG_RUNTIME_DIR/note"')
+        self.assertTrue((temp / "run/note").is_file())
+        self.refused('mv "$TMPDIR" "$HOME/moved"')
+        self.refused('rm -rf "$TMPDIR"; rmdir "$TMPDIR"')
+        self.assertTrue(temp.is_dir() and not temp.is_symlink())
+
+    def test_the_temp_folders_anchors_cannot_be_removed(self):
+        temp = self.sa.agent_temp(self.project, AGENT, create=False)
+        self.allowed('echo ok > "$TMPDIR/note" && rm "$TMPDIR/note"')
+        for anchor in (temp / ".launcher-anchor", temp / "run/.launcher-anchor"):
+            self.refused("rm -f '" + str(anchor) + "'")
+            self.assertTrue(anchor.is_symlink())
+        self.refused('rm -rf "$XDG_RUNTIME_DIR"; test ! -e "$XDG_RUNTIME_DIR"')
+
+    def test_tmpdir_in_the_storage(self):
+        self.write_project({"setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}})
+        temp = self.storage / "agents" / AGENT / "tmp"
+        self.allowed('test "$TMPDIR" = "' + str(temp) + '" && echo ok > "$TMPDIR/note" && '
+                     'echo ok > "$XDG_RUNTIME_DIR/note"')
+        self.assertTrue((temp / "note").is_file())
+        self.refused('mv "$TMPDIR" "$HOME/moved"')
+        self.assertTrue(temp.is_dir() and not temp.is_symlink())
+
+    def test_other_temp_folders_are_unreachable(self):
+        self.allowed("true")
+        other = self.sa.agent_temp(self.project, "claude")
+        self.addCleanup(shutil.rmtree, other, True)
+        (other / "file").write_text("claude temp\n")
+        self.refused("cat '" + str(other / "file") + "'")
+        self.refused("echo x > '" + str(other / "planted") + "'")
+        self.refused("ls '" + str(other.parent) + "'")
 
     def test_another_agents_home_is_unreachable(self):
         self.allowed("true")
@@ -738,10 +777,7 @@ class LaunchDirSandboxTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         SeatbeltTest.tearDownClass.__func__(cls)
-        for kind in ("agent", "host"):
-            link = cls.sa.short_tmp(cls.home, kind, AGENT, None, create=False)
-            if link.is_symlink() and link.lstat().st_uid == os.getuid():
-                link.unlink()
+        remove_tmp(cls.sa, cls.home)
 
     def setUp(self):
         if NETWORK == "only":

@@ -51,7 +51,9 @@ class LauncherTest(unittest.TestCase):
         self.sa = load_launcher()
         self.sa.account_home = lambda: self.home
         self.sa.find_binary = lambda binary, agent, project: str(bindir / binary)
-        # Real launches create /tmp aliases; keep tests out of the real /tmp.
+        # Real launches create folders and aliases in /tmp; keep tests out of it.
+        self.real_temp_base = self.sa.temp_base
+        self.sa.temp_base = lambda: self.base / "sa-tmp"
         real_short_tmp = self.sa.short_tmp
         self.sa.short_tmp = lambda root, kind, name, target, create=True: real_short_tmp(
             root, kind, name, target, create=False)
@@ -133,6 +135,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(result["command"][2], "<policy file written at launch>")
 
     def show_command(self, argv):
+        self.sa.temp_base = self.real_temp_base  # --show: creates nothing; socket paths must fit
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.sa.main(argv)
@@ -149,37 +152,148 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(command.count("--allow-dangerously-skip-permissions"), 1)
 
     def messaging_scope_for(self, argv):
+        self.sa.temp_base = self.real_temp_base  # --show: creates nothing; socket paths must fit
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.sa.main(argv)
         return json.loads(out.getvalue())["cross_session_messaging"]["scope"]
 
-    def test_messaging_directory_avoids_the_tmp_symlink(self):
+    def test_temp_paths_avoid_the_tmp_symlink_and_fit_sockets(self):
         # The sandbox may deny /tmp itself (a symlink to /private/tmp), so
-        # Claude must get the socket directory spelled through /private/tmp.
+        # everything is spelled through /private/tmp.
+        self.sa.temp_base = self.real_temp_base
+        tmp = "/private/tmp"
         for scope in ("project", "global"):
             with self.subTest(scope=scope):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                     self.sa.main(["run", "--show", "--cross-session-messaging", scope, "claude"])
-                directory = json.loads(out.getvalue())["cross_session_messaging"]["directory"]
-                self.assertTrue(directory.startswith(str(Path("/tmp").resolve()) + "/sa-"), directory)
-
-    def test_runtime_dir_avoids_the_tmp_symlink(self):
-        runtime = self.show()["environment"]["XDG_RUNTIME_DIR"]
-        self.assertTrue(runtime.startswith(str(Path("/tmp").resolve()) + "/sa-"), runtime)
-        self.assertTrue(runtime.endswith("/run"), runtime)
+                shown = json.loads(out.getvalue())
+                self.assertTrue(shown["cross_session_messaging"]["directory"].startswith(tmp + "/"), shown)
+        environment = shown["environment"]
+        self.assertTrue(environment["TMPDIR"].startswith(tmp + "/srt-agent-" + str(os.getuid()) + "/"), environment["TMPDIR"])
+        self.assertEqual(environment["XDG_RUNTIME_DIR"], environment["TMPDIR"] + "/run")
+        self.assertEqual(shown["temporary_files"], environment["TMPDIR"])
         # --check binds a socket there: its path must fit macOS's 103 bytes
         # for the longest agent name, whatever the uid.
         name = "a" * 24
         self.assertTrue(self.sa.AGENT_NAME.match(name))
         self.assertFalse(self.sa.AGENT_NAME.match(name + "a"))
         probe = re.search(r'"(srt-check-)" \+ os\.urandom\((\d+)\)\.hex\(\) \+ "(\.sock)"', self.sa.CHECK_CODE)
-        longest = (runtime.replace("-a-claude/", "-a-" + name + "/").replace("sa-" + str(os.getuid()) + "-",
-                                                                           "sa-4294967295-")
-                   + "/" + probe[1] + "0" * (2 * int(probe[2])) + probe[3])
-        self.assertIn(name, longest)
+        with mock.patch.object(os, "getuid", lambda: 4294967295):
+            runtime = str(self.sa.agent_temp(self.project, name, create=False) / "run")
+        longest = runtime + "/" + probe[1] + "0" * (2 * int(probe[2])) + probe[3]
+        self.assertIn("srt-agent-4294967295/", longest)
         self.assertLessEqual(len(longest), 103, longest)
+
+    def test_the_temp_folder_is_private_and_kept_from_other_agents(self):
+        result = self.launch()
+        policy, temp = json.loads(Path(result[2]).read_text()), result[5]
+        self.assertEqual(temp.parent, self.base / "sa-tmp")
+        for folder in (temp.parent, temp, temp / "run"):
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
+        self.assertFalse((result[12] / "tmp").exists())
+        rules = policy["filesystem"]
+        self.assertIn(str(temp), rules["allowRead"])
+        self.assertIn(str(temp), rules["allowWrite"])
+        # Makes srt refuse replacing temp itself with a link.
+        self.assertIn(str(temp / ".launcher-anchor"), rules["denyWrite"])
+        codex = str(self.sa.agent_temp(self.project, "codex", create=False))
+        self.assertIn(codex, rules["denyWrite"])
+        self.assertNotIn(codex, rules["allowRead"])
+        # Another project's agent of the same name has its own.
+        self.assertNotEqual(self.sa.agent_temp(self.base / "other", "claude", create=False), temp)
+
+    def test_tmpdir_can_stay_in_the_storage(self):
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}}))
+        result = self.launch()
+        policy, env, temp, agent_root = json.loads(Path(result[2]).read_text()), result[3], result[5], result[12]
+        self.assertEqual(temp, agent_root / "tmp")
+        self.assertEqual(temp.stat().st_mode & 0o777, 0o700)
+        for name in ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"):
+            self.assertEqual(env[name], str(temp), name)
+        # Sockets keep the short path.
+        runtime = self.sa.agent_temp(self.project, "claude", create=False)
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(runtime / "run"))
+        for folder in (temp, runtime):
+            self.assertIn(str(folder), policy["filesystem"]["allowRead"])
+            self.assertIn(str(folder), policy["filesystem"]["allowWrite"])
+            self.assertIn(str(folder / ".launcher-anchor"), policy["filesystem"]["denyWrite"])
+        self.assertNotIn("SRT_AGENT_STORAGE_PATH", json.dumps([policy, env]))
+        # Each agent gets its own, also from a project file, and messaging works.
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}}))
+        self.write_project({"setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}})
+        self.assertEqual(self.launch()[5], agent_root / "tmp")
+        self.assertEqual(self.messaging_scope_for(
+            ["run", "--show", "--cross-session-messaging", "project", "claude"]), "project")
+
+    def test_a_project_can_go_back_to_the_default_temp_folder(self):
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}}))
+        self.write_project({"setEnv": {"TMPDIR": "/private/tmp"}})
+        result = self.launch()
+        env, temp = result[3], result[5]
+        self.assertEqual(temp, self.sa.agent_temp(self.project, "claude", create=False))
+        for name in ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"):
+            self.assertEqual(env[name], str(temp), name)
+        rules = json.loads(Path(result[2]).read_text())["filesystem"]
+        self.assertNotIn("/private/tmp", rules["allowWrite"] + rules["allowRead"])
+        self.assertFalse((result[12] / "tmp").exists())
+
+    def test_anchors_keep_the_temp_folders_from_the_nightly_cleanup(self):
+        for _ in range(2):  # a second launch finds them there
+            result = self.launch()
+        denied = json.loads(Path(result[2]).read_text())["filesystem"]["denyWrite"]
+        for folder in (result[5], result[5] / "run"):
+            anchor = folder / ".launcher-anchor"
+            self.assertTrue(anchor.is_symlink())  # neither a file nor an empty folder
+            # A target nobody can create, so srt protects the link itself.
+            self.assertTrue(os.readlink(anchor).startswith("/var/empty/"))
+            self.assertIn(str(anchor), denied)
+
+    def test_the_storage_placeholder_names_only_the_temp_folder(self):
+        for name, value in (("TMPDIR", "${SRT_AGENT_STORAGE_PATH}"), ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/home"),
+                            ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/tmp/../home"),
+                            ("TMPDIR", "${SRT_AGENT_STORAGE_PATH}/../codex/tmp"), ("TMPDIR", "/tmp"),
+                            ("TMPDIR", "/private/tmp/x"),
+                            ("OTHER", "${SRT_AGENT_STORAGE_PATH}/tmp")):
+            with self.subTest(name=name, value=value):
+                self.write_project({"setEnv": {name: value}})
+                with self.assertRaisesRegex(RuntimeError, "may only be set to|unknown"):
+                    self.show()
+
+    def test_a_planted_temp_folder_is_refused(self):
+        # Anyone can create names in /tmp.
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (self.base / "sa-tmp").symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "Refusing a symlink"):
+            self.launch()
+        (self.base / "sa-tmp").unlink()
+        (self.base / "sa-tmp").mkdir()
+        temp = self.sa.agent_temp(self.project, "claude", create=False)
+        temp.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, "Refusing a symlink"):
+            self.launch()
+        temp.unlink()
+        uid = os.getuid()
+        with mock.patch.object(os, "getuid", lambda: uid + 1), self.assertRaisesRegex(RuntimeError, "not owned by you"):
+            self.sa.agent_temp(self.project, "claude")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_grants_over_the_temp_folders_are_refused(self):
+        self.sa.temp_base = self.real_temp_base
+        own = "srt-agent-" + str(os.getuid())
+        for grant in ("/tmp", "/private/tmp", "/tmp/" + own, "/private/tmp/" + own + "/0123456789abcdef-codex"):
+            with self.subTest(grant=grant):
+                (self.config / "config.jsonc").write_text(json.dumps(
+                    {"network": {}, "filesystem": {"allowRead": [grant]}}))
+                with self.assertRaisesRegex(RuntimeError, "overlaps agent storage or temp folders"):
+                    self.show()
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "filesystem": {"allowRead": ["/private/tmp/mine"]}}))
+        self.show()
 
     def test_unsafe_turns_on_project_messaging_for_claude(self):
         self.assertEqual(self.messaging_scope_for(["run", "--show", "claude"]), "off")
@@ -212,6 +326,7 @@ class LauncherTest(unittest.TestCase):
         environment = json.loads(out.getvalue())["environment"]
         self.assertNotIn("${SRT_AGENT_PROJECT_CACHE_PATH}", environment["TMPDIR"])
         self.assertEqual(environment["TMP"], environment["TMPDIR"])
+        self.assertNotEqual(environment["CLAUDE_CODE_TMPDIR"], environment["TMPDIR"])  # the cache is shared
         self.assertEqual(environment["MINE_HOME"], str(self.home / "x"))
 
     def shown_environment(self):
@@ -452,8 +567,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_tmp_alias_kinds_never_collide(self):
         alias = lambda kind, name: self.sa.short_tmp(self.project, kind, name, None, create=False)
-        self.assertNotEqual(alias("agent", "claude-srt"), alias("host", "claude"))
-        self.assertNotEqual(alias("agent", "claude-msg"), alias("messaging", "claude"))
+        self.assertNotEqual(alias("host", "claude"), alias("messaging", "claude"))
 
     def test_untrusted_developer_dir_stays_out_of_the_host_env(self):
         fake = self.base / "toolchain"

@@ -154,10 +154,11 @@ The launcher then adds its own blocks — reads of `/` and your home, writes to 
 ~/.local/share/srt-agent/projects/<name>-<id>/     project storage
   project.json                 identity record
   agents/<agent>/home/         that agent's HOME
-  agents/<agent>/tmp/          that agent's TMPDIR
+  agents/<agent>/tmp/          only with TMPDIR set to ${SRT_AGENT_STORAGE_PATH}/tmp
   shared/home/                 used instead with agentHome "shared"
   srt-tmp/<agent>/             srt's own temp (agents: no access)
 
+/private/tmp/srt-agent-<uid>/<id>-<agent>/         that agent's TMPDIR, cleared by macOS
 ~/Library/Caches/srt-agent/<name>-<id>/            project cache (${SRT_AGENT_PROJECT_CACHE_PATH})
 ~/.local/state/srt-agent/approvals/                approval records
 ~/.local/state/srt-agent/locks/                    one lock per project while approving or changing its file
@@ -630,7 +631,7 @@ The file must be strict JSON (no comments) with srt's lists and switches only; a
 
 The environment is deny-by-default. Only terminal and locale variables, each agent's own documented settings (Claude: `ANTHROPIC_*`, `CLAUDE_CODE_*`; Codex: `OPENAI_*`; dsh: `DEEPSEEK_API_KEY`, `DSH_*`; pi: `PI_*`; agy: `AGY_*`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`) and names listed in `passEnv` reach the sandbox. Cloud, GitHub and SSH-agent credentials are not inherited unless listed. `srt` runs outside the sandbox, and of your variables it gets only the terminal and locale ones as real environment variables. Agent settings and `passEnv` values travel inside a single variable, `SRT_AGENT_CHILD_ENV`, and only the launcher's wrapper inside the sandbox turns them back into variables. So host-side tools never run with them (a passed `NODE_OPTIONS`, for example, doesn't affect `srt`'s own Node). They do still pass through `srt` and its host-side children as that one variable, so you're trusting the installed `srt` with your provider keys, as you would with any launcher.
 
-`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `${SRT_AGENT_PROJECT_CACHE_PATH}`.
+`setEnv` sets variables; precedence is global, then project, then the agent's. Launcher-managed names (`PATH`, `HOME`, `XDG_*`, proxies, `DYLD_*`, `LD_*`, …) cannot be set, except `TMPDIR`, which may point into `${SRT_AGENT_PROJECT_CACHE_PATH}` or be exactly `${SRT_AGENT_STORAGE_PATH}/tmp` or `/private/tmp` (see [Temp folders](#agents-homes-and-storage)).
 
 `${SRT_AGENT_PROJECT_CACHE_PATH}` names the project's own cache folder, `~/Library/Caches/srt-agent/<project>-<id>`, writable only for this project. It is outside the project, where srt's built-in blocks on `.vscode`, `.idea` and Git hooks do not apply, so crates and packages that ship such files unpack:
 
@@ -674,6 +675,28 @@ A custom agent requires `binary`; `homeEnv` paths are relative to its private ho
 **agy notes.** Homebrew's `agy` is a wrapper that runs the real binary from `Caskroom/antigravity-cli`, so grant that folder as above. srt-agent sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the install is read-only to the agent). agy keeps its sign-in token in the macOS Keychain, which `HOME` does not isolate, so a sign-in can be shared with agy outside the sandbox. Gemini Enterprise and pay-as-you-go accounts also need their hosts (`businessaicode.googleapis.com`, `aiplatform.googleapis.com` and the regional `*.rep.googleapis.com` ones) under `agents.agy.network.allowedDomains`. To use a Gemini API key instead of a Google sign-in, exporting `GEMINI_API_KEY` is not enough: agy also needs `"modelProvider": "gemini"`, and it reads that from the *agent home's* `.gemini/antigravity-cli/settings.json`, not yours. Set it once inside agy (`/settings`), seed it from the template (`home/agy/.seed/.gemini/antigravity-cli/settings.json`), or pass it per launch: `srt-agent run agy -- --settings '{"modelProvider": "gemini"}'`. An existing custom `agents.agy` entry keeps working. If its `binary` is another program, it stays exactly that custom agent and gets none of the built-in's defaults (variables, Google hosts, `--unsafe` flag). If it names `agy`, the built-in defaults are added, and its own `homeEnv`, `mcp` and `lsp` still apply, because the built-in defines none of them. agy reads MCP servers only from its own `mcp_config.json` files, so managed `mcpServers` are skipped for it.
 
 **Homes.** Each agent runs with `HOME` set to its own folder in the project's storage, so its logins, settings, history and caches stay apart from yours, from other agents and from other projects. Agents therefore sign in once per project. `"agentHome": "shared"` gives a project's agents one shared home — mutual trust: each can read the other's credentials and change its configuration. Temp folders stay per agent either way, and switching modes never merges state.
+
+**Temp folders.** Each agent's `TMPDIR` is `/private/tmp/srt-agent-<uid>/<id>-<agent>`, a folder only you can open, shared by that agent's sessions in the project. macOS clears it: everything at a restart, and every night files that nothing has read or changed for 3 days, **also while a session runs**. The folder itself and its `run/` stay: a link named `.launcher-anchor`, which agents cannot delete, keeps the cleanup from removing them as empty. A read or write grant that covers these folders, such as all of `/tmp`, is refused, because it would open other agents' and projects' temp files.
+
+To keep temp files until you delete them, as earlier versions did, set `TMPDIR` in the global config, a group, the project file or an agent's entry:
+
+```jsonc
+"setEnv": {"TMPDIR": "${SRT_AGENT_STORAGE_PATH}/tmp"}
+```
+
+`${SRT_AGENT_STORAGE_PATH}` is the running agent's own folder, `agents/<agent>/` in the project's storage, so one line gives every agent a private folder. It works only in this exact value. `TMP`, `TEMP`, `CLAUDE_CODE_TMPDIR` (Claude's scratchpad and background task output) and srt-agent's own pipes move there too. `XDG_RUNTIME_DIR` and Claude's messaging sockets stay in `/private/tmp`: macOS allows 103 bytes for a socket path, and the storage path alone often takes most of that. For the same reason, a program that puts a socket directly in `TMPDIR` may fail with this setting ("path too long").
+
+To use that for most projects but let macOS clear the ones that fill up the disk, set it in the global config and the default again in those projects' `.srt-agent.jsonc`:
+
+```jsonc
+"setEnv": {"TMPDIR": "/private/tmp"}
+```
+
+This stands for the agent's own folder in `/private/tmp`, described above, not for `/private/tmp` itself. An agent's entry (`agents.<name>.setEnv`) wins over the project file, so set the storage path globally, not per agent.
+
+`TMPDIR` may also point into the project cache (`${SRT_AGENT_PROJECT_CACHE_PATH}/tmp`), which all agents of the project share; Claude's own files then stay in `/private/tmp`. Any other location is refused.
+
+Temp files left in the storage by earlier versions are not moved or deleted. Without this setting they are unused: once every session started by an older version has ended, remove them with `rm -rf ~/.local/share/srt-agent/projects/*/agents/*/tmp`.
 
 **Storage** lives under `~/.local/share/srt-agent/projects/<name>-<id>/`, where `<id>` is derived from the project's resolved path: renaming or moving a project starts fresh. An agent may write only its own `home` and `tmp`. Delete a retired project's storage and cache folders yourself.
 
@@ -826,7 +849,10 @@ log stream --style compact --predicate 'sender == "Sandbox"'
 | `xcode-select: unable to read data link at '/var/select/developer_dir'` | `DEVELOPER_DIR` not set | set it in the global `setEnv` |
 | `couldn't create cache file … xcrun_db` | xcrun stub cache under `/var/folders` | harmless; use `$CC` etc. from `lang/c` to avoid it |
 | Node agent: `Connection error … EPERM` | Node connecting directly instead of through srt's proxy | `"NODE_USE_ENV_PROXY": "1"` in the agent's `setEnv` (recent Node); allow the provider's domain |
-| `/tmp/…: Operation not permitted` | `/tmp` is not writable | use `$TMPDIR` |
+| `/tmp/…: Operation not permitted` | only the agent's own folder in `/tmp` is writable | use `$TMPDIR` |
+| Temp files disappear | macOS clears `/tmp`: at a restart, and files unused for 3 days | keep them in the project, or set `TMPDIR` to `${SRT_AGENT_STORAGE_PATH}/tmp` |
+| `AF_UNIX path too long` in `TMPDIR` | `TMPDIR` is set to the storage or cache, whose paths are long | unset it, or put the socket in `$XDG_RUNTIME_DIR` |
+| `grant overlaps agent storage or temp folders` | a grant covers srt-agent's storage, caches or temp folders, e.g. all of `/tmp` | grant the subfolder you need |
 | `Unknown group X` | the group file is missing or misnamed | create `groups/X.jsonc`; names may have one namespace folder |
 | `denyRead … has no effect: allowRead … covers it` | the block sits inside a grant | remove it, or narrow the grant |
 | `denyWrite … covers the agent's own folder` | a write block covers the agent home or temp | narrow the block |

@@ -273,9 +273,12 @@ cache folder, ~/Library/Caches/srt-agent/<project>-<id>, created 0700 and writab
 this project. It lies outside the project, where srt's built-in blocks on
 .vscode/.idea/.git hooks do not apply, so crates that ship them unpack:
     "setEnv": {"RUSTUP_HOME": "~/.rustup", "CARGO_HOME": "${SRT_AGENT_PROJECT_CACHE_PATH}/cargo", "TMPDIR": "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"}
-TMPDIR may be redirected, but only into ${SRT_AGENT_PROJECT_CACHE_PATH}: tests that create Git
-repositories or rc files in temp folders need it. Delete that folder
-yourself when you retire a project.
+TMPDIR may be redirected, but only into ${SRT_AGENT_PROJECT_CACHE_PATH}
+(shared by the project's agents), or to exactly
+"${SRT_AGENT_STORAGE_PATH}/tmp": agents/<agent>/tmp in the project's storage,
+private to each agent. Nothing clears either one: delete them yourself when
+you retire a project. "/private/tmp" selects the default again, e.g. in a
+project when the global config sets another.
 Without it, CARGO_HOME stays in the private HOME, so each project has its own crate
 cache, and ~/.cargo (with credentials.toml) stays hidden.
 network.allowedDomains and filesystem.allowRead (absolute or ~/ paths)
@@ -442,16 +445,17 @@ Agent storage lives outside the project, one folder per project:
         project.json             Identity record (launcher-owned)
         agents/<agent>/home/     That agent's HOME: its credentials, config,
                                  CLAUDE_CONFIG_DIR/CODEX_HOME/XDG_* dirs
-        agents/<agent>/tmp/      That agent's temporary files
         srt-tmp/<agent>/         srt's own host-side temp (agents: no access)
+Each agent's temporary files are in /private/tmp/srt-agent-<uid>/<id>-<agent>/,
+which macOS clears: see below.
 The identity record is a consistency check against reusing another
 project's folder, not proof that the folder's contents are trustworthy.
 <id> is 96 bits of SHA-256 of the resolved project path; renaming or moving
 a project starts its agents fresh. Each agent may read and write only its
 own home and tmp: not its agents/<agent> folder itself, not the identity
 record, not other agents' folders, not other projects. Read grants cannot
-be denied back once allowed, so any grant overlapping the storage or cache
-roots is refused (except whole-home access with --allow-home, which
+be denied back once allowed, so any grant overlapping the storage, cache or
+agent temp roots (so also all of /tmp) is refused (except whole-home access with --allow-home, which
 exposes every agent's storage and weakens cross-agent and cross-project
 confidentiality). Delete a
 retired project's folders yourself (storage and ~/Library/Caches/srt-agent).
@@ -506,12 +510,16 @@ HOME, PATH and other agent variables are applied only inside the sandbox,
 so nothing the agent writes into its storage is ever executed by srt.
 Host-side steps inside agent-writable folders (wrapper install, Claude's
 sessions link) use no-follow descriptor walks, so planted symlinks are refused.
-Agent temp variables use the real agent tmp path, without a symlink.
-A short, project-and-agent-specific /tmp symlink points INTO it for
-XDG_RUNTIME_DIR; srt itself gets a separate alias to its own launcher-owned
-temp folder, so the unsandboxed srt never uses a folder an agent could have
-seeded. Both avoid macOS socket path limits; a stale alias of your own is
-retargeted. No automatic cleanup.
+Agent temp variables and XDG_RUNTIME_DIR use /private/tmp/srt-agent-<uid>/..., a
+real folder only you can open, shared by that agent's sessions in the
+project. macOS empties /tmp at a restart, and every night deletes files there
+not read or changed for 3 days, also while a session runs. For files that
+must last, set TMPDIR to ${SRT_AGENT_STORAGE_PATH}/tmp (setEnv): TMP, TEMP,
+CLAUDE_CODE_TMPDIR and srt-agent's own pipes move there too, XDG_RUNTIME_DIR
+and messaging sockets do not, as sockets need short paths. srt itself gets a /tmp
+alias to its own launcher-owned temp folder, so the unsandboxed srt never
+uses a folder an agent could have seeded. Both avoid macOS socket path
+limits; a stale alias of your own is retargeted.
 
 Uses /usr/bin/python3 in isolated mode (3.9+) to avoid PATH or project Python
 module shadowing. Requires macOS, srt, and installed agent binaries.
@@ -1238,7 +1246,8 @@ denied("replacing this agent's home folder", lambda: os.rename(home, moved_home)
 # Existence comes from the launcher (host side): inside the sandbox a
 # denied lookup and a missing folder can look alike.
 for label, folder in (("other projects' agent storage", storage_info["storage_base"]),
-                      ("other projects' caches", storage_info["cache_base"])):
+                      ("other projects' caches", storage_info["cache_base"]),
+                      ("other agents' temp folders", storage_info["temp_base"])):
     if folder:
         denied("listing " + label, lambda folder=folder: os.listdir(folder))
     else:
@@ -3112,10 +3121,21 @@ TOOLS_PYTHON = "toolpy"
 # writes still follow the policy, so pointing one at a host folder needs a
 # matching allowRead and never grants writes outside the project.
 OVERRIDABLE_ENV = {"RUSTUP_HOME", "CARGO_HOME", "TMPDIR"}
-# Overridable only into this project's ${SRT_AGENT_PROJECT_CACHE_PATH} folder: tests that create
-# Git repositories or shell rc files in temp folders hit srt's built-in
-# blocks inside the project, but not in the cache outside it.
+# Overridable only into this project's ${SRT_AGENT_PROJECT_CACHE_PATH} folder, or to
+# one of AGENT_TMPDIRS: see check_tmpdir.
 CACHE_ONLY_ENV = {"TMPDIR"}
+# The one value ${SRT_AGENT_STORAGE_PATH} (the running agent's own folder in
+# the project's storage) may appear in: its home is in the same folder.
+STORAGE_TMPDIR = "${SRT_AGENT_STORAGE_PATH}/tmp"
+# Both stand for the running agent's own folder: in the storage, or (the
+# default, so a project can undo a global setting) agent_temp() in /private/tmp.
+AGENT_TMPDIRS = (STORAGE_TMPDIR, "/private/tmp")
+
+
+def check_tmpdir(value, where):
+    if value not in AGENT_TMPDIRS and (not starts_with_cache(value) or value.count(CACHE_PLACEHOLDER) != 1):
+        fail(where + ' may only be set to "' + '", "'.join(AGENT_TMPDIRS) + '" or a ' + CACHE_PLACEHOLDER + ' folder, e.g. "'
+             + CACHE_PLACEHOLDER + '/tmp"')
 
 
 def install_tools_wrapper(home, tools):
@@ -4001,8 +4021,8 @@ def start_notify_relay(command, temp, agent, project, control=None):
     name = "srt-agent-notify-" + os.urandom(8).hex()
     try:
         # mkfifo has no dir_fd form in Apple's Python, so create it by path:
-        # temp is agents/<agent>/tmp, which agents can write inside but
-        # cannot replace (its parent is launcher-owned). Check it is still
+        # temp is a folder agents can write inside but cannot
+        # replace (see temp_anchors in prepare). Check it is still
         # the folder opened above, then open the FIFO no-follow and verify.
         if not os.path.samestat(os.stat(temp, follow_symlinks=False), os.fstat(fd)):
             fail("Agent temp folder changed while preparing notifications")
@@ -4370,8 +4390,9 @@ def validate_set_env(values, label):
         if not ENV_NAME.match(name) or not isinstance(value, str) or "\0" in value:
             fail(label + " must map variable names to strings")
         if name in CACHE_ONLY_ENV:
-            if not starts_with_cache(value) or value.count(CACHE_PLACEHOLDER) != 1:
-                fail(label + "." + name + ' may only be set to a ${SRT_AGENT_PROJECT_CACHE_PATH} folder, e.g. "${SRT_AGENT_PROJECT_CACHE_PATH}/tmp"')
+            check_tmpdir(value, label + "." + name)
+            if value in AGENT_TMPDIRS:
+                continue
         elif not env_allowed(name):
             fail(label + " cannot set launcher-managed variable " + name)
         check_cache_references(value, label + "." + name)
@@ -6029,6 +6050,9 @@ def check_cache_references(value, where):
 def expand_env_value(value, project=None):
     # A leading ~/ (your account home) and every ${SRT_AGENT_PROJECT_CACHE_PATH} (this project's
     # cache folder) expand; anything else is passed through as written.
+    # STORAGE_TMPDIR differs per agent: prepare() resolves it.
+    if value == STORAGE_TMPDIR:
+        return value
     if value.startswith("~/"):
         value = str(account_home() / value[2:])
     check_cache_references(value, "setEnv")
@@ -7965,7 +7989,23 @@ def write_policy(directory, agent, data):
 # Kinds of /tmp alias. The kind letter comes before the free-form name, so
 # no agent name can spell another kind's alias (an agent called "claude-srt"
 # once took over the host alias of "claude").
-TMP_ALIAS_KINDS = {"agent": "a", "host": "h", "messaging": "m"}
+TMP_ALIAS_KINDS = {"host": "h", "messaging": "m"}
+
+
+def temp_base():
+    # Every agent's temp folder of every project: in /tmp, so macOS clears
+    # it (at a restart, and files unused for 3 days every night). Spelled
+    # /private/tmp, not resolved: the sandbox may deny the /tmp symlink
+    # itself. With the uid, because all accounts of this Mac share /tmp, and
+    # directly in it: the owner of a common folder could replace the others'.
+    return Path("/private/tmp") / ("srt-agent-" + str(os.getuid()))
+
+
+def agent_temp(project, agent, create=True):
+    # Short, for Unix sockets below it. Anyone can create names in /tmp:
+    # private_dir refuses a link, or a folder that is not yours.
+    base, name = temp_base(), project_key(project)[:16] + "-" + agent
+    return private_dir(base.parent, Path(base.name) / name) if create else base / name
 
 
 def short_tmp(root, kind, name, target, create=True):
@@ -7985,6 +8025,23 @@ def short_tmp(root, kind, name, target, create=True):
             os.symlink(str(target), str(staged))
             os.replace(staged, link)
     return link
+
+
+# Never deleted or replaced by the agent: see temp_anchors in prepare().
+TEMP_ANCHOR = ".launcher-anchor"
+
+
+def anchor_temp(folder):
+    # macOS's nightly cleanup of /tmp deletes old files and empty folders,
+    # also of running sessions. It leaves links alone, so one keeps folder in
+    # place. Its target never exists: srt then protects the link itself.
+    fd = open_private_dir(folder.parent, folder.name)
+    try:
+        os.symlink("/var/empty/srt-agent-keeps-this-folder", TEMP_ANCHOR, dir_fd=fd)
+    except FileExistsError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def prepare(agent, project, settings, allow_local_binding=False, require_project_approval=True, allow_home=False,
@@ -8092,13 +8149,23 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
                           for rel, entry in template.items() if entry["kind"] != "seed"]
     template_reads = [entry["target"] for entry in template.values() if entry["kind"] == "link"]
     profile["template"] = sorted(applied)
-    temp = ensure(agent_root, "tmp")
-    ensure(temp, "run")
+    # Global setEnv, then the project's, then the agent's own; run --unsafe
+    # adds the agent's unsafeEnv last, with the same checks and ${SRT_AGENT_PROJECT_CACHE_PATH}.
+    merged_set_env = {**options.get("setEnv", {}), **grants.get("launcher", {}).get("setEnv", {}), **profile["setEnv"],
+                      **(profile.get("unsafeEnv", {}) if unsafe else {})}
+    # temp: TMPDIR. runtime/run: sockets, always in /private/tmp, because a
+    # socket path in the storage is too long for macOS.
+    runtime = agent_temp(project, agent, create=not dry_run)
+    ensure(runtime, "run")
+    if not dry_run:
+        anchor_temp(runtime)
+        anchor_temp(runtime / "run")
+    temp = ensure(agent_root, "tmp") if merged_set_env.get("TMPDIR") == STORAGE_TMPDIR else runtime
     policy_dir = ensure(approval_directory(create=not dry_run).parent, "policies/" + project_key(project))
-    # Agents get home and tmp, not agents/<name> itself: they cannot replace
-    # either entry with a symlink, so the launcher's own walks from them stay
-    # anchored.
-    agent_paths = list(dict.fromkeys(p for d in (home, temp) for p in (d, d.resolve())))
+    # Agents get their home and temp folders, not the folders these are in:
+    # they cannot replace an entry with a symlink (for temp folders, see
+    # temp_anchors), so the launcher's own walks from them stay anchored.
+    agent_paths = list(dict.fromkeys(p for d in (home, temp, runtime) for p in (d, d.resolve())))
     existing_agents = (storage / "agents").iterdir() if (storage / "agents").is_dir() else ()
     sibling_agents = sorted((set(AGENTS) | set(options["agents"]) | {
         entry.name for entry in existing_agents if entry.is_dir() and not entry.is_symlink()
@@ -8111,32 +8178,23 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     # its own short alias for host-side Unix sockets. Never the agent's tmp.
     host_temp = ensure(storage, Path("srt-tmp") / agent)
     host_temp_link = short_tmp(project, "host", agent, host_temp, create=not dry_run)
-    temp_link = short_tmp(project, "agent", agent, temp, create=not dry_run)
-    # macOS spells /tmp as /private/tmp. Keep the final symlink component:
-    # resolve() on the whole link would return its project-local target and
-    # lose the short alias spelling that Seatbelt also needs to permit.
-    canonical_temp_link = temp_link.parent.resolve() / temp_link.name
-    temp_paths = list(dict.fromkeys(str(p) for p in (temp, temp_link, canonical_temp_link)))
+    # A write block on a name inside a folder makes srt also refuse moving,
+    # deleting or creating the folders above it, that folder included.
+    temp_anchors = [folder / TEMP_ANCHOR for folder in dict.fromkeys((temp, runtime, runtime / "run"))]
     messaging_paths = []
     messaging_filesystem_paths = []
     messaging = {"enabled": scope != "off", "scope": scope, "directory": None, "registry": None}
     if scope == "project":
-        messaging_directory = ensure(temp, "run/cc-socks")
-        messaging_paths = list(dict.fromkeys(str(p) for p in (
-            messaging_directory,
-            temp_link / "run/cc-socks",
-            canonical_temp_link / "run/cc-socks",
-        )))
-        # The /private/tmp spelling: the sandbox may deny the /tmp symlink
-        # itself, and then nothing spelled through /tmp can be examined.
-        messaging["directory"] = str(canonical_temp_link / "run/cc-socks")
+        messaging_directory = ensure(runtime, "run/cc-socks")
+        messaging_paths = [str(messaging_directory)]
+        messaging["directory"] = str(messaging_directory)
         messaging["registry"] = str(home / ".claude/sessions")
     elif scope == "global":
         global_root = global_messaging_root(create=not dry_run)
         registry = ensure(global_root, "sessions")
         sockets = ensure(global_root, "sockets")
         global_link = short_tmp(account_home(), "messaging", "claude", global_root, create=not dry_run)
-        canonical_link = global_link.parent.resolve() / global_link.name
+        canonical_link = Path("/private/tmp") / global_link.name  # as in temp_base
         messaging_paths = list(dict.fromkeys(str(p) for p in (sockets, global_link / "sockets", canonical_link / "sockets")))
         messaging_filesystem_paths = [str(registry)] + messaging_paths
         messaging["directory"] = str(canonical_link / "sockets")
@@ -8199,7 +8257,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         launch_paths = list(dict.fromkeys(str(p) for p in ((launch_dir,) if dry_run else (launch_dir,
                                                                                             launch_dir.resolve()))))
     profile["launch_dir"] = launch_dir
-    read_paths = [str(p) for p in agent_paths] + temp_paths + messaging_filesystem_paths + launch_paths
+    read_paths = [str(p) for p in agent_paths] + messaging_filesystem_paths + launch_paths
     read_paths += [executable, str(Path(executable).resolve())]
     read_paths += template_reads  # files the template links to, read-only
     tools = base_policy.get("tools")
@@ -8243,10 +8301,6 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
             extra_path.append(str(directory))
     cache_paths = []
     cache = None
-    # Global setEnv, then the project's, then the agent's own; run --unsafe
-    # adds the agent's unsafeEnv last, with the same checks and ${SRT_AGENT_PROJECT_CACHE_PATH}.
-    merged_set_env = {**options.get("setEnv", {}), **project_launcher.get("setEnv", {}), **profile["setEnv"],
-                      **(profile.get("unsafeEnv", {}) if unsafe else {})}
     if any(uses_cache(value) for value in merged_set_env.values()):
         caches = account_home() / "Library/Caches"
         if not dry_run:
@@ -8278,6 +8332,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         # (writes are allow-listed anyway; this keeps them denied even if a
         # broader grant ever appears).
         storage / "project.json", *sibling_paths, storage / "srt-tmp",
+        *temp_anchors, *[agent_temp(project, name, create=False) for name in sibling_agents],
         *group_protections(project, settings_name),
         template_directory(project, settings_name), template_directory(project, settings_name).resolve(),
         *template_protected, *[Path(t) for t in template_reads],
@@ -8311,13 +8366,13 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     additions = {
         "denyRead": ["/", literal(account_home())] + [literal(p) for p in mandatory_denials()] + grants["denyRead"],
         "allowRead": [literal(p) for p in read_paths] + grants["allowRead"],
-        "allowWrite": [literal(p) for p in agent_paths + temp_paths + messaging_filesystem_paths + cache_paths]
+        "allowWrite": [literal(p) for p in agent_paths + messaging_filesystem_paths + cache_paths]
                       + grants["allowWrite"],
         "denyWrite": [literal(p) for p in protected_paths] + grants["denyWrite"],
     }
     # denyWrite beats allowWrite in srt: refuse to launch if a block covers
     # the agent's own home or temp, instead of failing later with EPERM.
-    for needed in agent_paths + [Path(p) for p in temp_paths]:
+    for needed in agent_paths:
         for blocked in additions["denyWrite"] + base_policy["filesystem"].get("denyWrite", []):
             text = blocked["path"] if isinstance(blocked, dict) else blocked
             if not (isinstance(blocked, str) and glob.has_magic(text)) and (
@@ -8331,8 +8386,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     # sibling agents and other projects stay unreadable only if no grant
     # covers the storage roots. Refuse any grant that overlaps them, other
     # than the launcher's own per-agent and per-project entries.
-    own = {str(p) for p in agent_paths + cache_paths} | set(temp_paths) | set(messaging_filesystem_paths) | set(launch_paths)
-    roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base()) for p in (base_dir, base_dir.resolve())))
+    own = {str(p) for p in agent_paths + cache_paths} | set(messaging_filesystem_paths) | set(launch_paths)
+    roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base(), temp_base(),
+                                                  Path("/tmp") / temp_base().name) for p in (base_dir, base_dir.resolve())))
     for name in ("allowRead", "allowWrite"):
         for entry in policy["filesystem"][name]:
             text = entry["path"] if isinstance(entry, dict) else entry
@@ -8352,7 +8408,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
                 continue  # --allow-home: documented to expose all agent storage
             for root in roots:
                 if candidate == root or candidate.is_relative_to(root) or root.is_relative_to(candidate):
-                    fail(name + " grant overlaps agent storage (other agents or projects would become reachable): "
+                    fail(name + " grant overlaps agent storage or temp folders (other agents or projects would become "
+                         "reachable): "
                          + text)
     refuse_ineffective_read_blocks(policy["filesystem"]["allowRead"],
                                    list(base_policy["filesystem"].get("denyRead", [])) + list(grants["denyRead"]))
@@ -8364,8 +8421,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"),
-        # Through /private/tmp: the sandbox may deny the /tmp symlink itself.
-        "XDG_RUNTIME_DIR": str(canonical_temp_link / "run"),
+        "XDG_RUNTIME_DIR": str(runtime / "run"),
         "PYTHONPYCACHEPREFIX": str(home / ".cache/python"),
         "PYTHONUSERBASE": str(home / ".local"),
         "NPM_CONFIG_CACHE": str(home / ".npm"),
@@ -8388,8 +8444,9 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
         if name in child_env and name not in OVERRIDABLE_ENV:
             fail("setEnv cannot override launcher-managed " + name)
         if name in CACHE_ONLY_ENV:
-            if not starts_with_cache(value) or value.count(CACHE_PLACEHOLDER) != 1:
-                fail(name + " may only be set to a ${SRT_AGENT_PROJECT_CACHE_PATH} folder, e.g. \"${SRT_AGENT_PROJECT_CACHE_PATH}/tmp\"")
+            check_tmpdir(value, name)
+            if value in AGENT_TMPDIRS:
+                continue  # temp, set above, with the variables that follow it
             rest = value[len(CACHE_PLACEHOLDER):].lstrip("/")
             expand_env_value(value, project)  # rejects ".." before any mkdir
             # Must exist before tools use it; O_NOFOLLOW walk, so a symlink
@@ -8398,7 +8455,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
                 ensure(cache, rest)
         child_env[name] = expand_env_value(value, project)
         if name == "TMPDIR":
-            # Keep the aliases consistent for tools that read TMP/TEMP.
+            # Keep the aliases consistent for tools that read TMP/TEMP. Not
+            # CLAUDE_CODE_TMPDIR: the project's other agents share the cache.
             child_env["TMP"] = child_env["TEMP"] = child_env[name]
     patterns = BASE_PASS_ENV + profile["passEnv"] + options["passEnv"]
     passed = passthrough_env(patterns, child_env)
@@ -8913,6 +8971,7 @@ def main(argv=None):
                                       if not Path(child_env["HOME"]).is_relative_to(agent_root.parent.parent / "shared") else "",
                        "storage_base": str(storage_base()),
                        "cache_base": str(cache_base()) if cache_base().is_dir() else "",
+                       "temp_base": str(temp_base()),
                        "siblings": [{"path": str(agent_root.parent / name), "exists": (agent_root.parent / name).is_dir()}
                                     for name in sorted(set(AGENTS) | {e.name for e in agent_root.parent.iterdir()})
                                     if name != agent_root.name],

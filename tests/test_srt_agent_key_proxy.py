@@ -668,6 +668,7 @@ class LaunchTest(unittest.TestCase):
         self.sa = load_launcher()
         self.sa.account_home = lambda: self.home
         self.sa.find_binary = lambda binary, agent, project: str(bindir / binary)
+        self.sa.temp_base = lambda: self.base / "sa-tmp"
         real_short_tmp = self.sa.short_tmp
         self.sa.short_tmp = lambda root, kind, name, target, create=True: real_short_tmp(
             root, kind, name, target, create=False)
