@@ -1258,6 +1258,106 @@ log("DONE")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class LocalBindingTest(unittest.TestCase):
+    """E5: what allowLocalBinding and allowLocalPorts each allow. A record
+    for the plan (7.1, 7.2 weak mode, E29), printed as a table; it asserts
+    only what is already established (the baseline denies everything, a
+    listed port connects and an unlisted one does not)."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    PROBE = r'''
+import os, socket, sys
+def log(text):
+    os.write(1, (text + "\n").encode())
+def attempt(name, action):
+    try:
+        action()
+        log(name + "=ALLOWED")
+    except OSError as error:
+        log(name + "=DENIED " + type(error).__name__)
+def connect(port):
+    return lambda: socket.create_connection(("127.0.0.1", port), 5).close()
+def bind(address, family=socket.AF_INET):
+    return lambda: socket.create_server(address, family=family).close()
+unrelated, listed, unused, interface = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+attempt("CONNECT_UNRELATED", connect(unrelated))
+attempt("CONNECT_LISTED", connect(listed))
+attempt("BIND_LOOPBACK", bind(("127.0.0.1", 0)))
+attempt("BIND_LOOPBACK_IPV6", bind(("::1", 0), socket.AF_INET6))
+attempt("BIND_WILDCARD", bind(("", 0)))
+if interface != "-":
+    attempt("BIND_INTERFACE", bind((interface, 0)))
+attempt("BIND_LISTED_UNUSED", bind(("127.0.0.1", unused)))
+attempt("BIND_LISTED_UNUSED_WILDCARD", bind(("", unused)))
+attempt("BIND_LISTED_IN_USE", bind(("127.0.0.1", listed)))
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+
+    @staticmethod
+    def interface_address():
+        # This Mac's outgoing IPv4 address (a UDP connect sends nothing), or
+        # None offline.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(("192.0.2.1", 9))
+            except OSError:
+                return None
+            address = probe.getsockname()[0]
+        return None if address.startswith("127.") or address == "0.0.0.0" else address
+
+    def results(self, network, ports):
+        self.write_project({"network": network} if network else {})
+        script = self.project / "e5_probe.py"
+        script.write_text(self.PROBE)
+        captured = self.captured_launch("exec /usr/bin/python3 -I '" + str(script) + "' "
+                                        + " ".join(str(p) for p in ports))
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        found = dict(re.findall(r"^(\w+)=(ALLOWED|DENIED)", result.stdout, re.M))
+        self.assertIn("BIND_LISTED_IN_USE", found, result.stdout + result.stderr)
+        return found
+
+    def test_e5_what_local_binding_and_local_ports_allow(self):
+        unrelated = socket.create_server(("127.0.0.1", 0))
+        listed = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(unrelated.close)
+        self.addCleanup(listed.close)
+        with socket.socket() as reserve:  # a free port, released for the sandbox to try
+            reserve.bind(("127.0.0.1", 0))
+            unused = reserve.getsockname()[1]
+        interface = self.interface_address()
+        ports = [unrelated.getsockname()[1], listed.getsockname()[1], unused, interface or "-"]
+        configurations = [("none", {}), ("allowLocalBinding", {"allowLocalBinding": True})]
+        version = tuple(int(n) for n in re.search(r"(\d+)\.(\d+)\.(\d+)", self.srt_version).groups())
+        if version >= self.sa.LOCAL_PORTS_MIN_SRT:
+            configurations.append(("allowLocalPorts", {"allowLocalPorts": [ports[1], unused]}))
+        table = {}
+        for label, network in configurations:
+            table[label] = self.results(network, ports)
+        operations = list(table["none"])
+        width = max(map(len, operations))
+        lines = ["E5 (srt %s; listed ports %d in use, %d unused; interface %s):"
+                 % (self.srt_version, ports[1], unused, interface or "none, offline")]
+        lines.append(" " * width + "  " + "  ".join("%-17s" % label for label in table))
+        for operation in operations:
+            lines.append(operation.ljust(width) + "  " + "  ".join(
+                "%-17s" % table[label].get(operation, "-") for label in table))
+        print("\n" + "\n".join(lines), file=sys.stderr)
+        self.assertEqual([op for op, value in table["none"].items() if value == "ALLOWED"], [],
+                         "the baseline allowed something")
+        if "allowLocalPorts" in table:
+            self.assertEqual(table["allowLocalPorts"]["CONNECT_LISTED"], "ALLOWED")
+            self.assertEqual(table["allowLocalPorts"]["CONNECT_UNRELATED"], "DENIED")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
