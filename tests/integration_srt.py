@@ -12,6 +12,7 @@ Uses a scratch account home (config, approvals, agent storage) under $TMPDIR,
 never yours. Approval prompts are skipped: tests/test_srt_agent_launcher.py
 covers them. The /tmp folders and aliases a launch creates are removed afterwards.
 """
+import array
 import contextlib
 import hashlib
 import importlib.machinery
@@ -22,8 +23,10 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -973,6 +976,285 @@ class ServicePipeTest(unittest.TestCase):
                               stdout, "the payload did not arrive intact\n" + stdout + stderr)
                 self.assertIn("EOF=1", stdout, "the server never saw EOF\n" + stdout + stderr)
                 self.assertNotIn(sentinel, result.stderr, "srt echoed the payload")
+
+    # srt passes the sandboxed command fds 0-2 only (posix_spawn with
+    # POSIX_SPAWN_CLOEXEC_DEFAULT; srt 0.0.84 dist/cli.js sandboxedStdio), so
+    # the services use exactly those: stdin is an AF_UNIX socketpair carrying
+    # the length-prefixed configuration (and, in strong mode, the pre-bound
+    # listener), whose EOF ends the server's lifetime; stdout carries the one
+    # readiness byte; stderr is the log. Both servers read fd 0 with raw
+    # socket calls only, never through sys.stdin's buffer.
+
+    CONFIG_SERVER = r'''
+import hashlib, os, socket, stat, struct, sys
+LIMIT = 8 << 20
+def log(text):
+    os.write(2, (text + "\n").encode())
+log("STDIN_SOCKET=%d" % stat.S_ISSOCK(os.fstat(0).st_mode))
+channel = socket.socket(fileno=0)
+def exactly(n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = channel.recv(min(n - len(data), 65536))
+        if not chunk:
+            log("TRUNCATED")
+            sys.exit(3)
+        data += chunk
+    return bytes(data)
+size = struct.unpack(">I", exactly(4))[0]
+if size > LIMIT:  # refused before anything is allocated for it
+    log("TOO_LARGE=%d" % size)
+    sys.exit(4)
+config = exactly(size)
+log("LEN=%d SHA=%s" % (len(config), hashlib.sha256(config).hexdigest()))
+os.write(1, b"R")
+os.close(1)
+rest = channel.recv(1)
+log("LIFE=" + ("EOF" if rest == b"" else "DATA"))
+'''
+
+    LISTENER_SERVER = r'''
+import array, errno, os, socket, stat, sys
+def log(text):
+    os.write(2, (text + "\n").encode())
+channel = socket.socket(fileno=0)
+message, ancillary, flags, _ = channel.recvmsg(16, socket.CMSG_SPACE(4 * array.array("i").itemsize))
+received = []
+for level, kind, data in ancillary:
+    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+        fds = array.array("i")
+        fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+        received += list(fds)
+log("MESSAGE=%r RECEIVED=%d CTRUNC=%d" % (message, len(received), bool(flags & socket.MSG_CTRUNC)))
+if message != b"L" or len(received) != 1 or flags & socket.MSG_CTRUNC:
+    for fd in received:
+        os.close(fd)
+    log("REFUSED=descriptor")
+    sys.exit(5)
+fd = received[0]
+if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+    os.close(fd)
+    log("REFUSED=not-a-socket")
+    sys.exit(6)
+listener = socket.socket(fileno=fd)
+log("FAMILY=%s NAME=%s" % (listener.family.name, listener.getsockname()))
+# macOS has no getsockopt(SO_ACCEPTCONN) (ENOPROTOOPT): a non-blocking
+# accept() on a socket that is not listening fails with EINVAL instead (with
+# a timeout, Python waits for readability first and never gets that far).
+listener.setblocking(False)
+try:
+    connection, _ = listener.accept()
+except BlockingIOError:
+    connection = None  # listening, nothing pending yet
+except OSError as error:
+    if error.errno != errno.EINVAL:
+        raise
+    listener.close()
+    log("REFUSED=not-listening")
+    sys.exit(7)
+if connection is None:
+    listener.settimeout(30)
+    try:
+        connection, _ = listener.accept()
+    except socket.timeout:
+        log("TIMEOUT")
+        sys.exit(8)
+connection.settimeout(30)
+data = connection.recv(4)
+connection.sendall(b"pong" if data == b"ping" else b"bad!")
+connection.close()
+log("SERVED=" + data.decode(errors="replace"))
+def attempt(name, action):
+    try:
+        action()
+        log(name + "=ALLOWED")
+    except OSError as error:
+        log(name + "=DENIED " + type(error).__name__)
+attempt("CONNECT_UNRELATED", lambda: socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5).close())
+attempt("BIND_LOOPBACK", lambda: socket.create_server(("127.0.0.1", 0)).close())
+attempt("BIND_WILDCARD", lambda: socket.create_server(("", 0)).close())
+def bind_unix():
+    path = os.path.join(os.environ["TMPDIR"], "e4c.sock")
+    with socket.socket(socket.AF_UNIX) as extra:
+        extra.bind(path)
+    os.unlink(path)
+attempt("BIND_UNIX", bind_unix)
+listener.close()
+log("DONE")
+'''
+
+    def start_service(self, script, args=(), control=False):
+        # Launch script under srt with a socketpair on stdin. Returns the
+        # process and the supervisor's end; the caller closes both.
+        path = self.project / (script + ".py")
+        path.write_text(getattr(self, script))
+        captured = self.captured_launch("exec /usr/bin/python3 -I '" + str(path) + "' "
+                                        + " ".join(shlex.quote(a) for a in args))
+        argv, passed = list(captured["argv"]), []
+        policy = json.loads(Path(argv[2]).read_text())  # srt --settings <policy> -- ...
+        self.assertFalse(policy["network"].get("allowLocalBinding"), "the probe policy allows local binding")
+        if control:
+            control_r, control_w = os.pipe()
+            argv[3:3] = ["--control-fd", str(control_r)]
+            passed.append(control_r)
+            os.close(control_w)  # EOF on the control fd leaves the command running
+        supervisor, server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            process = subprocess.Popen(argv, env=captured["env"], cwd=str(self.project), stdin=server.fileno(),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=passed)
+        finally:
+            server.close()
+            for fd in passed:
+                os.close(fd)
+        self.addCleanup(self.stop_service, process)
+        self.addCleanup(supervisor.close)
+        return process, supervisor
+
+    @staticmethod
+    def stop_service(process):
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            process.communicate()
+
+    def readiness(self, process, timeout=60):
+        # The readiness stream's first byte, or b"" at EOF / on timeout.
+        ready, _, _ = select.select([process.stdout], [], [], timeout)
+        return os.read(process.stdout.fileno(), 1) if ready else b""
+
+    def finish(self, process, timeout=30):
+        stdout, stderr = process.communicate(timeout=timeout)
+        return stdout, stderr.decode(errors="replace")
+
+    def test_e4b_configuration_readiness_and_lifetime_on_fds_0_to_2(self):
+        large = os.urandom(4 << 20)
+        for control in (False, True):
+            for label, payload in (("empty", b""), ("small", b"SRT-AGENT-E4B\n{\"key\": \"x\"}"),
+                                   ("large", b"\0" + large + b"\0end")):
+                for ending in ("close", "supervisor killed"):
+                    with self.subTest(control_fd=control, payload=label, lifetime_end=ending):
+                        self.configuration_cycle(payload, ending, control)
+
+    def configuration_cycle(self, payload, ending, control):
+        process, supervisor = self.start_service("CONFIG_SERVER", control=control)
+        supervisor.sendall(struct.pack(">I", len(payload)) + payload)
+        byte = self.readiness(process)
+        if byte != b"R":
+            stdout, stderr = self.finish(process)
+            self.fail("no readiness byte (got %r)\nstdout: %r\nstderr: %s" % (byte, stdout, stderr))
+        time.sleep(0.5)
+        self.assertIsNone(process.poll(), "the server stopped while its lifetime socket was open")
+        if ending == "close":
+            supervisor.close()
+        else:
+            # The supervisor's end lives only in a process that is then
+            # killed: the kernel closes it, as for a crashed supervisor.
+            holder = subprocess.Popen(["/bin/sleep", "600"], pass_fds=[supervisor.fileno()])
+            supervisor.close()
+            time.sleep(0.5)
+            self.assertIsNone(process.poll(), "EOF before the holder died")
+            holder.kill()
+            holder.wait()
+        stdout, stderr = self.finish(process)
+        self.assertIn("STDIN_SOCKET=1", stderr, "fd 0 is not a socket in the sandbox\n" + stderr)
+        self.assertIn("LEN=%d SHA=%s" % (len(payload), hashlib.sha256(payload).hexdigest()), stderr,
+                      "the configuration did not arrive intact\n" + stderr)
+        self.assertIn("LIFE=EOF", stderr, "the server did not see EOF\n" + stderr)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stdout, b"", "something besides the readiness byte reached stdout: %r" % stdout)
+
+    def test_e4b_bad_configuration_fails_closed(self):
+        for label, data, code, marker in (("too large", struct.pack(">I", 0xFFFFFFFF), 4, "TOO_LARGE="),
+                                          ("truncated", struct.pack(">I", 100) + b"x" * 10, 3, "TRUNCATED"),
+                                          ("no header", b"", 3, "TRUNCATED")):
+            with self.subTest(case=label):
+                process, supervisor = self.start_service("CONFIG_SERVER")
+                supervisor.sendall(data)
+                supervisor.shutdown(socket.SHUT_WR)
+                stdout, stderr = self.finish(process)
+                self.assertEqual(stdout, b"", "readiness after a bad configuration")
+                self.assertIn(marker, stderr)
+                self.assertEqual(process.returncode, code, stderr)
+
+    def test_e4c_a_listener_passed_over_stdin_serves_with_local_binding_off(self):
+        unrelated = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(unrelated.close)
+        folder = Path(tempfile.mkdtemp(prefix="e4c-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        for family in ("tcp", "unix"):
+            with self.subTest(listener=family):
+                if family == "tcp":
+                    listener = socket.create_server(("127.0.0.1", 0))
+                    address, expected = listener.getsockname(), "AF_INET NAME=('127.0.0.1', %d)"
+                    expected %= address[1]
+                else:
+                    listener = socket.socket(socket.AF_UNIX)
+                    address = str(folder / "listener.sock")
+                    listener.bind(address)
+                    listener.listen()
+                    expected = "AF_UNIX NAME=" + address
+                self.addCleanup(listener.close)
+                process, supervisor = self.start_service("LISTENER_SERVER", [str(unrelated.getsockname()[1])])
+                supervisor.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                             array.array("i", [listener.fileno()]))])
+                try:
+                    with socket.socket(listener.family) as client:
+                        client.settimeout(60)
+                        client.connect(address)
+                        client.sendall(b"ping")
+                        reply = client.recv(4)
+                except OSError as error:
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    self.fail("no reply through the passed listener: %r\nserver stderr:\n%s"
+                              % (error, self.finish(process)[1]))
+                stdout, stderr = self.finish(process, 60)
+                print("\nE4c (%s): %s" % (family, " ".join(
+                    line for line in stderr.splitlines() if "=" in line)), file=sys.stderr)
+                self.assertEqual(reply, b"pong", stderr)
+                self.assertIn("SERVED=ping", stderr)
+                self.assertIn("FAMILY=" + expected, stderr, "the received descriptor is not the listener")
+                for refused in ("CONNECT_UNRELATED", "BIND_LOOPBACK", "BIND_WILDCARD"):
+                    self.assertIn(refused + "=DENIED", stderr, refused + " was allowed\n" + stderr)
+                self.assertIn("DONE", stderr)
+                self.assertEqual(process.returncode, 0, stderr)
+                # The server closing its copy leaves the supervisor's working.
+                with socket.socket(listener.family) as late:
+                    late.settimeout(10)
+                    late.connect(address)
+                    listener.settimeout(10)
+                    accepted, _ = listener.accept()
+                    accepted.close()
+                if family == "tcp":
+                    listener.close()
+                    with self.assertRaises(ConnectionRefusedError):
+                        socket.create_connection(address, 5)
+
+    def test_e4c_a_missing_or_wrong_descriptor_fails_closed(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        pipe_r, pipe_w = os.pipe()
+        self.addCleanup(os.close, pipe_r)
+        self.addCleanup(os.close, pipe_w)
+        idle, other = socket.socketpair()
+        self.addCleanup(idle.close)
+        self.addCleanup(other.close)
+        for label, fds, code, marker in (("none", [], 5, "REFUSED=descriptor"),
+                                         ("two", [listener.fileno(), listener.fileno()], 5, "REFUSED=descriptor"),
+                                         ("a pipe", [pipe_r], 6, "REFUSED=not-a-socket"),
+                                         ("not listening", [idle.fileno()], 7, "REFUSED=not-listening"),
+                                         ("closed without a message", None, 5, "REFUSED=descriptor")):
+            with self.subTest(case=label):
+                process, supervisor = self.start_service("LISTENER_SERVER", ["1"])
+                if fds is None:
+                    supervisor.close()
+                else:
+                    supervisor.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
+                                       if fds else [])
+                stdout, stderr = self.finish(process, 60)
+                self.assertIn(marker, stderr)
+                self.assertEqual(process.returncode, code, stderr)
+                self.assertNotIn("SERVED=", stderr)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
