@@ -13,6 +13,7 @@ never yours. Approval prompts are skipped: tests/test_srt_agent_launcher.py
 covers them. The /tmp folders and aliases a launch creates are removed afterwards.
 """
 import contextlib
+import hashlib
 import importlib.machinery
 import io
 import importlib.util
@@ -935,6 +936,43 @@ class StateConfidentialityTest(unittest.TestCase):
         seen = self.readable(["~"], allow_home=True)
         self.assertEqual([name for name, read in seen.items() if not read], [],
                          "--allow-home was expected to expose every marker")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ServicePipeTest(unittest.TestCase):
+    """Feasibility of the service sandboxes' pipes (plan section P), under
+    the probe agent's policy: the descriptors pass through srt whatever the
+    filesystem grants are; E8 settles the minimal service policy."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+
+    # The server's side: read the configuration to EOF, report what arrived.
+    READER = ("exec /usr/bin/python3 -I -c 'import sys, hashlib; d = sys.stdin.buffer.read(); "
+              "print(\"LEN=%d SHA=%s\" % (len(d), hashlib.sha256(d).hexdigest())); print(\"EOF=1\")'")
+
+    def test_e4a_the_configuration_pipe_reaches_the_server(self):
+        sentinel = b"SRT-AGENT-E4A-SENTINEL"
+        # Binary, NULs, no trailing newline, and far past one pipe buffer.
+        for label, payload in (("empty", b""), ("small", sentinel + b"\n{\"key\": \"x\"}"),
+                               ("large", sentinel + b"\0" + os.urandom(4 << 20) + b"\0end")):
+            with self.subTest(payload=label):
+                captured = self.captured_launch(self.READER)
+                result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                        input=payload, capture_output=True, timeout=120)
+                stdout, stderr = result.stdout.decode(errors="replace"), result.stderr.decode(errors="replace")
+                self.assertEqual(result.returncode, 0, stdout + stderr)
+                self.assertIn("LEN=%d SHA=%s" % (len(payload), hashlib.sha256(payload).hexdigest()),
+                              stdout, "the payload did not arrive intact\n" + stdout + stderr)
+                self.assertIn("EOF=1", stdout, "the server never saw EOF\n" + stdout + stderr)
+                self.assertNotIn(sentinel, result.stderr, "srt echoed the payload")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
