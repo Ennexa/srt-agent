@@ -291,11 +291,61 @@ class LauncherTest(unittest.TestCase):
             with self.subTest(grant=grant):
                 (self.config / "config.jsonc").write_text(json.dumps(
                     {"network": {}, "filesystem": {"allowRead": [grant]}}))
-                with self.assertRaisesRegex(RuntimeError, "overlaps agent storage or temp folders"):
+                with self.assertRaisesRegex(RuntimeError, "overlaps agent storage, temp folders or srt-agent's state"):
                     self.show()
         (self.config / "config.jsonc").write_text(json.dumps(
             {"network": {}, "filesystem": {"allowRead": ["/private/tmp/mine"]}}))
         self.show()
+
+    def test_grants_over_the_state_folder_are_refused(self):
+        # allowRead beats denyRead: a grant covering ~/.local/state/srt-agent
+        # would expose approval records, launch folders and proxy logs.
+        state = self.home / ".local/state/srt-agent"
+        (state / "approvals").mkdir(parents=True)
+        (self.home / ".local/state/other").mkdir()
+        (self.home / "state-link").symlink_to(state)
+        refused = "overlaps agent storage, temp folders or srt-agent's state"
+        for name in ("allowRead", "allowWrite"):
+            for grant in ("~/.local/state", "~/.local/state/srt-agent", "~/.local/state/srt-agent/launch",
+                          "~/.local/state/srt-agent/approvals/x.json", "~/state-link", "~/.local/state/sr*"):
+                with self.subTest(layer="global", name=name, grant=grant):
+                    (self.config / "config.jsonc").write_text(json.dumps(
+                        {"network": {}, "filesystem": {name: [grant]}}))
+                    with self.assertRaisesRegex(RuntimeError, refused):
+                        self.show()
+        (self.config / "config.jsonc").write_text(json.dumps(
+            {"network": {}, "filesystem": {"allowRead": ["~/.local/state/other"]}}))
+        self.show()
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}}))
+        with self.subTest(layer="project"):
+            self.write_project({"filesystem": {"allowRead": [str(state)]}})
+            with self.assertRaisesRegex(RuntimeError, refused):
+                self.show()
+        self.write_project({})
+        with self.subTest(layer="imported srt settings"):
+            (self.home / ".srt-settings.json").write_text(json.dumps(
+                {"network": {"allowedDomains": []}, "filesystem": {"allowRead": [str(state)]}}))
+            (self.config / "config.jsonc").write_text(json.dumps(
+                {"network": {}, "baseSettings": "~/.srt-settings.json"}))
+            with self.assertRaisesRegex(RuntimeError, refused):
+                self.show()
+        (self.home / ".srt-settings.json").unlink()
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}}))
+        with self.subTest(layer="group for one launch"):
+            group = self.config / "groups/tool/state.jsonc"
+            group.parent.mkdir(parents=True)
+            group.write_text(json.dumps({"filesystem": {"allowRead": [str(state)]}}))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaisesRegex(RuntimeError, refused):
+                self.sa.main(["run", "--show", "--with-group", "tool/state", "claude"])
+
+    def test_allow_home_still_covers_the_state_folder(self):
+        (self.home / ".local/state/srt-agent").mkdir(parents=True)
+        (self.config / "config.jsonc").write_text(json.dumps({"network": {}, "filesystem": {"allowRead": ["~"]}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.sa.main(["run", "--show", "--allow-home", "claude"])
+        self.assertIn(str(self.home), json.loads(out.getvalue())["policy"]["filesystem"]["allowRead"])
 
     def test_unsafe_turns_on_project_messaging_for_claude(self):
         self.assertEqual(self.messaging_scope_for(["run", "--show", "claude"]), "off")

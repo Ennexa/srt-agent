@@ -860,7 +860,7 @@ log stream --style compact --predicate 'sender == "Sandbox"'
 | `/tmp/…: Operation not permitted` | only the agent's own folder in `/tmp` is writable | use `$TMPDIR` |
 | Temp files disappear | macOS clears `/tmp`: at a restart, and files unused for 3 days | keep them in the project, or set `TMPDIR` to `${SRT_AGENT_STORAGE_PATH}/tmp` |
 | `AF_UNIX path too long` in `TMPDIR` | `TMPDIR` is set to the storage or cache, whose paths are long | unset it, or put the socket in `$XDG_RUNTIME_DIR` |
-| `grant overlaps agent storage or temp folders` | a grant covers srt-agent's storage, caches or temp folders, e.g. all of `/tmp` | grant the subfolder you need |
+| `grant overlaps agent storage, temp folders or srt-agent's state` | a grant covers srt-agent's storage, caches, temp folders or state (`~/.local/state/srt-agent`: approval records, launch folders, proxy logs), e.g. all of `/tmp` or `~/.local/state` | grant the subfolder you need |
 | `Unknown group X` | the group file is missing or misnamed | create `groups/X.jsonc`; names may have one namespace folder |
 | `denyRead … has no effect: allowRead … covers it` | the block sits inside a grant | remove it, or narrow the grant |
 | `denyWrite … covers the agent's own folder` | a write block covers the agent home or temp | narrow the block |

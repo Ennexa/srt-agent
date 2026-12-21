@@ -8463,12 +8463,15 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     for name, entries in additions.items():
         policy["filesystem"][name] = unique_entries(policy["filesystem"].get(name, []) + entries)
     # Reads cannot be denied back once allowed (allowRead beats denyRead), so
-    # sibling agents and other projects stay unreadable only if no grant
-    # covers the storage roots. Refuse any grant that overlaps them, other
-    # than the launcher's own per-agent and per-project entries.
+    # sibling agents, other projects and the launcher's state (approval
+    # records with every setting, launch dirs, live session folders, proxy
+    # logs and key-proxy leases) stay unreadable only if no grant covers
+    # their roots. Refuse any grant that overlaps them, other than the
+    # launcher's own per-agent, per-project and per-launch entries.
     own = {str(p) for p in agent_paths + cache_paths} | set(messaging_filesystem_paths) | set(launch_paths)
     roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base(), temp_base(),
-                                                  Path("/tmp") / temp_base().name) for p in (base_dir, base_dir.resolve())))
+                                                  Path("/tmp") / temp_base().name, approval_directory().parent)
+                               for p in (base_dir, base_dir.resolve())))
     for name in ("allowRead", "allowWrite"):
         for entry in policy["filesystem"][name]:
             text = entry["path"] if isinstance(entry, dict) else entry
@@ -8488,8 +8491,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
                 continue  # --allow-home: documented to expose all agent storage
             for root in roots:
                 if candidate == root or candidate.is_relative_to(root) or root.is_relative_to(candidate):
-                    fail(name + " grant overlaps agent storage or temp folders (other agents or projects would become "
-                         "reachable): "
+                    fail(name + " grant overlaps agent storage, temp folders or srt-agent's state (other agents, "
+                         "projects or approval records would become reachable): "
                          + text)
     refuse_ineffective_read_blocks(policy["filesystem"]["allowRead"],
                                    list(base_policy["filesystem"].get("denyRead", [])) + list(grants["denyRead"]))
