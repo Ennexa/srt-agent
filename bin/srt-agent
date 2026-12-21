@@ -556,6 +556,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 
 OPENAI_DOMAINS = [
@@ -6016,6 +6017,12 @@ def project_id(project):
     return name + "-" + hashlib.sha256(os.fsencode(str(project))).hexdigest()[:24]
 
 
+def folded_path(path):
+    # path as APFS compares names: case-insensitive and normalization-
+    # insensitive (NFD after case folding, which can compose characters).
+    return Path(unicodedata.normalize("NFD", unicodedata.normalize("NFD", str(path)).casefold()))
+
+
 def storage_parent():
     return account_home() / ".local/share/srt-agent"
 
@@ -8489,8 +8496,13 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
             candidate = Path(os.path.normpath(candidate))
             if allow_home and candidate == account_home():
                 continue  # --allow-home: documented to expose all agent storage
-            for root in roots:
-                if candidate == root or candidate.is_relative_to(root) or root.is_relative_to(candidate):
+            # APFS ignores case and Unicode normalization, and Seatbelt
+            # honours such a spelling (E15): ~/.local/State/SRT-agent reads
+            # the state folder. Compare without either; on a case-sensitive
+            # volume this only refuses a near-identical name.
+            folded = folded_path(candidate)
+            for root in map(folded_path, roots):
+                if folded == root or folded.is_relative_to(root) or root.is_relative_to(folded):
                     fail(name + " grant overlaps agent storage, temp folders or srt-agent's state (other agents, "
                          "projects or approval records would become reachable): "
                          + text)

@@ -316,7 +316,20 @@ class LauncherTest(unittest.TestCase):
         (self.config / "config.jsonc").write_text(json.dumps(
             {"network": {}, "filesystem": {"allowRead": ["~/.local/state/other"]}}))
         self.show()
+        # APFS ignores case and Unicode normalization, and Seatbelt honours
+        # such a spelling (E15): compare without either.
+        for grant in ("~/.local/State/SRT-agent", "~/.local/STATE", "~/.LOCAL/state/srt-agent/approvals",
+                      "~/.local/state/SRT-AGENT/launch", "~/.local/STATE/sr*"):
+            with self.subTest(layer="global", spelling=grant):
+                (self.config / "config.jsonc").write_text(json.dumps(
+                    {"network": {}, "filesystem": {"allowRead": [grant]}}))
+                with self.assertRaisesRegex(RuntimeError, refused):
+                    self.show()
         (self.config / "config.jsonc").write_text(json.dumps({"network": {}}))
+        with self.subTest(layer="project", spelling="case"):
+            self.write_project({"filesystem": {"allowRead": [str(state).upper()]}})
+            with self.assertRaisesRegex(RuntimeError, refused):
+                self.show()
         with self.subTest(layer="project"):
             self.write_project({"filesystem": {"allowRead": [str(state)]}})
             with self.assertRaisesRegex(RuntimeError, refused):
@@ -338,6 +351,27 @@ class LauncherTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaisesRegex(RuntimeError, refused):
                 self.sa.main(["run", "--show", "--with-group", "tool/state", "claude"])
+
+    def test_case_variant_grants_over_the_storage_are_refused(self):
+        refused = "overlaps agent storage, temp folders or srt-agent's state"
+        for grant in ("~/.local/share/SRT-agent", "~/.LOCAL/share", "~/Library/Caches/SRT-Agent"):
+            with self.subTest(grant=grant):
+                (self.config / "config.jsonc").write_text(json.dumps(
+                    {"network": {}, "filesystem": {"allowRead": [grant]}}))
+                with self.assertRaisesRegex(RuntimeError, refused):
+                    self.show()
+
+    def test_unicode_normalization_variants_of_a_root_are_refused(self):
+        # A home folder named with é (NFC) granted as e + combining accent
+        # (NFD): the same folder on APFS.
+        home = self.home / "caf\u00e9"
+        self.sa.account_home = lambda: home
+        (home / ".local/state/srt-agent").mkdir(parents=True)
+        (home / ".config/srt-agent").mkdir(parents=True)
+        (home / ".config/srt-agent/config.jsonc").write_text(json.dumps(
+            {"network": {}, "filesystem": {"allowRead": [str(self.home / "cafe\u0301/.local/state")]}}))
+        with self.assertRaisesRegex(RuntimeError, "overlaps agent storage, temp folders or srt-agent's state"):
+            self.show()
 
     def test_allow_home_still_covers_the_state_folder(self):
         (self.home / ".local/state/srt-agent").mkdir(parents=True)
