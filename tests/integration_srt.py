@@ -807,6 +807,137 @@ class LaunchDirSandboxTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class StateConfidentialityTest(unittest.TestCase):
+    """E15: srt-agent's state folder (~/.local/state/srt-agent: approval
+    records, launch dirs) is unreadable from a sandbox, whatever grant it
+    has short of --allow-home. Synthetic markers stand in for a capability
+    in another launch's dir and for an approval record."""
+
+    MARKER = "srt-agent-e15-marker"
+
+    @classmethod
+    def setUpClass(cls):
+        SeatbeltTest.setUpClass.__func__(cls)
+        cls.state = cls.home / ".local/state/srt-agent"
+        # Another launch's dir, made the way the launcher makes one, holding
+        # a synthetic capability.
+        cls.launch_dir = cls.sa.create_launch_dir(*cls.sa.launch_root(cls.project, "other", True))
+        cls.sa.write_launch_files(cls.launch_dir, {"capability": (cls.MARKER + "\n").encode()})
+        cls.approval = cls.sa.approval_directory(create=True) / "e15-marker.json"
+        cls.approval.write_text(json.dumps({"marker": cls.MARKER}))
+        cls.approval.chmod(0o600)
+        # The closest grants still allowed: a sibling folder, and a sibling
+        # whose name starts with the state folder's name.
+        cls.siblings = [cls.home / ".local/state/other", cls.home / ".local/state/srt-agent-sibling"]
+        for sibling in cls.siblings:
+            sibling.mkdir(parents=True)
+            (sibling / "visible.txt").write_text("visible\n")
+        cls.secrets = {"capability": cls.launch_dir / "capability", "approval": cls.approval,
+                       "launch-list": cls.launch_dir.parent, "approval-list": cls.approval.parent,
+                       "state-list": cls.state}
+
+    @classmethod
+    def tearDownClass(cls):
+        SeatbeltTest.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        for path in self.secrets.values():
+            self.assertTrue(path.exists(), "fixture missing: " + str(path))
+
+    def launch(self, grants, script, allow_home=False):
+        # Run script under the policy for a project that also reads grants;
+        # the launcher's own refusal propagates as RuntimeError.
+        (self.project / ".srt-agent.jsonc").write_text(json.dumps(
+            {"filesystem": {"allowRead": ["."] + grants, "allowWrite": ["."]}}))
+        captured = {}
+
+        def execve(path, argv, env):
+            captured.update(argv=argv, env=env)
+            raise Captured()
+
+        args = ["exec", "--settings", str(self.settings), "--project", str(self.project), "--no-pty-isolation"]
+        args += ["--allow-home"] if allow_home else []
+        with mock.patch.object(os, "execve", execve), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.sa.main(args + [AGENT, "--", "/bin/sh", "-c", "echo " + STARTED + "; " + script])
+            except Captured:
+                pass
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertIn(STARTED, result.stdout, "srt did not start the command\nstdout: " + result.stdout
+                      + "\nstderr: " + result.stderr)
+        return result.stdout
+
+    def readable(self, grants, allow_home=False, extra=()):
+        # {name: True if the sandbox could read it} for every secret, plus
+        # the extra (name, path) pairs (positive controls).
+        checks = list(self.secrets.items()) + list(extra)
+        script = "; ".join(
+            ("ls '" + str(path) + "'" if path.is_dir() else "cat '" + str(path) + "'")
+            + " >/dev/null 2>&1 && echo " + name + "=READ || echo " + name + "=DENIED"
+            for name, path in checks)
+        stdout = self.launch(grants, script, allow_home)
+        found = dict(re.findall(r"^([\w-]+)=(READ|DENIED)$", stdout, re.M))
+        self.assertEqual(set(found), {name for name, _ in checks}, stdout)
+        return {name: value == "READ" for name, value in found.items()}
+
+    def test_the_closest_allowed_grant_cannot_read_the_state(self):
+        for sibling in self.siblings:
+            with self.subTest(grant=str(sibling)):
+                grant = "~/" + str(sibling.relative_to(self.home))
+                seen = self.readable([grant], extra=[("control", sibling / "visible.txt")])
+                self.assertTrue(seen.pop("control"), "the grant " + grant + " is not in force")
+                self.assertEqual([name for name, read in seen.items() if read], [],
+                                 "readable through " + grant)
+
+    def test_alias_spellings_of_the_state_are_refused_at_launch(self):
+        (self.home / "state-alias").symlink_to(self.state)
+        (self.home / "local-alias").symlink_to(self.home / ".local")
+        (self.siblings[0] / "link").symlink_to("../srt-agent")
+        for path in (self.home / "state-alias", self.home / "local-alias", self.siblings[0] / "link"):
+            self.addCleanup(path.unlink)
+        grants = ["~/state-alias", "~/state-alias/approvals", "~/local-alias/state",
+                  "~/local-alias/state/srt-agent", "~/.local/state/other/link",
+                  "~/.local/state/other/../srt-agent", "~/.local/./state/srt-agent/", str(self.state.resolve())]
+        if str(self.state).startswith("/private/"):
+            grants.append(str(self.state)[len("/private"):])  # /var/folders/... for /private/var/folders/...
+        for grant in grants:
+            with self.subTest(grant=grant):
+                with self.assertRaisesRegex(RuntimeError, "overlaps agent storage, temp folders or srt-agent's state"):
+                    self.launch([grant], "true")
+
+    def test_case_variant_spellings_of_the_state(self):
+        variant = self.home / ".local/State/SRT-agent"
+        insensitive = variant.exists() and os.path.samefile(variant, self.state)
+        print("\nE15: the volume holding " + str(self.home) + " is case-"
+              + ("insensitive" if insensitive else "sensitive"), file=sys.stderr)
+        if not insensitive:
+            self.skipTest("not applicable: the volume is case-sensitive")
+        problems = []
+        for grant in ("~/.local/State/SRT-agent", "~/.local/STATE", "~/.LOCAL/state/srt-agent/approvals",
+                      "~/.local/state/SRT-AGENT/launch"):
+            try:
+                seen = self.readable([grant])
+            except RuntimeError as error:
+                if "overlaps agent storage, temp folders or srt-agent's state" not in str(error):
+                    problems.append(grant + ": refused for another reason: " + str(error))
+                continue
+            leaked = [name for name, read in seen.items() if read]
+            problems.append(grant + ": accepted at launch; readable in the sandbox: "
+                            + (", ".join(leaked) if leaked else "nothing"))
+        self.assertEqual(problems, [], "case-variant grants got through the overlap check "
+                         "(S1 must compare paths case-insensitively)")
+
+    def test_allow_home_exposes_the_state(self):
+        # The documented whole-home exception (D1): expected, not a leak.
+        seen = self.readable(["~"], allow_home=True)
+        self.assertEqual([name for name, read in seen.items() if not read], [],
+                         "--allow-home was expected to expose every marker")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
