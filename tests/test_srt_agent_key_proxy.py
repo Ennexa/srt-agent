@@ -585,12 +585,7 @@ loader.exec_module(module)
 module.account_home = lambda: Path(home)
 import json, os
 (Path(home) / ("environ-" + str(os.getpid()) + ".json")).write_text(json.dumps(sorted(os.environ)))
-upstream = Path(home) / "upstream-port"  # a stand-in for every provider
-if upstream.exists():
-    import http.client
-    make = module.make_key_proxy_server
-    module.make_key_proxy_server = lambda port, keys, sessions: make(port, keys, sessions, connect=lambda u:
-        http.client.HTTPConnection("127.0.0.1", int(upstream.read_text()), timeout=5))
+module.short_tmp = lambda root, kind, name, target, create=True: target  # not in /tmp
 write = module.key_proxy_write
 def noted(name, data):  # which processes ever published themselves
     if name == module.KEY_PROXY_RECORD:
@@ -605,6 +600,31 @@ except RuntimeError as error:
     print("srt-agent: " + str(error), file=sys.stderr)
     sys.exit(1)
 """
+
+
+# In srt's place: runs the real key server, as srt would, but without a
+# sandbox and with a stand-in for every provider (or none). Keeps the policy.
+FAKE_SRT = """#!%s -I
+import http.client, importlib.machinery, importlib.util, os, shutil, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("srt_agent", sys.argv[6])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("srt_agent", loader))
+loader.exec_module(module)
+assert sys.argv[1] == "--settings" and sys.argv[3] == "--" and sys.argv[7:] == [module.KEY_SERVER_ARGUMENT], sys.argv
+home = Path(os.environ["HOME"])
+shutil.copyfile(sys.argv[2], home / "key-server-policy.json")
+(home / "key-server-environ").write_text("\\n".join(sorted(os.environ)))
+def connect(proxy, roots):
+    assert "BEGIN CERTIFICATE" in roots
+    def open(upstream):
+        try:
+            return http.client.HTTPConnection("127.0.0.1", int((home / "upstream-port").read_text()), timeout=5)
+        except FileNotFoundError:
+            return http.client.HTTPConnection("127.0.0.1", 1, timeout=5)
+    return open
+module.key_server_connect = connect
+module.run_key_server()
+""" % os.path.realpath(sys.executable)
 
 
 def free_port():
@@ -630,6 +650,11 @@ class Scratch(unittest.TestCase):
         self.sa = load_launcher()
         self.sa.account_home = lambda: self.home
         without_ps(self.sa)
+        self.sa.short_tmp = lambda root, kind, name, target, create=True: target
+        srt = self.base / "srt"
+        srt.write_text(FAKE_SRT)
+        srt.chmod(0o755)
+        os.environ["SRT_AGENT_SRT"] = str(srt)
         self.sa.key_proxy_command = lambda settings, auto: [
             sys.executable, "-I", "-c", WRAPPER, str(SCRIPT), str(self.home), "--settings", str(settings),
             "key-proxy", "--serve", "auto" if auto else "manual"]
@@ -859,7 +884,8 @@ class AutoStartTest(Scratch):
         config = self.sa.key_proxy_required(str(self.config))
         errors = io.StringIO()
         with mock.patch.object(self.sa.os, "getpid", lambda: process.pid), contextlib.redirect_stderr(errors):
-            self.token = self.sa.ensure_key_proxy(str(self.config), config, keys, list(names))
+            self.token = self.sa.ensure_key_proxy(str(self.config), config, keys, list(names),
+                                                      self.base)
         return errors.getvalue()
 
     def send(self, headers):
@@ -917,8 +943,9 @@ class AutoStartTest(Scratch):
         self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
         first = self.record()
         self.config.write_text(json.dumps({"keyProxy": {**CONFIG, "port": free_port()}}))
-        with mock.patch.object(self.sa, "read_key_proxy_keys", lambda config: ("0" * 24, {"TEST_OPENAI_KEY": "sk"}, [])), \
-                mock.patch.object(self.sa.resource, "setrlimit"), self.assertRaisesRegex(RuntimeError, "no longer wanted"):
+        with mock.patch.object(self.sa, "read_key_proxy_keys", lambda config: ("0" * 24, os.environ["SRT_AGENT_SRT"], {"TEST_OPENAI_KEY": "sk"}, [])), \
+                mock.patch.object(self.sa.resource, "setrlimit"), mock.patch.object(self.sa, "leave_terminal"), \
+                mock.patch.object(self.sa, "key_proxy_log"), self.assertRaisesRegex(RuntimeError, "no longer wanted"):
             self.sa.serve_key_proxy(str(self.config), auto=False)
         self.assertEqual(self.record(), first)
 
@@ -983,6 +1010,43 @@ class AutoStartTest(Scratch):
 
     def ensure_lease(self):
         self.add_lease(b"some-session")  # an automatic one would stop without
+
+    def test_the_key_servers_sandbox_and_environment(self):
+        self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk-secret"})
+        policy = json.loads((self.home / "key-server-policy.json").read_text())
+        framework = next(p for p in Path(os.path.realpath(sys.executable)).parents if p.name.endswith(".framework"))
+        state = self.sa.key_proxy_state().resolve()
+        self.assertEqual(policy["network"], {
+            # Only the providers it has a key for.
+            "allowedDomains": ["api.openai.com:443"], "deniedDomains": [], "allowUnixSockets": [],
+            "allowMachLookup": [], "allowLocalBinding": False, "allowAllUnixSockets": False})
+        self.assertEqual(policy["filesystem"], {
+            "denyRead": ["/"], "allowWrite": [], "denyWrite": ["/"],
+            "allowRead": [str(framework), "/dev/urandom", str(SCRIPT), str(state / "key-proxy-leases.json"),
+                          str(state / ("key-proxy-fresh-" + self.record()["instance"]))]})
+        self.assertNotIn("sk-secret", json.dumps(policy))
+        names = set((self.home / "key-server-environ").read_text().split("\n")) - {"__CF_USER_TEXT_ENCODING"}
+        self.assertEqual(names, {"HOME", "LC_ALL", "PATH", "TMPDIR"})
+        # srt's settings file is not kept.
+        self.assertEqual(list((state.parent / "policies/key-proxy").iterdir()), [])
+
+    def test_a_key_server_that_dies_is_not_advertised(self):
+        # Its supervisor still runs at that moment, says so and ends.
+        self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        record = self.record()
+        self.assertNotEqual(record["pid"], record["server_pid"])
+        os.kill(record["server_pid"], 9)
+        self.wait_for(lambda: self.record()["state"] == "stopped")
+        self.wait_for(lambda: self.sa.process_start(record["pid"]) is None)
+        self.assertFalse(self.listening())
+        self.assertIn("ended unexpectedly", self.log())
+
+    def test_a_key_server_that_never_starts_is_an_error(self):
+        Path(os.environ["SRT_AGENT_SRT"]).write_text("#!/bin/sh\necho srt is broken >&2\nexit 3\n")
+        with self.assertRaisesRegex(RuntimeError, "(?s)did not start.*srt is broken"):
+            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        self.assertFalse(self.listening())
+        self.assertEqual(self.record()["state"], "stopped")
 
     def test_keys_are_not_in_the_proxys_environment(self):
         self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk-secret"})
@@ -1125,7 +1189,7 @@ class ContractTest(Scratch):
 
         def action():
             token = self.sa.ensure_key_proxy(str(self.config), config, self.KEYS if keys else {},
-                                             ["openai"])
+                                             ["openai"], self.base)
             return {"token": token, "known": self.known(token)}
         return self.fork(action)
 
@@ -1281,7 +1345,7 @@ class ContractTest(Scratch):
         self.addCleanup(other.close)
         config = self.sa.key_proxy_required(str(self.config))
         with self.assertRaisesRegex(RuntimeError, "not the key proxy"):
-            self.sa.ensure_key_proxy(str(self.config), config, self.KEYS, ["openai"])
+            self.sa.ensure_key_proxy(str(self.config), config, self.KEYS, ["openai"], self.base)
 
     # 8. A starter that dies after spawning, and a second one.
     def test_a_starter_that_dies_leaves_one_instance_in_the_end(self):
