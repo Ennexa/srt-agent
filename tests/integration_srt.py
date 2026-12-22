@@ -2948,6 +2948,76 @@ except OSError as error:
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+@unittest.skipUnless(os.environ.get("SRT_AGENT_INTEGRATION_SLEEP") == "1",
+                     "manual: SRT_AGENT_INTEGRATION_SLEEP=1, then sleep the Mac when asked")
+class SleepClockTest(unittest.TestCase):
+    """E30, the clock: which clock keeps advancing while the Mac sleeps, and
+    reads the same inside a sandbox as on the host (the supervisor writes
+    freshness, the sandboxed server compares). Manual: it asks you to sleep
+    the Mac. Refusing stale freshness after a wake is 7.2's contract tests."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    READ = ("import json, time; print('CLOCKS=' + json.dumps({'monotonic': time.monotonic(), "
+            "'CLOCK_MONOTONIC': time.clock_gettime(time.CLOCK_MONOTONIC), "
+            "'CLOCK_MONOTONIC_RAW': time.clock_gettime(time.CLOCK_MONOTONIC_RAW), "
+            "'CLOCK_UPTIME_RAW': time.clock_gettime(time.CLOCK_UPTIME_RAW), 'wall': time.time()}))")
+
+    def read_both(self):
+        # (host clocks, sandbox clocks), read back to back.
+        captured = self.captured_launch("exec /usr/bin/python3 -I -c \"" + self.READ + "\"")
+        host_before = self.host()
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        host_after = self.host()
+        found = re.search(r"^CLOCKS=(.*)$", result.stdout, re.M)
+        self.assertIsNotNone(found, result.stdout + result.stderr)
+        sandbox = json.loads(found.group(1))
+        # The sandbox read lies between the two host reads.
+        return {name: (host_before[name], host_after[name]) for name in host_before}, sandbox
+
+    @staticmethod
+    def host():
+        # The same clocks as READ, on the host.
+        return {"monotonic": time.monotonic(), "CLOCK_MONOTONIC": time.clock_gettime(time.CLOCK_MONOTONIC),
+                "CLOCK_MONOTONIC_RAW": time.clock_gettime(time.CLOCK_MONOTONIC_RAW),
+                "CLOCK_UPTIME_RAW": time.clock_gettime(time.CLOCK_UPTIME_RAW), "wall": time.time()}
+
+    def setUp(self):
+        self.write_project({})
+
+    def test_e30_the_clock_across_sleep(self):
+        before_host, before_sandbox = self.read_both()
+        print("\nE30: put the Mac to sleep now (Apple menu > Sleep) for at least 60 s, then wake it.",
+              file=sys.stderr, flush=True)
+        # A sleep shows as a jump in wall time between two reads a second apart.
+        deadline, last = time.monotonic() + 900, time.time()
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            now = time.time()
+            if now - last > 30:
+                break
+            last = now
+        else:
+            self.fail("no sleep of 30 s or more within 15 minutes")
+        slept = now - last
+        after_host, after_sandbox = self.read_both()
+        wall = after_host["wall"][0] - before_host["wall"][1]
+        lines = ["E30 (srt %s): slept about %.0f s; wall time advanced %.0f s between the reads" % (
+            self.srt_version, slept, wall)]
+        for name in ("monotonic", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW"):
+            advanced = after_host[name][0] - before_host[name][1]
+            within = (before_host[name][0] <= before_sandbox[name] <= before_host[name][1]
+                      and after_host[name][0] <= after_sandbox[name] <= after_host[name][1])
+            lines.append("%-20s advanced %8.1f s (%5.1f%% of wall); sandbox reads the same clock: %s"
+                         % (name, advanced, 100 * advanced / wall, within))
+        print("\n" + "\n".join(lines), file=sys.stderr)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
