@@ -87,6 +87,16 @@ class SeatbeltTest(unittest.TestCase):
         developer = os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools"
         if not Path(developer).is_dir():
             raise RuntimeError("Set DEVELOPER_DIR: the in-sandbox wrapper is the /usr/bin/python3 xcrun stub")
+        # The macOS system roots, for curl in the sandbox: /etc/ssl/cert.pem
+        # lacks some in use (example.com's), and the sandbox blocks the macOS
+        # trust fallback that hides this on the host (E7). Certificates are
+        # still verified.
+        roots = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                               capture_output=True, text=True, check=True, timeout=60).stdout
+        if "BEGIN CERTIFICATE" not in roots:
+            raise RuntimeError("Could not export the macOS system root certificates")
+        (cls.home / "system-roots.pem").write_text(roots)
         cls.settings.write_text(json.dumps({
             # The README's recommended global config (system reads, DNS), so
             # the probes exercise the setup people actually run.
@@ -103,10 +113,10 @@ class SeatbeltTest(unittest.TestCase):
                               "/System/Library", "/System/Cryptexes/OS",
                               "/Library/Developer", "/Library/Frameworks",
                               "/opt/homebrew/bin", "/opt/homebrew/sbin",
-                              "/opt/homebrew/opt", "/opt/homebrew/Frameworks"],
+                              "/opt/homebrew/opt", "/opt/homebrew/Frameworks", "~/system-roots.pem"],
             },
             # As the README recommends: the xcrun stubs then need no /var/select.
-            "setEnv": {"DEVELOPER_DIR": developer},
+            "setEnv": {"DEVELOPER_DIR": developer, "CURL_CA_BUNDLE": "~/system-roots.pem"},
             "agents": {AGENT: {"binary": "sh"}},
             "groups": {"data": {"filesystem": {"allowRead": ["~/shared-data"]},
                                 "network": {"allowedDomains": ["example.org"]}}},
