@@ -260,8 +260,9 @@ class ServerTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.log = log
-        sessions = {hashlib.sha256(b"session-token").hexdigest(): {"openai": self.keys["openai"][0]["url"]}}
-        self.server = sa.make_key_proxy_server(0, self.keys, lambda: sessions, connect=connect)
+        self.sessions = {hashlib.sha256(b"session-token").hexdigest(): {"openai": self.keys["openai"][0]["url"]}}
+        self.lookup = lambda: self.sessions
+        self.server = sa.make_key_proxy_server(0, self.keys, lambda: self.lookup(), connect=connect)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -333,6 +334,147 @@ class ServerTest(unittest.TestCase):
             response.read()
         self.assertEqual(response.status, 502)
 
+    HEAD = (b"POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-SRT-Agent-Key-Proxy: session-token\r\n"
+            b"Authorization: Bearer srt-agent-key-proxy:openai\r\n")
+
+    def raw(self, data):
+        # A client that sends exactly data, authorized unless data says otherwise.
+        patch = mock.patch.object(sa, "key_proxy_rewrite", self.rewrite_any_port)
+        patch.start()
+        self.addCleanup(patch.stop)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(sock.close)
+        sock.sendall(data)
+        return sock
+
+    def head(self, *lines):
+        return self.HEAD % self.port + b"".join(line + b"\r\n" for line in lines) + b"\r\n"
+
+    def status(self, sock):
+        data = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return int(data[9:12] or b"0")
+            data += chunk
+
+    def until(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.01)
+
+    def test_framing_must_be_exact(self):
+        chunked = b"Transfer-Encoding: chunked"
+        good = (self.head(chunked) + b"2\r\n{}\r\n0\r\n\r\n",
+                self.head(chunked) + b"1;x=y\r\n{\r\n1\r\n}\r\n0\r\nTrailer: x\r\n\r\n",
+                self.head(b"Content-Length: 2") + b"{}")
+        for data in good:
+            self.assertEqual(self.status(self.raw(data)), 200, data)
+            self.assertEqual(self.upstream.received.pop()[2], b"{}")
+        bad = (self.head(b"Content-Length: 2", chunked) + b"2\r\n{}\r\n0\r\n\r\n",
+               self.head(b"Content-Length: 2", b"Content-Length: 3") + b"{}",
+               self.head(b"Content-Length: +2") + b"{}", self.head(b"Content-Length: 2, 2") + b"{}",
+               self.head(b"Transfer-Encoding: gzip, chunked") + b"0\r\n\r\n",
+               self.head(b"Transfer-Encoding: identity") + b"0\r\n\r\n",
+               self.head(chunked) + b"0x2\r\n{}\r\n0\r\n\r\n", self.head(chunked) + b"-1\r\n",
+               self.head(chunked) + b"2\r\n{}}\r\n0\r\n\r\n", self.head(chunked) + b"\r\n")
+        for data in bad:
+            self.assertEqual(self.status(self.raw(data)), 400, data)
+        # A client that stops halfway: never forwarded as if complete.
+        for data in (self.head(b"Content-Length: 9") + b"{}", self.head(chunked) + b"2\r\n{}\r\n"):
+            sock = self.raw(data)
+            sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(self.status(sock), 400, data)
+        self.assertEqual(self.upstream.received, [])
+
+    def test_a_session_that_ends_while_its_body_arrives_is_refused(self):
+        sock = self.raw(self.head(b"Content-Length: 2") + b"{")
+        self.until(lambda: self.server.body_bytes == 2)
+        self.sessions.clear()
+        sock.sendall(b"}")
+        self.assertEqual(self.status(sock), 401)
+        self.assertEqual(self.upstream.received, [])
+
+    def test_a_request_must_arrive_in_time_however_it_is_split(self):
+        with mock.patch.object(sa, "KEY_PROXY_ADMISSION_SECONDS", 1):
+            sock = self.raw(self.head(b"Content-Length: 1000"))
+            started = time.monotonic()
+
+            def drip():
+                with contextlib.suppress(OSError):
+                    while time.monotonic() - started < 4:
+                        sock.sendall(b"x")
+                        time.sleep(0.1)
+            threading.Thread(target=drip, daemon=True).start()
+            self.assertEqual(self.status(sock), 408)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.upstream.received, [])
+
+    def test_bodies_share_one_budget(self):
+        with mock.patch.object(sa, "KEY_PROXY_BODY_BUDGET", 10):
+            first = self.raw(self.head(b"Content-Length: 8") + b"{}")
+            self.until(lambda: self.server.body_bytes == 8)
+            self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 8") + b"12345678")), 503)
+            self.assertEqual(self.status(self.raw(
+                self.head(b"Transfer-Encoding: chunked") + b"3\r\nabc\r\n0\r\n\r\n")), 503)
+            first.sendall(b"      ")
+            self.assertEqual(self.status(first), 200)
+            self.until(lambda: self.server.body_bytes == 0)
+            self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 8") + b"12345678")), 200)
+
+    def test_connections_over_the_limit_get_503_until_one_ends(self):
+        self.assertEqual(sa.KEY_PROXY_CONNECTIONS, 64)
+        silent = [socket.create_connection(("127.0.0.1", self.port), timeout=5) for _ in range(64)]
+        for sock in silent:
+            self.addCleanup(sock.close)
+        self.until(lambda: len(self.server.receiving) == 64)
+        extra = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(extra.close)
+        self.assertEqual(self.status(extra), 503)
+        silent[0].close()
+        self.until(lambda: len(self.server.receiving) == 63)
+        time.sleep(0.05)  # its slot is freed right after
+        self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 200)
+
+    def test_a_drain_refuses_what_is_not_admitted_and_finishes_the_rest(self):
+        admitted = self.raw(self.head(b"Content-Length: 2").replace(b"/chat/completions", b"/stream") + b"{}")
+        self.until(lambda: self.upstream.received)
+        waiting = {"silent": self.raw(b""), "request line": self.raw(b"POST /cha"),
+                   "headers": self.raw(self.head()[:-20]), "body": self.raw(self.head(b"Content-Length: 9") + b"{}"),
+                   "chunks": self.raw(self.head(b"Transfer-Encoding: chunked") + b"2\r\n{}\r\n")}
+        self.until(lambda: len(self.server.receiving) == 5)
+        time.sleep(0.1)
+        started = time.monotonic()
+        self.server.begin_drain()
+        self.assertEqual({name: self.status(sock) for name, sock in waiting.items()},
+                         {"silent": 0, "request line": 503, "headers": 503, "body": 503, "chunks": 503})
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(self.server.admitted, 1)
+        # Accepted after the drain began (the listener is about to close).
+        self.assertIn(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), (0, 503))
+        self.server.finish_requests(10)
+        self.assertEqual(self.server.admitted, 0)
+        self.assertEqual(self.status(admitted), 200)
+        self.assertEqual(len(self.upstream.received), 1)
+
+    def test_admission_and_drain_are_one_decision(self):
+        # The body is complete and authorized; the drain begins before the
+        # admission. Nothing goes upstream.
+        held = threading.Event()
+        calls = []
+
+        def sessions_then_drain():
+            calls.append(1)
+            if len(calls) == 2:
+                self.server.begin_drain()
+                held.set()
+            return dict(self.sessions)
+        self.lookup = sessions_then_drain
+        self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 503)
+        self.assertTrue(held.is_set())
+        self.assertEqual(self.upstream.received, [])
+
     def rewrite_any_port(self, target, headers, keys, port, sessions, real=sa.key_proxy_rewrite):
         return real(target, headers, keys, self.port, sessions)
 
@@ -349,6 +491,12 @@ loader.exec_module(module)
 module.account_home = lambda: Path(home)
 import json, os
 (Path(home) / ("environ-" + str(os.getpid()) + ".json")).write_text(json.dumps(sorted(os.environ)))
+upstream = Path(home) / "upstream-port"  # a stand-in for every provider
+if upstream.exists():
+    import http.client
+    make = module.make_key_proxy_server
+    module.make_key_proxy_server = lambda port, keys, sessions: make(port, keys, sessions, connect=lambda u:
+        http.client.HTTPConnection("127.0.0.1", int(upstream.read_text()), timeout=5))
 module.KEY_PROXY_GRACE_SECONDS = 0.3
 module.KEY_PROXY_WATCH_SECONDS = 0.2
 try:
@@ -466,34 +614,45 @@ class CommandTest(Scratch):
         self.wait_for(lambda: self.record() is None)
         self.assertIn("not running", self.command("--stop"))
 
-    def test_reload_finishes_requests_in_flight(self):
+    def test_reload_finishes_admitted_requests_and_refuses_the_others(self):
+        upstream = FakeUpstream()
+        self.addCleanup(upstream.close)
+        (self.home / "upstream-port").write_text(str(upstream.port))
         os.environ["TEST_OPENAI_KEY"] = "sk"
         self.command("--detach")
         old = self.record()["pid"]
-        # A live session (this process), so the request passes the token
-        # check and is still sending its body when the reload comes.
+        # A live session (this process), so its requests are authorized.
         self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
             "pid": os.getpid(), "start": self.sa.process_start(os.getpid()) or "unknown",
             "token": hashlib.sha256(b"reload-token").hexdigest(),
             "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
-        sock = socket.create_connection(("127.0.0.1", self.port), timeout=30)
-        self.addCleanup(sock.close)
-        sock.sendall(b"POST /models HTTP/1.1\r\nHost: 127.0.0.1:" + str(self.port).encode()
-                     + b"\r\nX-SRT-Agent-Key-Proxy: reload-token"
-                     + b"\r\nAuthorization: Bearer srt-agent-key-proxy:openai\r\nContent-Length: 4\r\n\r\n{}")
+
+        def send(path, length):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+            self.addCleanup(sock.close)
+            sock.sendall(b"POST " + path + b" HTTP/1.1\r\nHost: 127.0.0.1:" + str(self.port).encode()
+                         + b"\r\nX-SRT-Agent-Key-Proxy: reload-token"
+                         + b"\r\nAuthorization: Bearer srt-agent-key-proxy:openai\r\nContent-Length: "
+                         + str(length).encode() + b"\r\n\r\n{}")
+            return sock
+        half_sent = send(b"/models", 4)
         time.sleep(0.3)
+        streaming = send(b"/stream", 2)  # takes 1.2 s to answer
+        self.wait_for(lambda: upstream.received)
         os.environ["TEST_OPENAI_KEY"] = "sk-new"
         self.command("--reload")
         self.assertNotEqual(self.record()["pid"], old)
-        self.assertIsNotNone(self.sa.process_start(old))  # still finishing
-        sock.sendall(b"{}")
-        reply = sock.recv(200)
-        # Any HTTP answer but a refusal (the provider's, or 502 without
-        # network) shows the old proxy kept the request; a dropped one gives
-        # nothing.
-        self.assertTrue(reply.startswith(b"HTTP/1.1 "), reply)
-        self.assertNotIn(reply[9:12], (b"400", b"401", b"403"), reply)
-        self.wait_for(lambda: self.sa.process_start(old) is None, seconds=40)
+        reply = half_sent.recv(4096)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 503 "), reply)
+        answer = b""
+        while True:
+            chunk = streaming.recv(4096)
+            if not chunk:
+                break
+            answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200 ") and answer.endswith(b"0\r\n\r\n"), answer)
+        self.assertEqual([path for path, _, _ in upstream.received], ["/v1/stream"])
+        self.wait_for(lambda: self.sa.process_start(old) is None)
 
     def test_in_the_terminal_it_restarts_without_the_keys_in_its_environment(self):
         os.environ["TEST_OPENAI_KEY"] = "sk-secret"

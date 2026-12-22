@@ -6781,6 +6781,9 @@ KEY_PROXY_HEADERS = ("authorization", "x-api-key", "x-goog-api-key", "api-key")
 KEY_PROXY_TOKEN_ENV = "SRT_AGENT_KEY_PROXY_TOKEN"
 KEY_PROXY_TOKEN_HEADER = "x-srt-agent-key-proxy"
 KEY_PROXY_BODY_LIMIT = 64 * 1024 * 1024
+KEY_PROXY_BODY_BUDGET = 256 * 1024 * 1024  # request bodies held at once, all sessions together
+KEY_PROXY_CONNECTIONS = 64
+KEY_PROXY_ADMISSION_SECONDS = 120  # from a request's first byte until it goes upstream
 KEY_PROXY_CONNECT_SECONDS = 30
 KEY_PROXY_READ_SECONDS = 600
 KEY_PROXY_CLIENT_SECONDS = 60
@@ -6923,14 +6926,24 @@ def key_proxy_log(message):
     print(time.strftime("%Y-%m-%d %H:%M:%S") + " " + message, file=sys.stderr, flush=True)
 
 
+DRAINING = "the key proxy is restarting or stopping; nothing was sent to the provider"
+
+
 def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
     # A threading HTTP server on host:port. sessions() returns the live
     # sessions (token SHA-256 -> names). connect(upstream) returns an
     # unopened http.client connection (tests pass plain HTTP); by default
     # TLS with the system's certificates.
+    #
+    # One request per connection. Once its body is here it is authorized a
+    # second time and then admitted, one decision under server.lock, before
+    # anything goes upstream. A drain (begin_drain) takes the same lock:
+    # admitted requests finish, every other one gets 503.
     import http.client
     import http.server
+    import io
     import ssl
+    import threading
 
     if connect is None:
         context = ssl.create_default_context()
@@ -6938,6 +6951,28 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
         def connect(upstream):
             return http.client.HTTPSConnection(upstream["host"], upstream["port"],
                                                timeout=KEY_PROXY_CONNECT_SECONDS, context=context)
+
+    class RequestReader(io.RawIOBase):
+        # The client's socket, with both limits on receiving a request: a
+        # pause between reads, and the whole of it from its first byte.
+        def __init__(self, sock):
+            self.sock, self.deadline = sock, None
+
+        def readable(self):
+            return True
+
+        def left(self):
+            return KEY_PROXY_ADMISSION_SECONDS if self.deadline is None else self.deadline - time.monotonic()
+
+        def readinto(self, buffer):
+            left = self.left()
+            if left <= 0:
+                raise socket.timeout("the request took too long to arrive")
+            self.sock.settimeout(min(left, KEY_PROXY_CLIENT_SECONDS))
+            count = self.sock.recv_into(buffer)
+            if self.deadline is None:
+                self.deadline = time.monotonic() + KEY_PROXY_ADMISSION_SECONDS
+            return count
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -6961,37 +6996,109 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
                 self.wfile.write(body)
             key_proxy_log(self.command + " " + self.path.partition("?")[0][:200] + " -> " + str(status) + " " + message)
 
+        def setup(self):
+            super().setup()
+            self.reader = RequestReader(self.connection)
+            self.rfile = io.BufferedReader(self.reader)
+            self.held = 0  # bytes of the body budget
+            with server.lock:
+                server.receiving.add(self.connection)
+                if server.draining:
+                    server.stop_reading(self.connection)
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                self.release_body()
+                with server.lock:
+                    server.receiving.discard(self.connection)
+                    server.lock.notify_all()
+
+        def parse_request(self):
+            if server.draining:  # its request line may be cut short
+                self.command = self.path = self.requestline = ""
+                self.request_version = "HTTP/1.1"
+                self.refuse(503, DRAINING)
+                return False
+            return super().parse_request()
+
+        def hold_body(self, size):
+            with server.lock:
+                if server.body_bytes + size > KEY_PROXY_BODY_BUDGET:
+                    raise KeyProxyRefusal(503, "too many large requests at once; try again")
+                server.body_bytes += size
+                self.held += size
+
+        def release_body(self):
+            with server.lock:
+                server.body_bytes -= self.held
+                self.held = 0
+
+        def read_exactly(self, size):
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("the body ends early")
+            return data
+
         def read_body(self):
-            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                body = b""
+            # The body, or None without one; ValueError if its framing is
+            # not exact. Never a part of it: that would be forwarded as whole.
+            encodings = self.headers.get_all("Transfer-Encoding") or []
+            lengths = self.headers.get_all("Content-Length") or []
+            if encodings:
+                if lengths or [e.strip().lower() for e in encodings] != ["chunked"]:
+                    raise ValueError("unsupported framing")
+                body = bytearray()
                 while True:
-                    size = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
+                    line = self.rfile.readline(1024)
+                    match = re.fullmatch(rb"([0-9A-Fa-f]{1,8})[ \t]*(;[^\r\n]*)?\r?\n", line)
+                    if not match:
+                        raise ValueError("invalid chunk size")
+                    size = int(match.group(1), 16)
                     if size == 0:
-                        while self.rfile.readline(8192) not in (b"\r\n", b"\n", b""):
-                            pass
-                        return body
+                        for _ in range(100):  # trailers, dropped
+                            line = self.rfile.readline(8192)
+                            if line in (b"\r\n", b"\n"):
+                                return body
+                            if not line.endswith(b"\n"):
+                                break
+                        raise ValueError("invalid trailers")
                     if len(body) + size > KEY_PROXY_BODY_LIMIT:
                         raise KeyProxyRefusal(413, "request body larger than 64 MiB")
-                    body += self.rfile.read(size)
-                    self.rfile.readline(1024)
-            length = self.headers.get("Content-Length")
-            if length is None:
+                    self.hold_body(size)
+                    body += self.read_exactly(size)
+                    if self.rfile.readline(3) not in (b"\r\n", b"\n"):
+                        raise ValueError("invalid chunk end")
+            if not lengths:
                 return None
-            if not length.isdigit():
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,18}", lengths[0].strip()):
                 raise KeyProxyRefusal(400, "invalid Content-Length")
-            if int(length) > KEY_PROXY_BODY_LIMIT:
+            length = int(lengths[0])
+            if length > KEY_PROXY_BODY_LIMIT:
                 raise KeyProxyRefusal(413, "request body larger than 64 MiB")
-            return self.rfile.read(int(length))
+            self.hold_body(length)
+            return self.read_exactly(length)
+
+        def authorize(self):
+            return key_proxy_rewrite(self.path, list(self.headers.items()), keys, port, sessions())
+
+        def admit(self):
+            with server.lock:
+                if server.draining:
+                    raise KeyProxyRefusal(503, DRAINING)
+                server.receiving.discard(self.connection)
+                server.admitted += 1
 
         def handle_request(self):
-            with server.idle:
-                server.active += 1
+            self.admitted = False
             try:
                 self.forward()
             finally:
-                with server.idle:
-                    server.active -= 1
-                    server.idle.notify_all()
+                if self.admitted:
+                    with server.lock:
+                        server.admitted -= 1
+                        server.lock.notify_all()
 
         def forward(self):
             started = time.monotonic()
@@ -6999,16 +7106,29 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
             try:
                 # Headers first: a request without a live session's token is
                 # refused before its body is read.
-                name, upstream, path, headers = key_proxy_rewrite(self.path, list(self.headers.items()), keys, port,
-                                                                  sessions())
+                self.authorize()
                 body = self.read_body()
-            except KeyProxyRefusal as refusal:
-                self.refuse(refusal.status, str(refusal))
+                # Again: the session may have ended while the body arrived.
+                name, upstream, path, headers = self.authorize()
+                left = self.reader.left()
+                if left <= 0:
+                    raise socket.timeout()
+                self.admit()
+                self.admitted = True
+            except (KeyProxyRefusal, socket.timeout, ValueError) as error:
+                if server.draining:  # it cuts off requests still arriving: say that
+                    self.refuse(503, DRAINING)
+                elif isinstance(error, KeyProxyRefusal):
+                    self.refuse(error.status, str(error))
+                elif isinstance(error, socket.timeout):
+                    self.refuse(408, "the request took too long to arrive")
+                else:
+                    self.refuse(400, "malformed request body")
                 return
-            except ValueError:
-                self.refuse(400, "malformed request body")
-                return
+            self.connection.settimeout(KEY_PROXY_CLIENT_SECONDS)
             connection = connect(upstream)
+            if connection.timeout is not None:
+                connection.timeout = min(connection.timeout, left)
             try:
                 connection.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
                 for header, value in headers:
@@ -7016,6 +7136,8 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
                 if body is not None or self.command in ("POST", "PUT", "PATCH"):
                     connection.putheader("Content-Length", str(len(body or b"")))
                 connection.endheaders(body or None)
+                body = None
+                self.release_body()
                 if connection.sock is not None:
                     connection.sock.settimeout(KEY_PROXY_READ_SECONDS)
                 response = connection.getresponse()
@@ -7062,11 +7184,61 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = handle_request
 
-    import threading
-    server = http.server.ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    server.active = 0  # requests being served, for --reload's drain
-    server.idle = threading.Condition()
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def __init__(self):
+            self.lock = threading.Condition()
+            self.draining = False
+            self.admitted = 0  # requests that may use their upstream
+            self.receiving = set()  # connections of all the others
+            self.body_bytes = 0
+            self.slots = threading.BoundedSemaphore(KEY_PROXY_CONNECTIONS)
+            super().__init__((host, port), Handler)
+
+        def process_request(self, request, address):
+            if not self.slots.acquire(blocking=False):
+                # In the accepting thread: never wait for this client.
+                request.setblocking(False)
+                with contextlib.suppress(OSError):
+                    request.send(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, address)
+            except BaseException:  # no thread started
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, address):
+            try:
+                super().process_request_thread(request, address)
+            finally:
+                self.slots.release()
+
+        def handle_error(self, request, address):
+            pass  # a client that went away; a traceback could show its request
+
+        def stop_reading(self, connection):
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RD)
+
+        def begin_drain(self):
+            # From here on no request is admitted. Those still arriving see
+            # the end of their input and are answered 503 now.
+            with self.lock:
+                self.draining = True
+                for connection in self.receiving:
+                    self.stop_reading(connection)
+
+        def finish_requests(self, seconds):
+            # After begin_drain: the refusals are sent, and admitted requests
+            # get up to seconds to finish.
+            with self.lock:
+                self.lock.wait_for(lambda: not self.receiving, timeout=2)
+                self.lock.wait_for(lambda: self.admitted == 0, timeout=seconds)
+
+    server = Server()
     return server
 
 
@@ -7489,6 +7661,7 @@ def serve_key_proxy(settings, auto):
         def run():
             state["draining"] = drain
             state["stopping"] = True
+            server.begin_drain()
             server.shutdown()
             server.server_close()
         threading.Thread(target=run, daemon=True).start()
@@ -7509,6 +7682,7 @@ def serve_key_proxy(settings, auto):
                     # Under the lock: a launch either leased before this
                     # check, or finds the port closed and starts a new one.
                     state["stopping"] = True
+                    server.begin_drain()
                     server.shutdown()
                     server.server_close()
                     key_proxy_log("no session uses the key proxy any more; stopping")
@@ -7527,8 +7701,7 @@ def serve_key_proxy(settings, auto):
         server.server_close()
         if state["draining"]:
             key_proxy_log("reloading: finishing requests in flight")
-            with server.idle:
-                server.idle.wait_for(lambda: server.active == 0, timeout=KEY_PROXY_DRAIN_SECONDS)
+        server.finish_requests(KEY_PROXY_DRAIN_SECONDS if state["draining"] else 0)
         with key_proxy_lock():
             record = key_proxy_read(KEY_PROXY_RECORD)
             if isinstance(record, dict) and record.get("pid") == me["pid"]:
