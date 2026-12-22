@@ -1770,6 +1770,110 @@ log("DONE")
                              "the exported system roots did not verify example.com")
             self.assertTrue(found["EXAMPLE_COM_LOCAL_CA_ONLY"].startswith("CERT"))
 
+    DIAGNOSTIC = r'''
+import base64, http.client, os, ssl, subprocess, sys, urllib.parse
+def log(text):
+    os.write(1, (text + "\n").encode())
+proxy = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+                              or os.environ.get("HTTP_PROXY") or os.environ["http_proxy"])
+credentials = base64.b64encode((urllib.parse.unquote(proxy.username or "") + ":"
+                                + urllib.parse.unquote(proxy.password or "")).encode()).decode()
+folder, rounds = sys.argv[1], int(sys.argv[2])
+for i in range(rounds):
+    connection = http.client.HTTPSConnection(proxy.hostname, proxy.port, context=ssl.create_default_context(),
+                                             timeout=20)
+    connection.set_tunnel("example.com", 443, headers={"Proxy-Authorization": "Basic " + credentials})
+    try:
+        connection.request("HEAD", "/")
+        connection.getresponse().read()
+        log("PYTHON_%d=OK" % i)
+    except ssl.SSLCertVerificationError as error:
+        log("PYTHON_%d=CERT %s" % (i, error.verify_message))
+    except OSError as error:
+        log("PYTHON_%d=ERROR %s" % (i, type(error).__name__))
+    finally:
+        connection.close()
+    chain = subprocess.run(["/usr/bin/curl", "-sk", "--max-time", "20", "-o", "/dev/null", "-w", "%{certs}",
+                            "https://example.com"], capture_output=True, text=True).stdout
+    with open(os.path.join(folder, "tunnel-%d.txt" % i), "w") as out:
+        out.write(chain)
+log("DONE")
+'''
+
+    @network
+    def test_e7_why_the_default_store_fails_through_the_tunnel(self):
+        # Diagnostic, recorded not asserted: Python's default store verifies
+        # example.com on the host but not through srt's tunnel. Compare the
+        # chains example.com sends on each path, and verify each distinct
+        # chain against both stores.
+        rounds = 10
+        folder = self.project / "e7-chains"
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder, True)
+        script = self.project / "e7_diagnostic.py"
+        script.write_text(self.DIAGNOSTIC)
+        captured = self.captured_launch("exec /usr/bin/python3 -I '" + str(script) + "' '" + str(folder) + "' "
+                                        + str(rounds))
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        self.assertIn("DONE", result.stdout.splitlines(), result.stdout + result.stderr)
+        import ssl
+        python = {"tunnel": re.findall(r"^PYTHON_\d+=(.*)$", result.stdout, re.M), "direct": []}
+        for i in range(rounds):
+            try:
+                with socket.create_connection(("example.com", 443), 20) as raw, \
+                        ssl.create_default_context().wrap_socket(raw, server_hostname="example.com"):
+                    python["direct"].append("OK")
+            except ssl.SSLCertVerificationError as error:
+                python["direct"].append("CERT " + str(error.verify_message))
+            (folder / ("direct-%d.txt" % i)).write_text(subprocess.run(
+                ["/usr/bin/curl", "-sk", "--max-time", "20", "-o", "/dev/null", "-w", "%{certs}",
+                 "https://example.com"], capture_output=True, text=True, timeout=60).stdout)
+        roots = folder / "system-roots.pem"
+        roots.write_text(subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                         "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                                        capture_output=True, text=True, check=True, timeout=60).stdout)
+        stores = {"default": ssl.get_default_verify_paths().cafile, "keychain": str(roots)}
+
+        def describe(pem):
+            out = subprocess.run(["/usr/bin/openssl", "x509", "-noout", "-subject", "-issuer"], input=pem,
+                                 capture_output=True, text=True).stdout
+            subject = re.search(r"CN ?= ?([^,/\n]+)", out.split("issuer", 1)[0])
+            return subject.group(1).strip() if subject else out.strip()[:60]
+
+        chains = {}  # chain (tuple of subjects) -> {"tunnel": n, "direct": n, "pems": [...]}
+        for path in ("tunnel", "direct"):
+            for i in range(rounds):
+                text = (folder / ("%s-%d.txt" % (path, i))).read_text() if (
+                    folder / ("%s-%d.txt" % (path, i))).exists() else ""
+                pems = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.S)
+                key = tuple(describe(p) for p in pems) or ("(no chain captured)",)
+                entry = chains.setdefault(key, {"tunnel": 0, "direct": 0, "pems": pems})
+                entry[path] += 1
+        lines = ["E7 diagnostic (Python %s; openssl command %s):" % (
+            ssl.OPENSSL_VERSION, subprocess.run(["/usr/bin/openssl", "version"], capture_output=True,
+                                                text=True).stdout.strip()),
+                 "Python default store, through srt's tunnel: " + ", ".join(
+                     "%s x%d" % (v, python["tunnel"].count(v)) for v in sorted(set(python["tunnel"]))),
+                 "Python default store, direct on the host:   " + ", ".join(
+                     "%s x%d" % (v, python["direct"].count(v)) for v in sorted(set(python["direct"])))]
+        for key, entry in chains.items():
+            verdicts = []
+            if entry["pems"]:
+                (folder / "leaf.pem").write_text(entry["pems"][0] + "\n")
+                (folder / "rest.pem").write_text("\n".join(entry["pems"][1:]) + "\n")
+                for name, store in stores.items():
+                    check = subprocess.run(["/usr/bin/openssl", "verify", "-CAfile", store]
+                                           + (["-untrusted", str(folder / "rest.pem")] if entry["pems"][1:] else [])
+                                           + [str(folder / "leaf.pem")], capture_output=True, text=True)
+                    reason = re.search(r"error (\d+) at (\d+) depth lookup: ?(.*)", check.stdout + check.stderr)
+                    verdicts.append(name + "=" + ("OK" if check.returncode == 0 else
+                                                  "error %s at depth %s: %s" % reason.groups() if reason else
+                                                  "FAILED"))
+            lines.append("chain %s: tunnel x%d, direct x%d; openssl verify %s"
+                         % (" <- ".join(key), entry["tunnel"], entry["direct"], "; ".join(verdicts)))
+        print("\n" + "\n".join(lines), file=sys.stderr)
+
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
