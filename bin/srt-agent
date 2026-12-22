@@ -7140,13 +7140,76 @@ def key_proxy_required(settings):
     return config
 
 
+# macOS lets every process of yours, sandboxed ones included, read the
+# environment another process was started with (sysctl KERN_PROCARGS2), for
+# as long as it runs, and removing a variable (os.environ.pop) does not
+# erase it there. A command started with keyProxy keys in its environment
+# (through keychain-env) therefore restarts itself at once without them,
+# before anything that can take long (an approval prompt, a key-proxy
+# start or reload), handing them over on a pipe whose descriptor this
+# variable names. Only the srt-agent command restarts (main() with argv from
+# sys.argv), never a caller of main() in this process.
+KEY_HANDOVER_ENV = "SRT_AGENT_KEY_HANDOVER_FD"
+KEY_HANDOVER_LIMIT = 65536
+HANDED_OVER_KEYS = {}  # variable -> key, read from the pipe; never in os.environ
+COMMAND_ARGV = None  # set by main() when it runs as the command
+
+
+def adopt_handed_over_keys():
+    # In the restarted command: read the keys from the pipe into memory.
+    value = os.environ.pop(KEY_HANDOVER_ENV, None)
+    if value is None:
+        return
+    if not value.isdigit():
+        fail("internal: the key handover descriptor is not a number")
+    fd = int(value)
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            fail("internal: the key handover descriptor is not a pipe")
+        data = b""
+        while len(data) <= KEY_HANDOVER_LIMIT:
+            chunk = os.read(fd, KEY_HANDOVER_LIMIT)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as error:
+        fail("internal: the key handover descriptor cannot be read: " + str(error))
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        keys = json.loads(data.decode()) if len(data) <= KEY_HANDOVER_LIMIT else None
+    except ValueError:
+        keys = None
+    if not isinstance(keys, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
+        fail("internal: the key handover is malformed")
+    HANDED_OVER_KEYS.update(keys)
+
+
+def restart_without_keys(config):
+    # The command, started with any of config's keys in its environment:
+    # restart it now without them (see KEY_HANDOVER_ENV). Returns if there
+    # are none, or when called in process.
+    present = {entry["env"]: os.environ[entry["env"]] for entry in config["keys"].values()
+               if os.environ.get(entry["env"])}
+    if not present or COMMAND_ARGV is None:
+        return
+    reader = key_proxy_key_pipe(present)
+    os.set_inheritable(reader, True)
+    env = {name: value for name, value in os.environ.items() if name not in present}
+    env[KEY_HANDOVER_ENV] = str(reader)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve())] + COMMAND_ARGV, env)
+
+
 def take_key_proxy_keys(config):
-    # Removes every keyProxy variable from this process's environment.
-    # Returns the ones that were set (variable -> key) and the names
-    # without a key.
+    # Removes every keyProxy variable from this process's environment, and
+    # takes the keys handed over to it. Returns the ones that were set
+    # (variable -> key) and the names without a key.
     found, missing = {}, []
     for name, entry in sorted(config["keys"].items()):
-        value = os.environ.pop(entry["env"], "")
+        value = os.environ.pop(entry["env"], "") or HANDED_OVER_KEYS.pop(entry["env"], "")
         if not value:
             missing.append(name + " (" + entry["env"] + ")")
         elif any(c in value for c in "\r\n\0"):
@@ -7223,6 +7286,7 @@ def key_proxy_for_launch(settings, agent):
     config = key_proxy_config(settings)
     if config is None or (config["agents"] is not None and AGENT_ALIASES.get(agent, agent) not in config["agents"]):
         return None, {}
+    restart_without_keys(config)
     return config, take_key_proxy_keys(config)[0]
 
 
@@ -7429,6 +7493,7 @@ def start_key_proxy(settings, reload=False):
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("key-proxy holds your API keys and must run outside the sandbox")
     config = key_proxy_required(settings)
+    restart_without_keys(config)  # a reload can wait for a drain
     key_env, missing = take_key_proxy_keys(config)
     if not key_env:
         fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
@@ -8893,7 +8958,10 @@ def default_shell(project):
 
 
 def main(argv=None):
+    global COMMAND_ARGV
     os.umask(0o077)
+    COMMAND_ARGV = list(sys.argv[1:]) if argv is None else None
+    adopt_handed_over_keys()  # first: the variable must not reach anything else
     args = parse_cli(sys.argv[1:] if argv is None else argv)
     settings = args.settings or os.environ.get("SRT_AGENT_SETTINGS") or str(account_home() / GLOBAL_SETTINGS)
     if not args.settings and not os.environ.get("SRT_AGENT_SETTINGS") and not os.path.lexists(settings):

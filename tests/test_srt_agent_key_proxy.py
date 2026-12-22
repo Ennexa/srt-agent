@@ -643,7 +643,7 @@ class AutoStartTest(Scratch):
         self.assertFalse(self.listening())
 
 
-class LaunchTest(unittest.TestCase):
+class LaunchScratch(unittest.TestCase):
     # srt-agent run --show: the agents keyProxy names get both entries.
     def setUp(self):
         self.base = Path(tempfile.mkdtemp()).resolve()
@@ -689,6 +689,8 @@ class LaunchTest(unittest.TestCase):
         self.assertFalse(network.get("allowLocalBinding", False))
         return network["allowedDomains"]
 
+
+class LaunchTest(LaunchScratch):
     def test_names_follow_the_sessions_policy(self):
         shown = self.show("pi")
         self.assertEqual(shown["key_proxy"]["names"], ["openai"])  # google's host is not allowed
@@ -726,6 +728,107 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("localhost.localdomain:40123", self.allowed("pi"))
         self.assertIn("127.0.0.1:40123", self.allowed("pi"))
         self.assertNotIn("localhost.localdomain:40123", self.allowed("claude"))
+
+
+class Restarted(Exception):
+    pass
+
+
+class KeyEnvironmentTest(LaunchScratch):
+    # macOS lets every process of yours, sandboxed ones included, read the
+    # environment another process was started with (sysctl KERN_PROCARGS2,
+    # E9), and os.environ.pop does not erase it there. With keyProxy keys in
+    # its environment, the command restarts itself at once without them,
+    # the keys on a pipe.
+
+    def as_command(self, arguments, environment):
+        # main() as the srt-agent command (argv from sys.argv), with execve
+        # captured: returns (path, argv, env, keys read from the pipe) or
+        # None when it did not restart.
+        captured = {}
+
+        def execve(path, argv, env):
+            captured.update(path=path, argv=argv, env=env)
+            fd = int(env[self.sa.KEY_HANDOVER_ENV])
+            captured["keys"] = json.loads(os.read(fd, 65536))
+            captured["inheritable"] = os.get_inheritable(fd)
+            os.close(fd)
+            raise Restarted()
+
+        with mock.patch.dict(os.environ, environment), mock.patch.object(self.sa.sys, "argv", ["srt-agent"] + arguments), \
+                mock.patch.object(self.sa.os, "execve", execve), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.sa.main()
+            except Restarted:
+                return captured
+        return None
+
+    def test_a_served_launch_restarts_without_the_keys(self):
+        restarted = self.as_command(["run", "--show", "pi"], {"TEST_OPENAI_KEY": "sk-real", "TEST_GOOGLE_KEY": "g"})
+        self.assertIsNotNone(restarted, "a launch with keys in its environment did not restart")
+        self.assertEqual(restarted["path"], sys.executable)
+        self.assertEqual(restarted["argv"], [sys.executable, "-I", str(SCRIPT.resolve()), "run", "--show", "pi"])
+        self.assertNotIn("TEST_OPENAI_KEY", restarted["env"])
+        self.assertNotIn("TEST_GOOGLE_KEY", restarted["env"])
+        self.assertNotIn("sk-real", json.dumps(restarted["env"]))
+        self.assertEqual(restarted["keys"], {"TEST_OPENAI_KEY": "sk-real", "TEST_GOOGLE_KEY": "g"})
+        self.assertTrue(restarted["inheritable"])
+
+    def test_without_keys_or_for_an_unserved_agent_it_does_not_restart(self):
+        self.assertIsNone(self.as_command(["run", "--show", "pi"], {}))
+        # claude is not served: its passEnv still gets the variable.
+        self.assertIsNone(self.as_command(["run", "--show", "claude"], {"TEST_OPENAI_KEY": "sk-real"}))
+
+    def test_called_in_process_it_never_restarts(self):
+        def execve(*args):
+            raise AssertionError("restarted")
+        with mock.patch.object(self.sa.os, "execve", execve):
+            self.show("pi")  # main(["run", ...]) with TEST_OPENAI_KEY set
+
+    def test_the_restarted_process_takes_the_keys_from_the_pipe(self):
+        reader, writer = os.pipe()
+        os.write(writer, json.dumps({"TEST_OPENAI_KEY": "sk-piped"}).encode())
+        os.close(writer)
+        with mock.patch.dict(os.environ, {self.sa.KEY_HANDOVER_ENV: str(reader)}):
+            self.sa.adopt_handed_over_keys()
+            self.assertNotIn(self.sa.KEY_HANDOVER_ENV, os.environ)
+        with self.assertRaises(OSError):
+            os.fstat(reader)  # closed once read
+        config = self.sa.key_proxy_required(str(self.home / ".config/srt-agent/config.jsonc"))
+        found, missing = self.sa.take_key_proxy_keys(config)
+        self.assertEqual(found, {"TEST_OPENAI_KEY": "sk-piped"})
+        self.assertNotIn("TEST_OPENAI_KEY", os.environ)
+        self.assertEqual(self.sa.take_key_proxy_keys(config)[0], {}, "the keys were kept after being taken")
+
+    def test_a_handover_descriptor_must_be_a_pipe(self):
+        path = self.base / "not-a-pipe"
+        path.write_text(json.dumps({"TEST_OPENAI_KEY": "sk"}))
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(lambda: os.close(fd) if self.is_open(fd) else None)
+        for value in (str(fd), "x", "-1"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {self.sa.KEY_HANDOVER_ENV: value}), \
+                    self.assertRaisesRegex(RuntimeError, "handover"):
+                self.sa.adopt_handed_over_keys()
+
+    @staticmethod
+    def is_open(fd):
+        try:
+            os.fstat(fd)
+            return True
+        except OSError:
+            return False
+
+    def test_key_proxy_detach_restarts_before_anything_else(self):
+        def locked():
+            raise AssertionError("took the key-proxy lock before restarting")
+        with mock.patch.object(self.sa, "key_proxy_lock", locked):
+            restarted = self.as_command(["key-proxy", "--detach"], {"TEST_OPENAI_KEY": "sk-real",
+                                                                     "SANDBOX_RUNTIME": "0"})
+        self.assertIsNotNone(restarted)
+        self.assertEqual(restarted["argv"][3:], ["key-proxy", "--detach"])
+        self.assertNotIn("TEST_OPENAI_KEY", restarted["env"])
+        self.assertEqual(restarted["keys"], {"TEST_OPENAI_KEY": "sk-real"})
 
 
 if __name__ == "__main__":
