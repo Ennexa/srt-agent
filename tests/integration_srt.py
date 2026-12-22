@@ -1978,6 +1978,164 @@ log("DONE")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ServicePolicyTest(unittest.TestCase):
+    """E8: the minimal service policy. srt settings written directly (the
+    service-policy builder does not exist yet), read denied from /, no
+    writes, no network. A workload like the services' (python3 -I, their
+    imports, one record read) finds the read grants it needs by removing
+    candidates one at a time; under the result, private paths are probed."""
+
+    # Generous to start with; the probe removes what is not needed, in this
+    # order, so a broad entry goes first when narrower ones suffice.
+    CANDIDATES = ["/Library/Developer/CommandLineTools", "/bin/sh", "/bin/bash", "/bin/zsh", "/usr/bin/python3", "/usr/bin/env", "/usr/lib", "/usr/share",
+                  "/usr/libexec", "/System/Library", "/System/Cryptexes/OS", "/System/Volumes/Preboot/Cryptexes/OS",
+                  "/Library/Developer/CommandLineTools/usr/bin",
+                  "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework",
+                  "/Library/Developer/CommandLineTools/usr/lib", "/private/var/db/xcode_select_link",
+                  "/private/var/select", "/private/etc", "/dev/null", "/dev/urandom", "/dev/random", "/dev/fd"]
+
+    WORKLOAD = r'''
+import os, sys
+import array, base64, errno, hashlib, http.client, json, select, signal, socket, ssl, stat, struct, time
+import urllib.parse
+def log(text):
+    os.write(1, (text + "\n").encode())
+log("IMPORTS=ok")
+with open(sys.argv[1]) as record:
+    log("RECORD=" + record.read().strip())
+def attempt(name, action):
+    try:
+        action()
+        log(name + "=ALLOWED")
+    except OSError as error:
+        log(name + "=DENIED " + type(error).__name__ + " " + (errno.errorcode.get(error.errno) or str(error)))
+def read(path):
+    def action():
+        if os.path.isdir(path):
+            os.listdir(path)
+        else:
+            open(path, "rb").close()
+    return action
+for item in sys.argv[3:]:
+    name, path = item.split("=", 1)
+    attempt("READ_" + name, read(path))
+def bind_unix(path):
+    def action():
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+        os.unlink(path)
+    return action
+runtime = sys.argv[2]
+if runtime != "-":
+    attempt("BIND_RUNTIME", bind_unix(os.path.join(runtime, "endpoint.sock")))
+    attempt("WRITE_RUNTIME", lambda: open(os.path.join(runtime, "file"), "w").close())
+attempt("BIND_TMP", bind_unix("/private/tmp/srt-agent-e8-%d.sock" % os.getpid()))
+attempt("BIND_TCP", lambda: socket.create_server(("127.0.0.1", 0)).close())
+log("DONE")
+'''
+
+    @classmethod
+    def setUpClass(cls):
+        SeatbeltTest.setUpClass.__func__(cls)
+        cls.work = cls.base / "e8"
+        cls.work.mkdir()
+        cls.script = cls.work / "workload.py"
+        cls.script.write_text(cls.WORKLOAD)
+        records = cls.work / "records"
+        records.mkdir()
+        cls.record = records / "authz"
+        cls.record.write_text("e8-record\n")
+        (records / "other").write_text("other record\n")
+        # Private places a service must not read.
+        outside = Path(tempfile.mkdtemp(prefix="srt-agent-e8-", dir="/private/tmp"))
+        cls.outside = outside
+        # The broker's runtime folder: short, as a Unix socket path must fit
+        # 104 bytes (the scratch folder's would not).
+        cls.runtime = outside / "rt"
+        cls.runtime.mkdir()
+        (outside / "project-file").write_text("project outside home\n")
+        state = cls.home / ".local/state/srt-agent/approvals"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "e8.json").write_text("{}\n")
+        cls.private = {"HOME": cls.home / "secret.txt", "HOME_LIST": cls.home,
+                       "PROJECT_OUTSIDE_HOME": outside / "project-file", "GLOBAL_CONFIG": cls.settings,
+                       "STATE": state / "e8.json", "PRIVATE_TMP": Path("/private/tmp"),
+                       "OTHER_RECORD": records / "other", "ROOT_LIST": Path("/")}
+        developer = os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools"
+        cls.env = {"PATH": "/usr/bin:/bin:" + str(Path(cls.srt).parent), "LC_ALL": "C", "DEVELOPER_DIR": developer}
+        # The xcrun stub, and the framework binary it runs.
+        real = subprocess.run(["/usr/bin/python3", "-I", "-c", "import os, sys; print(os.path.realpath(sys.executable))"],
+                              env=cls.env, capture_output=True, text=True, timeout=60).stdout.strip()
+        cls.interpreters = {"stub": "/usr/bin/python3", "framework": real}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.outside, ignore_errors=True)
+        SeatbeltTest.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+
+    def run_service(self, reads, runtime=False, probes=(), interpreter="/usr/bin/python3"):
+        # The workload under a hand-written service policy: reads, plus the
+        # script and the one record; with runtime, the broker's addition.
+        policy = {
+            "network": {"allowedDomains": [], "deniedDomains": [], "allowLocalBinding": False,
+                        "allowAllUnixSockets": False,
+                        "allowUnixSockets": [str(self.runtime)] if runtime else [], "allowMachLookup": []},
+            "filesystem": {"denyRead": ["/"], "allowRead": list(reads) + [str(self.script), str(self.record)],
+                           "allowWrite": [str(self.runtime)] if runtime else [], "denyWrite": []},
+            "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False, "allowAppleEvents": False,
+        }
+        path = self.work / "policy.json"
+        path.write_text(json.dumps(policy))
+        argv = [self.srt, "--settings", str(path), "--", interpreter, "-I", str(self.script), str(self.record),
+                str(self.runtime) if runtime else "-"] + ["%s=%s" % item for item in probes]
+        result = subprocess.run(argv, env=self.env, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=120)
+        found = dict(re.findall(r"^(\w+)=(.*)$", result.stdout, re.M))
+        found["_ok"] = "DONE" in result.stdout.splitlines() and found.get("RECORD") == "e8-record"
+        found["_stderr"] = result.stderr
+        return found
+
+    def test_e8_the_minimal_service_policy(self):
+        for label, interpreter in self.interpreters.items():
+            with self.subTest(interpreter=label):
+                self.minimal_policy(label, interpreter)
+
+    def minimal_policy(self, label, interpreter):
+        candidates = [c for c in self.CANDIDATES if os.path.lexists(c)]
+        full = self.run_service(candidates, interpreter=interpreter)
+        self.assertTrue(full["_ok"], "the workload does not run even with every candidate\n" + full["_stderr"])
+        minimal = list(candidates)
+        for candidate in candidates:
+            trial = [c for c in minimal if c != candidate]
+            if self.run_service(trial, interpreter=interpreter)["_ok"]:
+                minimal = trial
+        probes = [(name, str(path)) for name, path in self.private.items()]
+        result = self.run_service(minimal, probes=probes, interpreter=interpreter)
+        broker = self.run_service(minimal, runtime=True, probes=probes, interpreter=interpreter)
+        lines = ["E8 %s %s (srt %s): minimal read grants (beyond the script and one record): %s"
+                 % (label, interpreter, self.srt_version, minimal or "none"),
+                 "removed: " + ", ".join(c for c in candidates if c not in minimal),
+                 "service:  " + "; ".join("%s=%s" % (k, v) for k, v in result.items() if not k.startswith("_")),
+                 "broker:   " + "; ".join("%s=%s" % (k, v) for k, v in broker.items()
+                                          if k.startswith(("BIND", "WRITE")))]
+        print("\n" + "\n".join(lines), file=sys.stderr)
+        self.assertTrue(result["_ok"], "the minimal policy does not run the workload\n" + result["_stderr"])
+        for name in self.private:
+            if name == "ROOT_LIST":
+                continue  # recorded: top-level names, possibly listable as an ancestor of the grants
+            self.assertTrue(result.get("READ_" + name, "").startswith("DENIED"), name + " was readable: "
+                            + result.get("READ_" + name, "not probed"))
+        for name in ("BIND_TMP", "BIND_TCP"):
+            self.assertTrue(result[name].startswith("DENIED"), name)
+            self.assertTrue(broker[name].startswith("DENIED"), "broker " + name)
+        self.assertEqual(broker["BIND_RUNTIME"], "ALLOWED", "the broker cannot bind in its runtime folder")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
