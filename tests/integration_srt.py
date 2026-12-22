@@ -1770,6 +1770,98 @@ log("DONE")
                              "the exported system roots did not verify example.com")
             self.assertTrue(found["EXAMPLE_COM_LOCAL_CA_ONLY"].startswith("CERT"))
 
+    # Shared by the sandboxed script and the host side of the next test.
+    TUNNEL_VERIFY = r'''
+import base64, http.client, os, ssl, urllib.parse
+BUNDLE, FOLDER = "/private/etc/ssl/cert.pem", "/private/etc/ssl/certs"
+def stores():
+    # The default context and its two parts taken separately, and the
+    # bundle's bytes loaded in memory.
+    def only(**where):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(**where)
+        return context
+    with open(BUNDLE) as bundle:
+        data = bundle.read()
+    return {"default": ssl.create_default_context(), "cafile": only(cafile=BUNDLE),
+            "capath": only(capath=FOLDER), "cadata": only(cadata=data)}
+def tunnel_verify(proxy_url, context, host="example.com"):
+    proxy = urllib.parse.urlsplit(proxy_url)
+    credentials = base64.b64encode((urllib.parse.unquote(proxy.username or "") + ":"
+                                    + urllib.parse.unquote(proxy.password or "")).encode()).decode()
+    connection = http.client.HTTPSConnection(proxy.hostname, proxy.port, context=context, timeout=20)
+    connection.set_tunnel(host, 443, headers={"Proxy-Authorization": "Basic " + credentials})
+    try:
+        connection.request("HEAD", "/")
+        connection.getresponse().read()
+        return "OK"
+    except ssl.SSLCertVerificationError as error:
+        return "CERT " + str(error.verify_message)
+    except OSError as error:
+        return "ERROR " + type(error).__name__
+    finally:
+        connection.close()
+'''
+
+    SANDBOX_OR_TUNNEL = TUNNEL_VERIFY + r'''
+import sys
+def log(text):
+    os.write(1, (text + "\n").encode())
+proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ["HTTP_PROXY"]
+try:
+    log("FOLDER_LIST=ok %d entries" % len(os.listdir(FOLDER)))
+except OSError as error:
+    log("FOLDER_LIST=" + type(error).__name__)
+for name, context in stores().items():
+    log("SANDBOX_%s=%s; %d CAs" % (name.upper(), tunnel_verify(proxy_url, context),
+                                   context.cert_store_stats()["x509_ca"]))
+log("PROXY=" + proxy_url)
+go = sys.argv[1]
+for _ in range(600):
+    if os.path.exists(go):
+        break
+    __import__("time").sleep(0.1)
+'''
+
+    @network
+    def test_e7_sandbox_or_tunnel(self):
+        # Diagnostic, recorded not asserted. Python's default store fails
+        # through srt's tunnel from a sandbox, on the same chain it verifies
+        # directly on the host. Host Python through a live srt proxy
+        # separates the sandbox from the tunnel; the default context's two
+        # parts (CA file, CA folder) taken separately separate the store.
+        go = self.project / "e7-go"
+        script = self.project / "e7_sandbox_or_tunnel.py"
+        script.write_text(self.SANDBOX_OR_TUNNEL)
+        captured = self.captured_launch("exec /usr/bin/python3 -I '" + str(script) + "' '" + str(go) + "'")
+        process = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (go.touch(), process.communicate(timeout=60)))
+        output, deadline = "", time.monotonic() + 180
+        while "PROXY=" not in output and time.monotonic() < deadline:
+            ready, _, _ = select.select([process.stdout], [], [], 1)
+            if ready:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                output += chunk.decode(errors="replace")
+        found = re.search(r"^PROXY=(\S+)$", output, re.M)
+        self.assertIsNotNone(found, output)
+        namespace = {}
+        exec(self.TUNNEL_VERIFY, namespace)
+        lines = [line for line in output.splitlines() if not line.startswith("PROXY=")]
+        for name, context in namespace["stores"]().items():
+            lines.append("HOST_THROUGH_SRT_%s=%s" % (name.upper(), namespace["tunnel_verify"](found.group(1), context)))
+        import ssl
+        try:
+            with socket.create_connection(("example.com", 443), 20) as raw, \
+                    ssl.create_default_context().wrap_socket(raw, server_hostname="example.com"):
+                lines.append("HOST_DIRECT_DEFAULT=OK")
+        except ssl.SSLCertVerificationError as error:
+            lines.append("HOST_DIRECT_DEFAULT=CERT " + str(error.verify_message))
+        print("\nE7 sandbox or tunnel (srt %s, Python %s):\n" % (self.srt_version, ssl.OPENSSL_VERSION)
+              + "\n".join(lines), file=sys.stderr)
+
     DIAGNOSTIC = r'''
 import base64, http.client, os, ssl, subprocess, sys, urllib.parse
 def log(text):
