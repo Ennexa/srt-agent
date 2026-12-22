@@ -876,27 +876,47 @@ PROXY_CODE = r'''
 # credentials added, so srt's allowlist decides every connection, and a
 # refusal reaches the client as srt's own answer. CONNECT tunnels (https,
 # wss) are spliced after srt accepts them; plain http requests are sent
-# with "Connection: close", one request per connection.
-import base64, os, re, socket, sys, threading
+# with "Connection: close", one request per connection. Bounded: at most
+# MAX_CONNECTIONS at once, a request head complete within HEAD_SECONDS and
+# HEAD_LIMIT bytes, and no tunnel silent for longer than IDLE_SECONDS.
+import base64, os, re, select, socket, sys, threading, time
 from urllib.parse import unquote, urlsplit
 HEAD_LIMIT = 65536
+MAX_CONNECTIONS = 64
+HEAD_SECONDS = 2
+ANSWER_SECONDS = 120  # srt's answer to CONNECT, which waits for its own connect
+IDLE_SECONDS = 600
 TARGET = re.compile(r"[\x21-\x7e]+\Z")
 HOP_BY_HOP = (b"proxy-authorization", b"proxy-connection", b"connection", b"keep-alive")
 host, port = sys.argv[1], int(sys.argv[2])
 upstream = urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
 if upstream.scheme != "http" or not upstream.hostname or not upstream.port:
     sys.exit("srt-agent proxy: srt set no HTTP proxy (HTTPS_PROXY) in the sandbox")
-UPSTREAM = (upstream.hostname, upstream.port)
+UPSTREAM = ("127.0.0.1" if upstream.hostname == "localhost" else upstream.hostname, upstream.port)
 AUTH = b""
 if upstream.username is not None:
     token = (unquote(upstream.username) + ":" + unquote(upstream.password or "")).encode()
     AUTH = b"Proxy-Authorization: Basic " + base64.b64encode(token) + b"\r\n"
 
 
-def read_head(sock):
-    # (head without the blank line, bytes after it), or (None, b"").
+def log(message):
+    # A log that cannot be written (a closed terminal) must not cost a request.
+    try:
+        print("srt-agent proxy: " + message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def read_head(sock, seconds):
+    # (head without the blank line, bytes after it), or (None, b""). The
+    # whole head has to arrive in time, however it is split up.
     data = b""
+    deadline = time.monotonic() + seconds
     while b"\r\n\r\n" not in data:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None, b""
+        sock.settimeout(left)
         chunk = sock.recv(4096)
         if not chunk or len(data) + len(chunk) > HEAD_LIMIT:
             return None, b""
@@ -912,34 +932,53 @@ def reply(sock, status):
         pass
 
 
-def pump(source, sink):
-    try:
-        while True:
-            chunk = source.recv(65536)
-            if not chunk:
-                break
-            sink.sendall(chunk)
-    except OSError:
-        pass
-    try:
-        sink.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
-
-
 def splice(client, server):
-    back = threading.Thread(target=pump, args=(server, client), daemon=True)
-    back.start()
-    pump(client, server)
-    back.join()
+    # Both directions until each side has finished sending, or until neither
+    # moves a byte for IDLE_SECONDS. A side is read only once what it sent
+    # before has been passed on, so a slow reader holds at most one chunk.
+    other = {client: server, server: client}
+    pending = {client: b"", server: b""}  # still to be sent to that socket
+    reading = {client, server}
+    for sock in other:
+        sock.setblocking(False)
+
+    def finished(sock):
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    while True:
+        readers = [sock for sock in reading if not pending[other[sock]]]
+        writers = [sock for sock in pending if pending[sock]]
+        if not readers and not writers:
+            return
+        readable, writable, _ = select.select(readers, writers, [], IDLE_SECONDS)
+        if not readable and not writable:
+            return
+        for sock in writable:
+            try:
+                pending[sock] = pending[sock][sock.send(pending[sock]):]
+            except BlockingIOError:
+                continue
+        for sock in readable:
+            try:
+                chunk = sock.recv(65536)
+            except BlockingIOError:
+                continue
+            if chunk:
+                pending[other[sock]] = chunk
+            else:
+                reading.discard(sock)
+                finished(other[sock])
 
 
 def handle(client):
     server = None
     try:
-        head, rest = read_head(client)
+        head, rest = read_head(client, HEAD_SECONDS)
         if head is None:
             return
+        client.settimeout(IDLE_SECONDS)
         lines = head.split(b"\r\n")
         parts = lines[0].split(b" ")
         if len(parts) != 3 or not TARGET.match(parts[1].decode("latin-1")):
@@ -948,20 +987,24 @@ def handle(client):
         if method != b"CONNECT" and not target.lower().startswith(b"http://"):
             return reply(client, b"400 Bad Request")
         try:
-            server = socket.create_connection(UPSTREAM, timeout=30)
+            # Numeric and IPv4: no name lookup, which the sandbox may not allow.
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.settimeout(30)
+            server.connect(UPSTREAM)
         except OSError:
             return reply(client, b"502 Bad Gateway")
-        server.settimeout(None)
+        server.settimeout(IDLE_SECONDS)
         if method == b"CONNECT":
             server.sendall(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n" + AUTH + b"\r\n")
-            answer, extra = read_head(server)
+            answer, extra = read_head(server, ANSWER_SECONDS)
+            server.settimeout(IDLE_SECONDS)
             if answer is None:
                 return reply(client, b"502 Bad Gateway")
             status = answer.split(b"\r\n", 1)[0].split(b" ", 2)
             if len(status) < 2 or status[1] != b"200":
                 # srt's refusal (403 for a host not on the allowlist), as is.
-                print("srt-agent proxy: refused " + target.decode("latin-1") + " ("
-                      + b" ".join(status[1:]).decode("latin-1", "replace") + ")", file=sys.stderr, flush=True)
+                log("refused " + target.decode("latin-1") + " ("
+                    + b" ".join(status[1:]).decode("latin-1", "replace") + ")")
                 client.sendall(answer + b"\r\n\r\n" + extra)
                 return
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n" + extra)
@@ -982,8 +1025,11 @@ def handle(client):
                     sock.close()
                 except OSError:
                     pass
+        slots.release()
 
 
+slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+full = False
 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
@@ -996,8 +1042,26 @@ listener.listen(128)
 print("srt-agent proxy: listening on http://" + host + ":" + str(port) + "; Ctrl-C stops it", flush=True)
 try:
     while True:
-        connection, _ = listener.accept()
-        threading.Thread(target=handle, args=(connection,), daemon=True).start()
+        try:
+            connection, _ = listener.accept()
+        except OSError:  # reset before it was accepted, or out of descriptors
+            time.sleep(0.05)
+            continue
+        if not slots.acquire(blocking=False):
+            if not full:
+                log("all " + str(MAX_CONNECTIONS) + " connections are in use; refusing new ones (503)")
+            full = True
+            # Never waits: a small answer to a new connection fits its buffer.
+            connection.setblocking(False)
+            reply(connection, b"503 Service Unavailable")
+            connection.close()
+            continue
+        full = False
+        try:
+            threading.Thread(target=handle, args=(connection,), daemon=True).start()
+        except RuntimeError:  # no more threads
+            connection.close()
+            slots.release()
 except KeyboardInterrupt:
     pass
 '''

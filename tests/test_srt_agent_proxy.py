@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -118,20 +119,29 @@ class ForwarderTest(unittest.TestCase):
     def setUp(self):
         self.upstream = FakeSrtProxy()
         self.addCleanup(self.upstream.close)
+        self.start()
+
+    def start(self, **limits):
+        # The forwarder on a free port, with the given limits shortened.
+        code = self.code
+        for name, value in limits.items():
+            code, count = re.subn("(?m)^" + name + r" = \d+", name + " = " + str(value), code)
+            self.assertEqual(count, 1, name)
         self.port = free_port()
         env = {"PATH": "/usr/bin:/bin", "HTTPS_PROXY": self.upstream.url()}
-        self.process = subprocess.Popen([sys.executable, "-I", "-c", self.code, "127.0.0.1", str(self.port)],
+        self.process = subprocess.Popen([sys.executable, "-I", "-c", code, "127.0.0.1", str(self.port)],
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.process.stderr.close)
         self.addCleanup(self.process.stdout.close)
-        self.addCleanup(self.stop)
+        self.addCleanup(self.stop, self.process)
         line = self.process.stdout.readline().decode()
         self.assertIn("listening on http://127.0.0.1:" + str(self.port), line)
 
-    def stop(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+    def stop(self, process=None):
+        process = process or self.process
+        if process.poll() is None:
+            process.kill()
+            process.wait()
 
     def connect(self):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
@@ -193,6 +203,109 @@ class ForwarderTest(unittest.TestCase):
             head, _ = read_head(sock)
             self.assertTrue(head.startswith(b"HTTP/1.1 400"), (request, head))
         self.assertEqual(self.upstream.requests, [])
+
+    def tunnel(self, host=b"allowed.test:443"):
+        sock = self.connect()
+        sock.sendall(b"CONNECT " + host + b" HTTP/1.1\r\n\r\n")
+        head, _ = read_head(sock)
+        return sock, head
+
+    def closed_after(self, sock):
+        # Seconds until the forwarder closed sock without sending anything.
+        started = time.monotonic()
+        self.assertEqual(sock.recv(4096), b"")
+        return time.monotonic() - started
+
+    def test_the_limits_are_the_documented_ones(self):
+        for line in ("HEAD_LIMIT = 65536", "MAX_CONNECTIONS = 64", "HEAD_SECONDS = 2", "IDLE_SECONDS = 600"):
+            self.assertIn("\n" + line + "\n", self.code)
+
+    def test_srts_localhost_needs_no_name_lookup(self):
+        self.stop()
+        with mock.patch.object(self.upstream, "url", lambda: FakeSrtProxy.url(self.upstream)
+                               .replace("@127.0.0.1:", "@localhost:")):
+            self.start()
+        self.assertIn(b"200", self.tunnel()[1])
+        self.assertIn('"127.0.0.1" if upstream.hostname == "localhost"', self.code)
+
+    def test_a_request_head_must_arrive_in_time_however_it_is_split(self):
+        silent = self.connect()
+        started = time.monotonic()
+        self.assertLess(self.closed_after(silent), 4)
+        self.assertGreater(time.monotonic() - started, 1)
+        dripping = self.connect()
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            while time.monotonic() - started < 6:
+                dripping.sendall(b"C")
+                time.sleep(0.2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_a_head_over_the_limit_never_reaches_srt(self):
+        sock = self.connect()
+        with contextlib.suppress(OSError):
+            sock.sendall(b"CONNECT allowed.test:443 HTTP/1.1\r\nX: " + b"a" * 70000 + b"\r\n\r\n")
+        with contextlib.suppress(ConnectionError):
+            self.assertEqual(sock.recv(4096), b"")
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_connections_over_the_limit_get_503_until_one_ends(self):
+        self.stop()
+        self.start(MAX_CONNECTIONS=2)
+        first, head = self.tunnel()
+        self.assertIn(b"200", head)
+        self.assertIn(b"200", self.tunnel()[1])
+        for _ in range(2):
+            self.assertTrue(read_head(self.connect())[0].startswith(b"HTTP/1.1 503"))
+        first.sendall(b"still here")
+        self.assertEqual(first.recv(4096), b"echo:still here")
+        first.close()
+        deadline = time.monotonic() + 5
+        while True:
+            # Refused before the request is read, so the client may see a reset.
+            try:
+                head = self.tunnel()[1]
+            except ConnectionError:
+                head = b""
+            if b"200" in head or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertIn(b"200", head)
+        self.stop()
+        self.assertGreaterEqual(self.process.stderr.read().count(b"connections are in use"), 1)
+
+    def test_an_idle_tunnel_is_closed_and_a_busy_one_is_not(self):
+        self.stop()
+        self.start(IDLE_SECONDS=1)
+        idle, _ = self.tunnel()
+        busy, _ = self.tunnel()
+        started = time.monotonic()
+        while time.monotonic() - started < 2.5:
+            busy.sendall(b"x")
+            self.assertEqual(busy.recv(4096), b"echo:x")
+            time.sleep(0.2)
+        idle.settimeout(0.5)
+        self.assertEqual(idle.recv(4096), b"")
+
+    def test_a_large_transfer_with_a_slow_reader_is_complete(self):
+        sock, _ = self.tunnel()
+        data = os.urandom(3 * 1024 * 1024)
+
+        def send():
+            sock.sendall(data)
+            sock.shutdown(socket.SHUT_WR)
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        time.sleep(0.3)  # both directions fill up first
+        received = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+        sender.join(5)
+        self.assertEqual(received.replace(b"echo:", b""), data.replace(b"echo:", b""))
 
     def test_port_in_use_is_explained(self):
         result = subprocess.run([sys.executable, "-I", "-c", self.code, "127.0.0.1", str(self.port)],
