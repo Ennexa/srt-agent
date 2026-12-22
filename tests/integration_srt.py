@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -1566,6 +1567,208 @@ class KeyProxyPeerTest(unittest.TestCase):
             if record["X-Probe"]:
                 self.assertEqual(record["libproc"], [p for p in record["lsof"] if p != os.getpid()],
                                  "the stdlib lookup disagrees with lsof for " + record["X-Probe"])
+
+
+def make_test_certificates(folder):
+    # Two throwaway CAs made with the system openssl: "trusted" signs a
+    # localhost.localdomain leaf and a wrong.example leaf, "untrusted"
+    # signs another localhost.localdomain leaf. Returns {name: (cert, key)}
+    # plus "ca" -> the trusted CA's certificate.
+    folder = Path(folder)
+
+    def run(*args):
+        subprocess.run(["/usr/bin/openssl", *args], cwd=str(folder), check=True, capture_output=True, timeout=60)
+
+    for ca in ("trusted", "untrusted"):
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=srt-agent E7 " + ca,
+            "-keyout", ca + "-ca.key", "-out", ca + "-ca.pem", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign")
+    leaves = {}
+    for name, ca, host in (("good", "trusted", "localhost.localdomain"), ("wrong", "trusted", "wrong.example"),
+                           ("untrusted", "untrusted", "localhost.localdomain")):
+        (folder / (name + ".ext")).write_text("subjectAltName=DNS:" + host + "\nbasicConstraints=critical,CA:FALSE\n"
+                                              "extendedKeyUsage=serverAuth\n")
+        run("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + host, "-keyout", name + ".key",
+            "-out", name + ".csr")
+        run("x509", "-req", "-in", name + ".csr", "-CA", ca + "-ca.pem", "-CAkey", ca + "-ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", name + ".ext", "-out", name + ".pem")
+        leaves[name] = (folder / (name + ".pem"), folder / (name + ".key"))
+    leaves["ca"] = folder / "trusted-ca.pem"
+    return leaves
+
+
+class TLSStub:
+    """A TLS listener on 127.0.0.1 that answers every request with 200 and
+    keeps each request's raw bytes (handshake failures are counted)."""
+
+    def __init__(self, cert, key):
+        import ssl
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(str(cert), str(key))
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.requests, self.failed_handshakes = [], 0
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            connection.settimeout(10)
+            try:
+                with self.context.wrap_socket(connection, server_side=True) as tls:
+                    data = b""
+                    while b"\r\n\r\n" not in data and len(data) < 65536:
+                        chunk = tls.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    self.requests.append(data)
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            except OSError:
+                self.failed_handshakes += 1
+                connection.close()
+
+    def close(self):
+        self.listener.close()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class UpstreamTLSTest(unittest.TestCase):
+    """E7: the key server's upstream path. From a sandbox, http.client
+    with set_tunnel through srt's proxy and full certificate verification:
+    an allowed CONNECT works, a denied one is refused, a hostname mismatch
+    and an untrusted certificate fail verification, and the proxy
+    credentials never reach the upstream. TLS stubs on the host stand in
+    for the upstreams; example.com covers the system trust store when the
+    network probes run."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    CLIENT = r'''
+import base64, http.client, os, ssl, sys, urllib.parse
+def log(text):
+    os.write(1, (text + "\n").encode())
+proxy = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+                              or os.environ.get("HTTP_PROXY") or os.environ["http_proxy"])
+credentials = base64.b64encode((urllib.parse.unquote(proxy.username or "") + ":"
+                                + urllib.parse.unquote(proxy.password or "")).encode()).decode()
+log("PROXY_HAS_CREDENTIALS=%d" % bool(proxy.username))
+# What the default trust store is inside the sandbox.
+paths = ssl.get_default_verify_paths()
+log("DEFAULT_CAFILE=%s" % paths.cafile)
+try:
+    with open(paths.cafile or "/private/etc/ssl/cert.pem", "rb") as bundle:
+        log("DEFAULT_CAFILE_READ=ok %d bytes" % len(bundle.read()))
+except OSError as error:
+    log("DEFAULT_CAFILE_READ=" + type(error).__name__)
+log("DEFAULT_CAS=%d" % ssl.create_default_context().cert_store_stats()["x509_ca"])
+log("CA_ENV=" + (",".join(v + "=" + os.environ[v] for v in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+                                                            "CURL_CA_BUNDLE") if v in os.environ) or "none"))
+local = ssl.create_default_context(cafile=sys.argv[1])
+def attempt(name, host, port, context, authenticate=True):
+    connection = http.client.HTTPSConnection(proxy.hostname, proxy.port, context=context, timeout=20)
+    connection.set_tunnel(host, port, headers={"Proxy-Authorization": "Basic " + credentials} if authenticate else {})
+    try:
+        connection.request("GET", "/", headers={"X-Probe": name})
+        response = connection.getresponse()
+        response.read()
+        log(name + "=HTTP%d" % response.status)
+    except ssl.SSLCertVerificationError as error:
+        log(name + "=CERT " + str(error.verify_message))
+    except OSError as error:
+        log(name + "=ERROR " + type(error).__name__ + " " + str(error).replace("\n", " ")[:100])
+    finally:
+        connection.close()
+good, wrong, untrusted, denied = (int(p) for p in sys.argv[2:6])
+attempt("GOOD", "localhost.localdomain", good, local)
+attempt("MISMATCH", "localhost.localdomain", wrong, local)
+attempt("UNTRUSTED", "localhost.localdomain", untrusted, local)
+attempt("DENIED", "localhost.localdomain", denied, local)
+attempt("NO_PROXY_CREDENTIALS", "localhost.localdomain", good, local, authenticate=False)
+if sys.argv[6] == "1":
+    # The macOS system roots, exported on the host, loaded in memory: how
+    # the key server would get them (on its configuration pipe).
+    roots = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with open(sys.argv[7]) as exported:
+        roots.load_verify_locations(cadata=exported.read())
+    attempt("EXAMPLE_COM", "example.com", 443, ssl.create_default_context())
+    attempt("EXAMPLE_COM_KEYCHAIN_ROOTS", "example.com", 443, roots)
+    attempt("EXAMPLE_COM_LOCAL_CA_ONLY", "example.com", 443, local)
+log("DONE")
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+        original = self.settings.read_text()
+        self.addCleanup(self.settings.write_text, original)
+        folder = self.project / "e7-certs"  # the sandbox reads the trusted CA from here
+        folder.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.certs = make_test_certificates(folder)
+        self.stubs = {}
+        for name in ("good", "wrong", "untrusted", "denied"):
+            self.stubs[name] = TLSStub(*self.certs["good" if name == "denied" else name])
+            self.addCleanup(self.stubs[name].close)
+
+    def test_e7_verified_tls_through_srts_proxy(self):
+        config = json.loads(self.settings.read_text())
+        for name in ("good", "wrong", "untrusted"):  # not "denied"
+            port = str(self.stubs[name].port)
+            config["network"]["allowedDomains"] += ["localhost.localdomain:" + port, "127.0.0.1:" + port]
+        self.settings.write_text(json.dumps(config))
+        script = self.project / "e7_client.py"
+        script.write_text(self.CLIENT)
+        args = [str(self.certs["ca"])] + [str(self.stubs[n].port) for n in ("good", "wrong", "untrusted", "denied")]
+        args.append("0" if NETWORK == "0" else "1")
+        roots = self.project / "e7-certs/system-roots.pem"  # exported on the host
+        roots.write_text(subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                         "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                                        capture_output=True, text=True, check=True, timeout=60).stdout)
+        args.append(str(roots))
+        captured = self.captured_launch("exec /usr/bin/python3 -I '" + str(script) + "' "
+                                        + " ".join(shlex.quote(a) for a in args))
+        result = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        found = dict(re.findall(r"^(\w+)=(.*)$", result.stdout, re.M))
+        print("\nE7 (srt %s): " % self.srt_version + "; ".join(k + "=" + v for k, v in found.items())
+              + "\nstub requests/failed handshakes: " + ", ".join(
+                  "%s %d/%d" % (n, len(s.requests), s.failed_handshakes) for n, s in self.stubs.items()),
+              file=sys.stderr)
+        self.assertIn("DONE", result.stdout.splitlines(), result.stdout + result.stderr)
+        self.assertEqual(found["PROXY_HAS_CREDENTIALS"], "1", "srt gave no proxy credentials")
+        self.assertEqual(found["GOOD"], "HTTP200")
+        self.assertTrue(found["MISMATCH"].startswith("CERT"), found["MISMATCH"])
+        self.assertTrue(found["UNTRUSTED"].startswith("CERT"), found["UNTRUSTED"])
+        self.assertIn("403", found["DENIED"])
+        self.assertIn("407", found["NO_PROXY_CREDENTIALS"])
+        self.assertEqual(len(self.stubs["denied"].requests) + self.stubs["denied"].failed_handshakes, 0,
+                         "a denied CONNECT reached its upstream")
+        self.assertEqual([len(self.stubs[n].requests) for n in ("wrong", "untrusted")], [0, 0],
+                         "a request was sent over an unverified connection")
+        # Only GOOD's request reached an upstream: none of it is srt's.
+        password = urllib.parse.unquote(urllib.parse.urlsplit(
+            captured["env"].get("HTTPS_PROXY") or captured["env"].get("HTTP_PROXY") or "").password or "") or None
+        for request in self.stubs["good"].requests:
+            text = request.decode("latin-1")
+            self.assertNotIn("proxy-authorization", text.lower(), text)
+            if password:
+                self.assertNotIn(password, text, "the proxy password reached the upstream")
+        self.assertEqual(len(self.stubs["good"].requests), 1, "GOOD's request did not arrive exactly once")
+        if NETWORK != "0":
+            # The default store is recorded, not asserted: the first network
+            # run failed to verify with it inside the sandbox, though it
+            # verifies outside. The key server's path is the exported roots.
+            self.assertEqual(found["EXAMPLE_COM_KEYCHAIN_ROOTS"], "HTTP200",
+                             "the exported system roots did not verify example.com")
+            self.assertTrue(found["EXAMPLE_COM_LOCAL_CA_ONLY"].startswith("CERT"))
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
