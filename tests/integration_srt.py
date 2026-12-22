@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1355,6 +1356,216 @@ attempt("BIND_LISTED_IN_USE", bind(("127.0.0.1", listed)))
         if "allowLocalPorts" in table:
             self.assertEqual(table["allowLocalPorts"]["CONNECT_LISTED"], "ALLOWED")
             self.assertEqual(table["allowLocalPorts"]["CONNECT_UNRELATED"], "DENIED")
+
+
+def tcp_peer_pids(local_port, remote_port):
+    # Pids holding a TCP socket with this local and foreign port, from
+    # libproc through ctypes (stdlib only). Offsets: struct socket_fdinfo in
+    # the macOS SDK's sys/proc_info.h, the same on arm64 and x86_64.
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    count = libc.proc_listallpids(None, 0)
+    pids = (ctypes.c_int * (count + 256))()
+    count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+    found = set()
+    for pid in pids[:max(count, 0)]:
+        size = libc.proc_pidinfo(pid, 1, 0, None, 0)  # PROC_PIDLISTFDS
+        if size <= 0:
+            continue
+        fds = ctypes.create_string_buffer(size + 8 * 64)
+        size = libc.proc_pidinfo(pid, 1, 0, fds, len(fds))
+        for offset in range(0, max(size, 0) - 7, 8):
+            fd, kind = struct.unpack_from("iI", fds.raw, offset)  # struct proc_fdinfo
+            if kind != 2:  # PROX_FDTYPE_SOCKET
+                continue
+            info = ctypes.create_string_buffer(792)
+            if libc.proc_pidfdinfo(pid, fd, 3, info, 792) < 792:  # PROC_PIDFDSOCKETINFO
+                continue
+            family, = struct.unpack_from("i", info.raw, 184)
+            if struct.unpack_from("i", info.raw, 256)[0] != 2 or family not in (socket.AF_INET, socket.AF_INET6):
+                continue  # not SOCKINFO_TCP
+            fport, lport = struct.unpack_from("ii", info.raw, 264)
+            if socket.ntohs(lport & 0xFFFF) == local_port and socket.ntohs(fport & 0xFFFF) == remote_port:
+                found.add(pid)
+    return sorted(found)
+
+
+def lsof_peer_pids(local_port, remote_port):
+    # The same question answered by lsof, as ground truth.
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:" + str(local_port), "-FpPn"],
+                            capture_output=True, text=True, timeout=30)
+    found, pid = set(), None
+    for line in result.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and re.search(r":%d->[^:]+:%d$" % (local_port, remote_port), line):
+            found.add(pid)
+    return sorted(found)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class KeyProxyPeerTest(unittest.TestCase):
+    """E6: who is the TCP peer of a key-proxy request, can a stdlib method
+    name it, and can another sandbox use that path. A stub on the host
+    stands in for the key server; launches get the two entries
+    key_proxy_domains() adds. Records the peers; asserts only that the
+    stdlib method agrees with lsof."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+        original = self.settings.read_text()
+        self.addCleanup(self.settings.write_text, original)
+        self.records, self.lock = [], threading.Lock()
+        self.stub = socket.create_server(("127.0.0.1", 0))
+        self.port = self.stub.getsockname()[1]
+        self.addCleanup(self.stub.close)
+        thread = threading.Thread(target=self.serve, daemon=True)
+        thread.start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, peer = self.stub.accept()
+            except OSError:
+                return
+            with connection:
+                # Look the peer up while the connection is open.
+                record = {"peer_port": peer[1], "libproc": tcp_peer_pids(peer[1], self.port),
+                          "lsof": lsof_peer_pids(peer[1], self.port)}
+                connection.settimeout(10)
+                data = b""
+                with contextlib.suppress(OSError):
+                    while b"\r\n\r\n" not in data and len(data) < 65536:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                headers = data.decode("latin-1")
+                for name in ("X-Probe", "Authorization"):
+                    found = re.search(r"^" + name + r":\s*(.*?)\r?$", headers, re.M | re.I)
+                    record[name] = found.group(1) if found else None
+                with contextlib.suppress(OSError):
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                with self.lock:
+                    self.records.append(record)
+
+    def configure(self, key_proxy, agents=(AGENT,)):
+        config = json.loads(self.settings.read_text())
+        domains = [d for d in config["network"]["allowedDomains"] if not d.endswith(":" + str(self.port))]
+        if key_proxy:
+            domains += ["localhost.localdomain:" + str(self.port), "127.0.0.1:" + str(self.port)]
+        config["network"]["allowedDomains"] = domains
+        for agent in agents:
+            config["agents"].setdefault(agent, {"binary": "sh"})
+        self.settings.write_text(json.dumps(config))
+
+    def captured(self, agent, command):
+        captured = {}
+
+        def execve(path, argv, env):
+            captured.update(argv=argv, env=env)
+            raise Captured()
+
+        with mock.patch.object(os, "execve", execve), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.sa.main(["exec", "--settings", str(self.settings), "--project", str(self.project),
+                              "--no-pty-isolation", agent, "--", "/bin/sh", "-c", command])
+            except Captured:
+                pass
+        return captured
+
+    def request(self, label, token, proxy='"${HTTP_PROXY:-$http_proxy}"'):
+        return ("/usr/bin/curl -sS --max-time 20 -o /dev/null -w '" + label + "=%{http_code}\\n' -x " + proxy
+                + " -H 'X-Probe: " + label + "' -H 'Authorization: Bearer " + token + "' "
+                + "http://localhost.localdomain:" + str(self.port) + "/ || echo " + label + "=FAILED; ")
+
+    def ancestry(self, pid):
+        chain = []
+        while pid and pid > 1 and len(chain) < 8:
+            out = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True,
+                                 text=True).stdout.split(None, 1)
+            if len(out) < 2:
+                break
+            chain.append("%d %s" % (pid, os.path.basename(out[1].strip())))
+            pid = int(out[0])
+        return " <- ".join(chain)
+
+    def test_e6_the_peer_of_a_key_proxy_request(self):
+        go = self.project / "e6-go"
+        self.configure(True)
+        # A: makes its own request, then stays up so others can try its proxy.
+        a_command = ('echo "PROXY=${HTTP_PROXY:-$http_proxy}"; ' + self.request("A", "token-A")
+                     + "echo A_DONE; n=0; while [ ! -f '" + str(go) + "' ] && [ $n -lt 600 ]; do sleep 0.1; "
+                     "n=$((n+1)); done")
+        captured = self.captured(AGENT, a_command)
+        a = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: (go.touch(), a.communicate(timeout=60)))
+        # Raw reads: a buffered readline could hold lines select() no longer sees.
+        output, deadline = "", time.monotonic() + 60
+        while "A_DONE" not in output and time.monotonic() < deadline:
+            ready, _, _ = select.select([a.stdout], [], [], 1)
+            if ready:
+                chunk = os.read(a.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                output += chunk.decode(errors="replace")
+        self.assertIn("A_DONE", output, output)
+        a_proxy = re.search(r"^PROXY=(\S*)$", output, re.M).group(1)
+        self.assertTrue(a_proxy, "srt gave A no proxy\n" + output)
+        launches = {"A": a.pid}
+        # B: no key-proxy grant of its own; through A's proxy, with A's
+        # copied token, with and without the credentials srt puts in A's
+        # proxy URL. B1 with allowLocalBinding, B0 without.
+        a_bare = re.sub(r"//[^@/]*@", "//", a_proxy)
+        self.configure(False, ("probe-b",))
+        results = output
+        for label, network in (("B0", {}), ("B1", {"allowLocalBinding": True})):
+            self.write_project({"network": network} if network else {})
+            command = self.request(label + "-via-A", "token-A", "'" + a_proxy + "'") \
+                + self.request(label + "-via-A-no-credentials", "token-A", "'" + a_bare + "'") \
+                + self.request(label + "-own", "token-A")
+            captured = self.captured("probe-b", command)
+            b = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            results += b.stdout
+        # C: its own key-proxy grant, a token copied from A, its own proxy.
+        self.write_project({})
+        self.configure(True, ("probe-c",))
+        captured = self.captured("probe-c", self.request("C", "token-A"))
+        c = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        launches["C"] = c.pid
+        stdout, _ = c.communicate(timeout=120)
+        results += stdout
+        with self.lock:
+            records = list(self.records)
+        lines = ["E6 (srt %s): A's proxy %s (credentials in the URL: %s); launch pids %s"
+                 % (self.srt_version, a_bare, a_bare != a_proxy, launches),
+                 "client results: " + " ".join(r for r in re.findall(r"^[\w-]+=\S+$", results, re.M)
+                                               if not r.startswith("PROXY="))]
+        for record in records:
+            pids = record["libproc"]
+            owner = [name for name, pid in launches.items() if pid in pids]
+            lines.append("request %-30s token %-8s peer port %-5d libproc %s lsof %s = launch %s; %s" % (
+                record["X-Probe"] or "(no request)", (record["Authorization"] or "-").split()[-1], record["peer_port"], pids,
+                record["lsof"], owner or "none",
+                "; ".join(self.ancestry(pid) for pid in pids)))
+        print("\n" + "\n".join(lines), file=sys.stderr)
+        self.assertTrue(any(r["X-Probe"] == "A" for r in records), "A's request never reached the stub")
+        # srt's proxy also opens connections it closes without a request;
+        # they may be gone before either lookup runs, so only requests,
+        # whose connection stays open until the reply, are compared.
+        for record in records:
+            if record["X-Probe"]:
+                self.assertEqual(record["libproc"], [p for p in record["lsof"] if p != os.getpid()],
+                                 "the stdlib lookup disagrees with lsof for " + record["X-Probe"])
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
