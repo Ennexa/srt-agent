@@ -14,6 +14,7 @@ covers them. The /tmp folders and aliases a launch creates are removed afterward
 """
 import array
 import contextlib
+import copy
 import hashlib
 import importlib.machinery
 import io
@@ -2645,6 +2646,304 @@ while True:  # ignores its lifetime EOF
                 failures.append("a server that ignores TERM and EOF survived the group KILL")
         print("\nE21 (srt %s, supervisor group = its pid):\n" % self.srt_version + "\n".join(rows), file=sys.stderr)
         self.assertEqual(failures, [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class LogBoundTest(unittest.TestCase):
+    """E31: a server writing straight to its inherited log descriptor, under
+    RLIMIT_FSIZE set before srt starts, while it has a request to answer
+    (a connected socket passed over stdin, the E4c route). With SIGXFSZ at
+    its default action, ignored, and as Python starts: what stops the logging, whether the
+    request is still answered, the log's final size, and how srt (whose own
+    stderr is the same log, under the same limit) ends. Asserted: ignoring
+    SIGXFSZ, the write fails with EFBIG and the request is answered."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+
+    CAP = 256 * 1024
+
+    SERVER = r'''
+import array, errno, os, signal, socket, sys
+mode, cap, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+# Python itself starts with SIGXFSZ ignored; "default" restores the
+# system's default action (terminate), "ignored" sets it explicitly.
+if mode == "ignored":
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+elif mode == "default":
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+life = socket.socket(fileno=0)
+message, ancillary, flags, _ = life.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+fds = array.array("i")
+fds.frombytes(ancillary[0][2][:fds.itemsize])
+received = socket.socket(fileno=fds[0])
+os.write(1, b"R")
+try:
+    # The services' route is a pre-bound listener (E4c); "connected" is a
+    # connected socket handed over directly, recorded for comparison.
+    request = received.accept()[0] if kind == "listener" else received
+    asked = request.recv(4)
+    seen = repr(asked)
+except OSError as failure:
+    asked, seen = b"", "%s %s" % (type(failure).__name__, errno.errorcode.get(failure.errno, failure.errno))
+os.write(1, ("\nASKED=%s\n" % seen).encode())  # for the probe only: what the request read returned
+written, error, line = 0, "none", b"log line " + b"x" * 4086 + b"\n"
+while written < 4 * cap:
+    try:
+        written += os.write(2, line)
+    except OSError as failure:
+        error = errno.errorcode.get(failure.errno, str(failure.errno))
+        break
+request.sendall(b"ANSWER to %s after %d bytes logged, log error %s" % (asked, written, error.encode()))
+request.close()
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.work = Path(tempfile.mkdtemp(prefix="srt-agent-e31-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        (self.work / "server.py").write_text(self.SERVER)
+        self.env = {"PATH": "/usr/bin:/bin:" + str(Path(self.srt).parent), "LC_ALL": "C",
+                    "DEVELOPER_DIR": os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools"}
+        self.interpreter = subprocess.run(["/usr/bin/python3", "-I", "-c",
+                                           "import os, sys; print(os.path.realpath(sys.executable))"],
+                                          env=self.env, capture_output=True, text=True, timeout=60).stdout.strip()
+        (self.work / "policy.json").write_text(json.dumps({
+            "network": {"allowedDomains": [], "deniedDomains": [], "allowLocalBinding": False,
+                        "allowAllUnixSockets": False, "allowUnixSockets": [], "allowMachLookup": []},
+            "filesystem": {"denyRead": ["/"], "allowRead": [self.interpreter.split("/Versions/")[0], "/dev/urandom",
+                                                            str(self.work / "server.py")],
+                           "allowWrite": [], "denyWrite": []},
+            "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False, "allowAppleEvents": False}))
+
+    def run_server(self, mode, kind="listener"):
+        import resource
+        log_path = self.work / ("server-%s.log" % mode)
+        log = open(log_path, "wb")
+        self.addCleanup(log.close)
+
+        def limits():
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (self.CAP, self.CAP))
+
+        supervisor, server_end = socket.socketpair()
+        if kind == "listener":
+            request = socket.create_server(("127.0.0.1", 0))
+            client = socket.socket()
+        else:
+            client, request = socket.socketpair()
+        self.addCleanup(supervisor.close)
+        self.addCleanup(client.close)
+        process = subprocess.Popen([self.srt, "--settings", str(self.work / "policy.json"), "--", self.interpreter,
+                                    "-I", str(self.work / "server.py"), mode, str(self.CAP), kind],
+                                   env=self.env, cwd="/", stdin=server_end.fileno(), stdout=subprocess.PIPE,
+                                   stderr=log, preexec_fn=limits, start_new_session=True)
+        server_end.close()
+        address = request.getsockname() if kind == "listener" else None
+        supervisor.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [request.fileno()]))])
+        request.close()
+        ready, _, _ = select.select([process.stdout], [], [], 60)
+        readiness = os.read(process.stdout.fileno(), 1) if ready else b""
+        client.settimeout(60)
+        if address:
+            with contextlib.suppress(OSError):
+                client.connect(address)
+        answer = b""
+        sent = "ok"
+        try:
+            client.sendall(b"ping")
+        except OSError as error:
+            sent = type(error).__name__
+        with contextlib.suppress(OSError):  # the answer may be waiting even if the send failed
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                answer += chunk
+        if sent != "ok":
+            answer = ("(ping not sent: %s) " % sent).encode() + answer
+        supervisor.close()  # lifetime EOF
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            code = "still running after the lifetime EOF"
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, 9)
+        process.wait()
+        rest = b""
+        with contextlib.suppress(OSError):
+            rest = process.stdout.read()
+        asked = re.search(rb"ASKED=(.*)", rest)
+        answer += (b" [server's read: " + asked.group(1) + b"]") if asked else b" [server reported no read]"
+        process.stdout.close()
+        log.close()
+        head = log_path.read_bytes()[:600].decode(errors="replace")
+        head = "" if head.startswith("log line") else head.strip().replace("\n", " | ")
+        return readiness, answer.decode(errors="replace"), code, log_path.stat().st_size, head
+
+    def test_e31_the_log_bound(self):
+        import signal as signals
+        rows, results = [], {}
+        for mode, kind in (("python", "listener"), ("default", "listener"), ("ignored", "listener"),
+                           ("ignored", "connected")):
+            readiness, answer, code, size, head = self.run_server(mode, kind)
+            results[mode if kind == "listener" else kind] = (answer, code, size)
+            ended = code if isinstance(code, str) else ("killed by " + signals.Signals(-code).name) if code < 0 \
+                else "exit %d" % code
+            rows.append(("SIGXFSZ %-8s %-9s " % (mode, kind)) + "readiness %r; answer %r; srt %s; log %d bytes (cap %d)%s"
+                        % (readiness, answer or "none", ended, size, self.CAP,
+                           "; log starts: " + head if head else ""))
+        print("\nE31 (srt %s):\n" % self.srt_version + "\n".join(rows), file=sys.stderr)
+        answer, code, size = results["ignored"]
+        self.assertIn("log error EFBIG", answer, "ignoring SIGXFSZ, the write at the cap did not fail with EFBIG")
+        self.assertTrue(answer.startswith("ANSWER to ping"), "the request was not answered once logging stopped")
+        self.assertLessEqual(size, self.CAP)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ReceivedSocketPolicyTest(unittest.TestCase):
+    """E4c under the service policy. E4c passed under the agent policy; under
+    E8's minimal service policy (E31) an accept on a received listener
+    failed with ECONNABORTED and a received connected socket read as EOF.
+    The same server runs under each policy; each case hands it one socket
+    over stdin and records what the inbound operation returns. Recorded."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    SERVER = r'''
+import array, errno, os, socket, sys
+def log(text):
+    os.write(1, (text + "\n").encode())
+def failure(error):
+    return "%s %s" % (type(error).__name__, errno.errorcode.get(error.errno, error.errno))
+kind = sys.argv[1]
+channel = socket.socket(fileno=0)
+if kind == "stdin":
+    try:
+        log("RESULT=%r" % channel.recv(4))
+    except OSError as error:
+        log("RESULT=" + failure(error))
+    sys.exit(0)
+message, ancillary, flags, _ = channel.recvmsg(1, socket.CMSG_SPACE(array.array("i").itemsize))
+fds = array.array("i")
+fds.frombytes(ancillary[0][2][:fds.itemsize])
+received = socket.socket(fileno=fds[0])
+log("READY")
+try:
+    connection = received.accept()[0] if kind.endswith("listener") else received
+    data = connection.recv(4)
+    connection.sendall(b"pong")
+    log("RESULT=%r" % data)
+except OSError as error:
+    log("RESULT=" + failure(error))
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+        self.work = Path(tempfile.mkdtemp(prefix="srt-agent-e4c-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        # In the project: the agent policy reads it, the service ones name it.
+        self.script = self.project / "e4c_server.py"
+        self.script.write_text(self.SERVER)
+        self.env = {"PATH": "/usr/bin:/bin:" + str(Path(self.srt).parent), "LC_ALL": "C",
+                    "DEVELOPER_DIR": os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools"}
+        self.interpreter = subprocess.run(["/usr/bin/python3", "-I", "-c",
+                                           "import os, sys; print(os.path.realpath(sys.executable))"],
+                                          env=self.env, capture_output=True, text=True, timeout=60).stdout.strip()
+
+    def policies(self):
+        # name -> policy file. The agent policy is E4c's (srt-agent's own).
+        minimal = {
+            "network": {"allowedDomains": [], "deniedDomains": [], "allowLocalBinding": False,
+                        "allowAllUnixSockets": False, "allowUnixSockets": [], "allowMachLookup": []},
+            "filesystem": {"denyRead": ["/"], "allowRead": [self.interpreter.split("/Versions/")[0], "/dev/urandom",
+                                                            str(self.script)],
+                           "allowWrite": [], "denyWrite": []},
+            "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False, "allowAppleEvents": False}
+        variants = {"service (E8 minimal)": minimal,
+                    "service + allowedDomains": copy.deepcopy(minimal),
+                    "service + allowLocalBinding": copy.deepcopy(minimal)}
+        variants["service + allowedDomains"]["network"]["allowedDomains"] = ["example.com"]
+        variants["service + allowLocalBinding"]["network"]["allowLocalBinding"] = True
+        files = {"agent (E4c)": self.captured_launch("true")["argv"][2]}
+        for name, policy in variants.items():
+            path = self.work / (re.sub(r"\W+", "-", name) + ".json")
+            path.write_text(json.dumps(policy))
+            files[name] = str(path)
+        return files
+
+    def attempt(self, policy, kind, keep=False):
+        # keep: the test holds its own copy of the handed socket until the
+        # server answers (as E4c did), instead of closing it once sent.
+        supervisor, server_end = socket.socketpair()
+        self.addCleanup(supervisor.close)
+        handed, client, address, client_error = None, None, None, None
+        if kind == "tcp listener":
+            handed = socket.create_server(("127.0.0.1", 0))
+            address, client = handed.getsockname(), socket.socket()
+        elif kind == "unix listener":
+            handed = socket.socket(socket.AF_UNIX)
+            address = str(self.work / ("l%d.sock" % (time.monotonic_ns() % 100000)))
+            handed.bind(address)
+            handed.listen()
+            client = socket.socket(socket.AF_UNIX)
+        elif kind == "connected":
+            client, handed = socket.socketpair()
+        process = subprocess.Popen([self.srt, "--settings", policy, "--", self.interpreter, "-I", str(self.script),
+                                    "stdin" if kind == "stdin" else kind.replace(" ", "-")],
+                                   env=self.env, cwd="/", stdin=server_end.fileno(), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        server_end.close()
+        try:
+            if kind == "stdin":
+                supervisor.sendall(b"ping")
+            else:
+                supervisor.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                             array.array("i", [handed.fileno()]))])
+                if not keep:
+                    handed.close()
+                select.select([process.stdout], [], [], 60)
+                client.settimeout(30)
+                try:
+                    if address:
+                        client.connect(address)
+                    client.sendall(b"ping")
+                except OSError as error:
+                    client_error = type(error).__name__
+            stdout, stderr = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, 9)
+            stdout, stderr = process.communicate()
+        finally:
+            if client:
+                client.close()
+            if handed:
+                handed.close()
+        found = re.search(rb"^RESULT=(.*)$", stdout, re.M)
+        result = found.group(1).decode() if found else "no result (exit %s, stdout %r): %s" % (
+            process.returncode, stdout.decode(errors="replace").strip()[:60],
+            " / ".join(line for line in stderr.decode(errors="replace").strip().splitlines()
+                       if "xcrun_db" not in line and "/private/var/select" not in line)[-200:])
+        return result + (" [client: %s]" % client_error if client_error else "")
+
+    def test_e4c_received_sockets_under_each_policy(self):
+        kinds = [("stdin", False)] + [(kind, keep) for kind in ("tcp listener", "unix listener", "connected")
+                                      for keep in (False, True)]
+        rows = []
+        for name, policy in self.policies().items():
+            results = {("%s %s" % (kind, "kept" if keep else "closed") if kind != "stdin" else kind):
+                       self.attempt(policy, kind, keep) for kind, keep in kinds}
+            rows.append("%-28s " % name + "; ".join("%s %s" % item for item in results.items()))
+            print("\nE4c " + rows[-1], file=sys.stderr, flush=True)
+        print("\nE4c under each policy (srt %s; b'ping' means the inbound read worked; closed/kept: the "
+              "sender's own copy after sending):\n" % self.srt_version
+              + "\n".join(rows), file=sys.stderr)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
