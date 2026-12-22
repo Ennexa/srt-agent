@@ -6,6 +6,7 @@ srt's proxy forwards localhost.localdomain is tests/probe_localdomain_route.sh.
 Run: make test   (or: /usr/bin/python3 -I tests/test_srt_agent_key_proxy.py)
 """
 import contextlib
+import fcntl
 import hashlib
 import http.client
 import http.server
@@ -14,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -641,6 +643,258 @@ class AutoStartTest(Scratch):
         errors = self.ensure(self.session(), {})
         self.assertIn("not running and this launch has no keys", errors)
         self.assertFalse(self.listening())
+
+
+class ContractTest(Scratch):
+    """The startup and reload contract of the sandboxed key proxy (plan 7.2),
+    by behaviour only: which instance serves, what a returned token can do,
+    what is left behind. Real processes; launches are forked, each with its
+    own pid. Tests marked expectedFailure state what today's code does not
+    do yet: once it does, they fail as unexpected successes, and the mark
+    goes."""
+
+    SLOW = "import time; time.sleep(2)\n"
+    BROKEN = "raise SystemExit('broken on purpose')\n"
+    KEYS = {"TEST_OPENAI_KEY": "sk", "TEST_GOOGLE_KEY": "g"}  # both, for known()
+
+    def setUp(self):
+        super().setUp()
+        self.prelude = ""  # run first by every server started from now on
+        real = self.sa.key_proxy_command
+
+        def command(settings, auto):
+            argv = real(settings, auto)
+            return [self.note_pid() + self.prelude + part if part == WRAPPER else part for part in argv]
+        self.sa.key_proxy_command = command
+        self.addCleanup(self.stop_servers)
+
+    def note_pid(self):
+        return "import os, sys; open(sys.argv[2] + '/server-' + str(os.getpid()), 'w').close()\n"
+
+    def servers(self):
+        # Every server process started, and those still running.
+        pids = [int(path.name.split("-")[1]) for path in self.home.glob("server-*")]
+        return pids, [pid for pid in pids if self.sa.process_start(pid) is not None]
+
+    def stop_servers(self):
+        for pid in self.servers()[1]:
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+
+    def known(self, token):
+        # Whether the serving instance knows this session: a key name it may
+        # not use is refused with 403, an unknown token with 401. Nothing
+        # goes upstream. None: nothing answers.
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            connection.request("POST", "/models", body=b"{}", headers={
+                "Host": "127.0.0.1:" + str(self.port), "X-SRT-Agent-Key-Proxy": token,
+                "x-goog-api-key": "srt-agent-key-proxy:google"})
+            return {403: True, 401: False}[connection.getresponse().status]
+        except OSError:
+            return None
+        finally:
+            connection.close()
+
+    def fork(self, action):
+        # action in a process of its own, which then lives on like a session.
+        # Returns (pid, a function that waits for the action's result).
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(reader)
+                sys.stderr = io.StringIO()
+                try:
+                    result = action()
+                except (Exception, SystemExit) as error:
+                    result = {"error": repr(error)}
+                os.write(writer, json.dumps(result).encode())
+                os.close(writer)
+                time.sleep(120)
+            finally:
+                os._exit(0)
+        os.close(writer)
+        self.addCleanup(self.end, pid)
+        output = os.fdopen(reader, "rb")
+        self.addCleanup(output.close)
+
+        def result(seconds=30):
+            ready, _, _ = select.select([output], [], [], seconds)
+            self.assertTrue(ready, "no result; log:\n" + self.log())
+            return json.loads(output.read() or b"{}")
+        return pid, result
+
+    def end(self, pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+        with contextlib.suppress(OSError):
+            os.waitpid(pid, 0)
+
+    def launch(self, keys=True):
+        # A launch, as main() makes one; its token is tried at once.
+        config = self.sa.key_proxy_required(str(self.config))
+
+        def action():
+            token = self.sa.ensure_key_proxy(str(self.config), config, self.KEYS if keys else {},
+                                             ["openai"])
+            return {"token": token, "known": self.known(token)}
+        return self.fork(action)
+
+    def reload(self):
+        os.environ.update(self.KEYS)
+        return self.command("--reload")
+
+    def assertOneServer(self):
+        self.wait_for(lambda: len(self.servers()[1]) == 1)
+        self.assertEqual(self.record()["pid"], self.servers()[1][0])
+
+    # 1. Concurrent launches produce exactly one serving instance.
+    def test_concurrent_launches_share_one_instance(self):
+        started = time.monotonic()
+        launches = [self.launch()[1] for _ in range(4)]
+        results = [result() for result in launches]
+        self.assertTrue(all(r.get("known") for r in results), results)
+        self.assertLess(time.monotonic() - started, self.sa.KEY_PROXY_START_SECONDS)
+        self.assertEqual(len(self.servers()[0]), 1)
+        self.assertOneServer()
+        self.assertTrue(all(self.known(r["token"]) for r in results))
+
+    # 2. No process waits for a lock that the process it waits on needs.
+    @unittest.expectedFailure  # today the starter holds the lock until it listens
+    def test_the_lock_is_free_while_an_instance_starts(self):
+        self.prelude = self.SLOW
+        _, result = self.launch()
+        self.wait_for(lambda: self.servers()[0])
+        fd = os.open(self.sa.key_proxy_state() / self.sa.KEY_PROXY_LOCK, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+
+        def free():
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+        found = False
+        while not found and not self.listening():
+            found = free()
+            time.sleep(0.05)
+        self.assertTrue(result().get("known"))
+        self.assertTrue(found, "held for the whole start")
+
+    # 3, 4. A returned token works at once, however long the start took.
+    def test_a_token_works_as_soon_as_it_is_returned(self):
+        self.prelude = self.SLOW
+        first = self.launch()[1]
+        self.wait_for(lambda: self.servers()[0])
+        second = self.launch(keys=False)[1]  # waits for the first one's start
+        self.assertEqual((first().get("known"), second().get("known")), (True, True))
+
+    # 3. No token is returned without an instance that can authorize it.
+    @unittest.expectedFailure  # today the launch goes on with a warning
+    def test_no_token_without_an_instance(self):
+        self.sa.KEY_PROXY_START_SECONDS = 2
+        self.prelude = self.BROKEN
+        result = self.launch()[1]()
+        self.assertNotIn("token", result)
+
+    # 5. A failed initialization leaves no serving record.
+    def test_a_failed_start_leaves_nothing_serving(self):
+        self.sa.KEY_PROXY_START_SECONDS = 2
+        self.prelude = self.BROKEN
+        os.environ.update(self.KEYS)
+        with self.assertRaises(SystemExit) as stopped:
+            self.command("--detach")
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIsNone(self.sa.key_proxy_running())
+        self.assertFalse(self.sa.key_proxy_serving(self.port))
+        # Nor anything that stops the next one.
+        self.sa.KEY_PROXY_START_SECONDS = 10
+        self.prelude = ""
+        self.assertTrue(self.launch()[1]().get("known"))
+        self.assertOneServer()
+
+    # 6. Reload keeps the mode and the leases.
+    def test_reload_keeps_the_mode_and_the_sessions(self):
+        for auto in (True, False):
+            with self.subTest(auto=auto):
+                if not auto:
+                    os.environ.update(self.KEYS)
+                    self.command("--stop")
+                    self.wait_for(lambda: not self.servers()[1])
+                    self.command("--detach")
+                token = self.launch()[1]()["token"]
+                old = self.record()["pid"]
+                self.reload()
+                self.assertTrue(self.known(token), "the reloaded instance does not know the session")
+                self.assertNotEqual(self.record()["pid"], old)
+                self.assertIs(self.record()["auto"], auto)
+                self.assertOneServer()
+
+    def test_a_failed_reload_serves_nothing_and_keeps_the_sessions(self):
+        token = self.launch()[1]()["token"]
+        self.sa.KEY_PROXY_START_SECONDS = 2
+        self.prelude = self.BROKEN
+        with self.assertRaises(SystemExit):
+            self.reload()
+        self.assertFalse(self.listening())
+        self.assertFalse(self.sa.key_proxy_serving(self.port))
+        self.assertEqual(len(self.sa.key_proxy_live_leases()), 1)
+        self.sa.KEY_PROXY_START_SECONDS = 10
+        self.prelude = ""
+        self.reload()
+        self.assertTrue(self.known(token))
+        self.assertOneServer()
+
+    @unittest.expectedFailure  # today it waits for the first, then reloads again
+    def test_a_second_reload_during_one_is_refused(self):
+        self.assertTrue(self.launch()[1]().get("known"))
+        self.prelude = self.SLOW
+        first = self.fork(lambda: {"said": self.reload()})[1]
+        self.wait_for(lambda: len(self.servers()[0]) == 2)
+        try:
+            with self.assertRaises((RuntimeError, SystemExit)):
+                self.reload()
+        finally:
+            self.assertIn("said", first())
+
+    # 7. An instance whose server is gone is not advertised as usable.
+    def test_a_killed_server_is_replaced_by_the_next_launch(self):
+        token = self.launch()[1]()["token"]
+        old = self.record()["pid"]
+        os.kill(old, 9)
+        self.wait_for(lambda: self.sa.process_start(old) is None)
+        self.assertFalse(self.sa.key_proxy_serving(self.port))
+        self.assertTrue(self.launch()[1]().get("known"))
+        self.assertTrue(self.known(token), "the earlier session was lost with the server")
+        self.assertOneServer()
+
+    @unittest.expectedFailure  # today a live pid and any listener are enough
+    def test_a_live_pid_and_another_listener_are_not_an_instance(self):
+        other = socket.create_server(("127.0.0.1", self.port))
+        self.addCleanup(other.close)
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {
+            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()), "port": self.port, "auto": True})
+        # stop_any would otherwise kill the recorded process: this one.
+        self.addCleanup((self.sa.key_proxy_state() / self.sa.KEY_PROXY_RECORD).unlink)
+        config = self.sa.key_proxy_required(str(self.config))
+        with self.assertRaises(RuntimeError):
+            self.sa.ensure_key_proxy(str(self.config), config, self.KEYS, ["openai"])
+
+    # 8. A starter that dies after spawning, and a second one.
+    def test_a_starter_that_dies_leaves_one_instance_in_the_end(self):
+        self.prelude = self.SLOW
+        dying, _ = self.launch()
+        self.wait_for(lambda: self.servers()[0])
+        self.end(dying)
+        self.assertFalse(self.listening(), "the first server was not slow enough for this test")
+        self.prelude = ""
+        result = self.launch()[1]()
+        self.assertTrue(result.get("known"), result)
+        time.sleep(2.5)  # the first server has woken up by now
+        self.assertOneServer()
+        self.assertTrue(self.known(result["token"]))
 
 
 class LaunchScratch(unittest.TestCase):
