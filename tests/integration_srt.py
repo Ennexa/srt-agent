@@ -2136,6 +2136,178 @@ log("DONE")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ServiceSecretTest(unittest.TestCase):
+    """E9: what another sandbox can see of a service's secrets and of an
+    agent's, and whether the supervisor's resource limits reach the server
+    through srt. Visibility is recorded; the pipe secret staying invisible,
+    the log staying unreadable and the limits being inherited are asserted."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    LOG_CAP = 4 << 20
+
+    SERVER = r'''
+import os, resource, sys, time
+secret = sys.stdin.buffer.read()  # the configuration pipe, held in memory only
+core, fsize = resource.getrlimit(resource.RLIMIT_CORE), resource.getrlimit(resource.RLIMIT_FSIZE)
+os.write(2, b"server log line\n")
+os.write(1, ("CORE=%d,%d FSIZE=%d,%d PIPE_BYTES=%d\nREADY\n" % (core + fsize + (len(secret),))).encode())
+time.sleep(120)
+'''
+
+    # What ps reads, without ps (setuid, so not runnable in a sandbox):
+    # every pid libproc lists, then each one's argv and environment through
+    # sysctl KERN_PROCARGS2.
+    OBSERVER = r'''
+import ctypes, os, struct, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+def log(text):
+    os.write(1, (text + "\n").encode())
+with open(sys.argv[1]) as listed:  # a file, so no command line carries the values
+    marks = [line.rstrip("\n").split("=", 1) for line in listed if "=" in line]
+count = libc.proc_listallpids(None, 0)
+pids = (ctypes.c_int * (max(count, 0) + 256))()
+count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+log("PIDS=%d errno %d" % (count, ctypes.get_errno()))
+argmax, size = ctypes.c_int(0), ctypes.c_size_t(4)
+libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0)  # KERN_ARGMAX
+readable, refused, found = 0, 0, {name: [] for name, _ in marks}
+for pid in pids[:max(count, 0)]:
+    buffer, length = ctypes.create_string_buffer(max(argmax.value, 1 << 16)), ctypes.c_size_t(max(argmax.value, 1 << 16))
+    if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buffer, ctypes.byref(length), None, 0) != 0:  # KERN_PROCARGS2
+        refused += 1
+        continue
+    readable += 1
+    data = buffer.raw[:length.value]
+    for name, value in marks:
+        if value.encode() in data:
+            found[name].append(pid)
+log("PROCARGS readable %d refused %d (own pid %d)" % (readable, refused, os.getpid()))
+for name, where in found.items():
+    log("SEEN_%s=%s" % (name, ",".join(map(str, where)) or "no"))
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+
+    def wait_for(self, process, marker, timeout=60):
+        output, deadline = "", time.monotonic() + timeout
+        while marker not in output and time.monotonic() < deadline:
+            ready, _, _ = select.select([process.stdout], [], [], 1)
+            if ready:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                output += chunk.decode(errors="replace")
+        self.assertIn(marker, output, "no " + marker)
+        return output
+
+    def stop(self, process):
+        # srt and its sandboxed child: the whole group (killing srt alone
+        # leaves the child holding the pipes).
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, 9)
+        process.wait()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream:
+                stream.close()
+
+    def test_e9_service_and_agent_secrets_and_limits(self):
+        import resource
+        marks = {name: "srt-agent-e9-" + name + "-" + os.urandom(8).hex()
+                 for name in ("service-env", "service-pipe", "agent-token")}
+        # The service, as a supervisor would start it: E8's minimal policy,
+        # limits set before exec, its log on a host-only file.
+        work = Path(tempfile.mkdtemp(prefix="srt-agent-e9-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, work, True)
+        script = work / "server.py"
+        script.write_text(self.SERVER)
+        real = subprocess.run(["/usr/bin/python3", "-I", "-c", "import os, sys; print(os.path.realpath(sys.executable))"],
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+        framework = real.split("/Versions/")[0]
+        policy = work / "policy.json"
+        policy.write_text(json.dumps({
+            "network": {"allowedDomains": [], "deniedDomains": [], "allowLocalBinding": False,
+                        "allowAllUnixSockets": False, "allowUnixSockets": [], "allowMachLookup": []},
+            "filesystem": {"denyRead": ["/"], "allowRead": [framework, "/dev/urandom", str(script)],
+                           "allowWrite": [], "denyWrite": []},
+            "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False, "allowAppleEvents": False}))
+        log_dir = self.home / ".local/state/srt-agent/logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "e9-service.log"
+        log = open(log_path, "wb")
+        self.addCleanup(log.close)
+
+        def limits():
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (self.LOG_CAP, self.LOG_CAP))
+
+        env = {"PATH": "/usr/bin:/bin:" + str(Path(self.srt).parent), "LC_ALL": "C",
+               "DEVELOPER_DIR": os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools",
+               "E9_SERVICE_SECRET": marks["service-env"]}
+        service = subprocess.Popen([self.srt, "--settings", str(policy), "--", real, "-I", str(script)], env=env,
+                                   cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                   preexec_fn=limits, start_new_session=True)
+        self.addCleanup(self.stop, service)
+        service.stdin.write(marks["service-pipe"].encode())
+        service.stdin.close()
+        service_output = self.wait_for(service, "READY")
+        # Agent B: an ordinary launch holding a token in its environment.
+        captured = self.captured_launch('echo "PROXY=${HTTP_PROXY:-$http_proxy}"; echo B_READY; sleep 120')
+        captured["env"]["E9_AGENT_TOKEN"] = marks["agent-token"]
+        agent = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+        self.addCleanup(self.stop, agent)
+        agent_output = self.wait_for(agent, "B_READY")
+        proxy = urllib.parse.urlsplit(re.search(r"^PROXY=(\S*)$", agent_output, re.M).group(1))
+        marks["agent-proxy-password"] = urllib.parse.unquote(proxy.password or "") or "(none)"
+        # Observer C: another ordinary launch. It reads the markers from a
+        # file, so none is in any process's arguments.
+        observer = self.project / "e9_observer.py"
+        observer.write_text(self.OBSERVER)
+        listed = self.project / "e9_markers"
+        listed.write_text("".join(name + "=" + mark + "\n" for name, mark in marks.items()))
+        observe = ("/bin/ps -A >/dev/null 2>&1; echo PS_RC=$?; "
+                   "/usr/bin/python3 -I '" + str(observer) + "' '" + str(listed) + "'; "
+                   "cat '" + str(log_path) + "' >/dev/null 2>&1 && echo LOG=READ || echo LOG=DENIED; "
+                   "cat '" + str(script) + "' >/dev/null 2>&1 && echo SCRIPT=READ || echo SCRIPT=DENIED")
+        captured = self.captured_launch(observe)
+        seen = subprocess.run(captured["argv"], env=captured["env"], cwd=str(self.project), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=120).stdout
+        own = set()
+        visible = {}
+        for name in marks:
+            where = re.search(r"^SEEN_" + re.escape(name) + r"=(\S+)$", seen, re.M)
+            pids = [p for p in (where.group(1).split(",") if where and where.group(1) != "no" else []) if p not in own]
+            visible[name] = ("visible in pids " + ",".join(pids)) if pids else "not visible"
+        lines = ["E9 (srt %s):" % self.srt_version,
+                 "server: " + service_output.split("READY")[0].strip(),
+                 "observer: /bin/ps rc %s; %s; %s" % (
+                     re.search(r"PS_RC=(\d+)", seen).group(1) if "PS_RC=" in seen else "?",
+                     (re.search(r"^PIDS=.*$", seen, re.M) or re.search("$", "")).group(0),
+                     (re.search(r"^PROCARGS.*$", seen, re.M) or re.search("$", "")).group(0)),
+                 "markers: " + "; ".join("%s %s" % item for item in visible.items()),
+                 "observer reads the service log: %s; its script: %s" % (
+                     re.search(r"LOG=(\w+)", seen).group(1), re.search(r"SCRIPT=(\w+)", seen).group(1))]
+        print("\n" + "\n".join(lines), file=sys.stderr)
+        found = re.search(r"CORE=(-?\d+),(-?\d+) FSIZE=(-?\d+),(-?\d+) PIPE_BYTES=(\d+)", service_output)
+        self.assertIsNotNone(found, service_output)
+        self.assertEqual(found.group(1, 2), ("0", "0"), "RLIMIT_CORE did not reach the server")
+        self.assertEqual(found.group(3, 4), (str(self.LOG_CAP),) * 2, "RLIMIT_FSIZE did not reach the server")
+        self.assertEqual(int(found.group(5)), len(marks["service-pipe"]))
+        self.assertEqual(visible["service-pipe"], "not visible")
+        self.assertIn("LOG=DENIED", seen)
+        log.flush()
+        self.assertIn(b"server log line", log_path.read_bytes(), "the server's log descriptor did not work")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
