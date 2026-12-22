@@ -1859,6 +1859,16 @@ for _ in range(600):
                 lines.append("HOST_DIRECT_DEFAULT=OK")
         except ssl.SSLCertVerificationError as error:
             lines.append("HOST_DIRECT_DEFAULT=CERT " + str(error.verify_message))
+        # A context with no CAs at all: Apple's LibreSSL verifies anyway on
+        # the host, by falling back to the macOS trust system (so no context
+        # pins outside a sandbox); the sandbox blocks the fallback.
+        empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            with socket.create_connection(("example.com", 443), 20) as raw, \
+                    empty.wrap_socket(raw, server_hostname="example.com"):
+                lines.append("HOST_DIRECT_NO_CAS=OK (macOS trust fallback)")
+        except ssl.SSLCertVerificationError as error:
+            lines.append("HOST_DIRECT_NO_CAS=CERT " + str(error.verify_message))
         print("\nE7 sandbox or tunnel (srt %s, Python %s):\n" % (self.srt_version, ssl.OPENSSL_VERSION)
               + "\n".join(lines), file=sys.stderr)
 
