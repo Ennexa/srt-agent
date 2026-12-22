@@ -2553,6 +2553,101 @@ while True:
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class GroupEscapeTest(unittest.TestCase):
+    """E21, the part srt and macOS decide: a server that ignores SIGTERM and
+    its lifetime EOF, and servers that try to leave the supervisor's
+    process group (setpgid, setsid, a forked child calling setsid). Each
+    gets a TERM to the supervisor's group, then a KILL one second later.
+    Recorded: whether srt's policy allows each call, what survives, and
+    whether an escaped process is still sandboxed. Asserted: the stubborn
+    server in the group is killed. The supervisor's deadlines are 7.2's."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    SUPERVISOR = SupervisorDeathTest.SUPERVISOR
+    setUp = SupervisorDeathTest.setUp
+    alive = staticmethod(SupervisorDeathTest.alive)
+    start = SupervisorDeathTest.start
+    reap = SupervisorDeathTest.reap
+
+    SERVER = r'''
+import os, signal, sys, time
+os.write(2, b"PID=%d\n" % os.getpid())
+def record(text):
+    os.write(2, (text + "\n").encode())
+for number in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, signal.SIG_IGN)
+mode = sys.argv[1]
+secret = os.path.join(os.path.dirname(os.path.abspath(__file__)), "secret")
+record("BEFORE pgid=%d sid=%d" % (os.getpgid(0), os.getsid(0)))
+def attempt(name, call):
+    try:
+        call()
+        record(name + "=ok")
+    except OSError as error:
+        record(name + "=" + type(error).__name__)
+if mode == "setpgid":
+    attempt("SETPGID", lambda: os.setpgid(0, 0))
+elif mode == "setsid":
+    attempt("SETSID", os.setsid)
+elif mode == "fork-setsid":
+    child = os.fork()
+    if child == 0:
+        attempt("CHILD_SETSID", os.setsid)
+        record("CHILD=%d pgid=%d sid=%d" % (os.getpid(), os.getpgid(0), os.getsid(0)))
+        try:
+            open(secret).read()
+            record("CHILD_READ_SECRET=READ")
+        except OSError:
+            record("CHILD_READ_SECRET=DENIED")
+        time.sleep(120)
+        os._exit(0)
+    record("FORKED=%d" % child)
+    time.sleep(0.3)
+record("AFTER pgid=%d sid=%d" % (os.getpgid(0), os.getsid(0)))
+os.write(1, b"R")
+os.close(1)
+while True:  # ignores its lifetime EOF
+    time.sleep(1)
+'''
+
+    def test_e21_stubborn_servers_and_group_escape(self):
+        (self.work / "secret").write_text("not for the sandbox\n")
+        rows, failures = [], []
+        for mode in ("ignore", "setpgid", "setsid", "fork-setsid"):
+            supervisor, srt, server, log = self.start(mode)
+            time.sleep(0.5)
+            text = log.read_text()
+            child = re.search(r"^CHILD=(\d+)", text, re.M)
+            pids = {"supervisor": supervisor.pid, "srt": srt, "server": server}
+            if child:
+                pids["child"] = int(child.group(1))
+            self.addCleanup(lambda pids=dict(pids): [os.kill(p, 9) for p in pids.values() if self.alive(p)])
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(supervisor.pid, 15)
+            time.sleep(1)
+            after_term = {name: self.alive(pid) for name, pid in pids.items()}
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(supervisor.pid, 9)
+            time.sleep(2)
+            survivors = [name for name, pid in pids.items() if self.alive(pid)]
+            for name in survivors:  # clean up before the next case
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pids[name], 9)
+            supervisor.wait(timeout=30)
+            calls = " ".join(re.findall(r"^((?:SETPGID|SETSID|CHILD_SETSID|CHILD_READ_SECRET)=\w+)", text, re.M))
+            groups = " ".join(re.findall(r"^((?:BEFORE|AFTER) pgid=\d+ sid=\d+)", text, re.M))
+            rows.append("%-11s %s | %s | after TERM alive: %s | after KILL survivors: %s" % (
+                mode, calls or "-", groups, ",".join(n for n, a in after_term.items() if a) or "none",
+                ",".join(survivors) or "none"))
+            print("\nE21 " + rows[-1], file=sys.stderr, flush=True)
+            if mode == "ignore" and "server" in survivors:
+                failures.append("a server that ignores TERM and EOF survived the group KILL")
+        print("\nE21 (srt %s, supervisor group = its pid):\n" % self.srt_version + "\n".join(rows), file=sys.stderr)
+        self.assertEqual(failures, [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
