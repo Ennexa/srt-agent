@@ -7286,13 +7286,20 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
 
 # Lifecycle. One key proxy per account, recorded in srt-agent's state folder
 # (agents can neither read nor write it):
-#   key-proxy.json         the running proxy: pid, start time, port, mode
+#   key-proxy.json         the current instance: its random ID, state, port,
+#                          mode and processes (pid and start time)
 #   key-proxy-leases.json  launches that depend on it: pid and start time
 #                          (the launcher execs srt, so its pid is the
 #                          session's), its token's SHA-256 and its key names
-#   key-proxy.lock         taken while leases change and while a proxy starts
-#                          or decides to stop, so a launch never finds one
-#                          that is about to go
+#   key-proxy-fresh-<ID>   when that instance last looked which sessions
+#                          run; it authorizes nothing once this is too old
+#   key-proxy.lock         taken for every change of these, never while
+#                          waiting for another process to start or stop
+# States: "starting", written by whoever starts one, with its own pid;
+# "serving", by the instance itself, once its listener is open and its first
+# look at the sessions is done, and only if the record still names it;
+# "draining" and "stopped" after that. Only a serving record whose processes
+# are verified counts as a running key proxy.
 # Started by a launch ("auto"), it stops once no leased session is alive;
 # started with --detach or --reload of a manual one, it runs until --stop.
 KEY_PROXY_RECORD = "key-proxy.json"
@@ -7300,7 +7307,10 @@ KEY_PROXY_LEASES = "key-proxy-leases.json"
 KEY_PROXY_LOCK = "key-proxy.lock"
 KEY_PROXY_START_SECONDS = 10
 KEY_PROXY_WATCH_SECONDS = 5
-KEY_PROXY_GRACE_SECONDS = 10
+KEY_PROXY_CYCLE_SECONDS = 5  # an observation that took longer is not published
+KEY_PROXY_FRESH_SECONDS = 15
+KEY_PROXY_LOCK_SECONDS = 10
+KEY_PROXY_FRESH = "key-proxy-fresh-"
 KEY_PROXY_DRAIN_SECONDS = 3600
 
 
@@ -7316,7 +7326,15 @@ def key_proxy_log_path():
 def key_proxy_lock():
     fd = os.open(key_proxy_state() / KEY_PROXY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + KEY_PROXY_LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    fail("another srt-agent holds the key proxy's lock; try again")
+                time.sleep(0.02)
         yield
     finally:
         os.close(fd)
@@ -7338,25 +7356,42 @@ def key_proxy_write(name, data):
     os.replace(temporary, state / name)
 
 
-def key_proxy_alive(record, exact=False):
-    # A recorded process that still runs. exact: its start time must be
-    # known and match (before sending it a signal, not merely counting it).
-    if not isinstance(record, dict) or type(record.get("pid")) is not int or record["pid"] <= 0 \
-            or not isinstance(record.get("start"), str):
-        return False
-    start = process_start(record["pid"])
-    if start is None:
-        return False
-    if start == "unknown" or record["start"] == "unknown":
-        # No start time to compare (ps unavailable). Before a signal, the
-        # process must at least still serve the port it recorded.
-        return not exact or (type(record.get("port")) is int and proxy_listening(record["port"]))
-    return start == record["start"]
+def same_process(pid, start):
+    # Whether that process still runs. A start time that cannot be read
+    # verifies nothing.
+    return type(pid) is int and pid > 0 and isinstance(start, str) and start != "unknown" and process_start(pid) == start
 
 
-def key_proxy_live_leases():
+def key_proxy_clock():
+    # Runs during sleep too, and is the same for every process (E30).
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def key_proxy_observe(instance):
+    # Under key_proxy_lock: drops the leases of sessions that ended and
+    # records when this look at the processes began. Returns the leases left,
+    # or None if the look failed: nothing is changed then, and the instance
+    # stops authorizing once its last good one is too old.
     leases = key_proxy_read(KEY_PROXY_LEASES)
-    return [lease for lease in (leases if isinstance(leases, list) else []) if key_proxy_alive(lease)]
+    began = key_proxy_clock()
+    processes = process_table()
+    if processes is None:
+        return None
+    live = [lease for lease in (leases if isinstance(leases, list) else [])
+            if isinstance(lease, dict) and isinstance(lease.get("start"), str)
+            and processes.get(lease.get("pid")) == lease["start"]]
+    key_proxy_write(KEY_PROXY_LEASES, live)
+    if key_proxy_clock() - began > KEY_PROXY_CYCLE_SECONDS:
+        return None
+    key_proxy_write(KEY_PROXY_FRESH + instance, {"instance": instance, "began": began})
+    return live
+
+
+def key_proxy_fresh(instance):
+    data = key_proxy_read(KEY_PROXY_FRESH + instance)
+    if not isinstance(data, dict) or data.get("instance") != instance or type(data.get("began")) is not float:
+        return False
+    return 0 <= key_proxy_clock() - data["began"] <= KEY_PROXY_FRESH_SECONDS
 
 
 def key_proxy_session_map(leases):
@@ -7367,14 +7402,17 @@ def key_proxy_session_map(leases):
             and all(isinstance(url, str) for url in lease["names"].values())}
 
 
-def key_proxy_sessions_reader():
+def key_proxy_sessions_reader(instance):
     # The live sessions for each request, read again only when the lease
     # file changes (launches add to it; the watcher prunes it every few
     # seconds, so a session that ended stops working within that time).
+    # None are served once the instance's own observation is too old.
     cache = {"stamp": None, "sessions": {}}
     path = key_proxy_state() / KEY_PROXY_LEASES
 
     def read():
+        if not key_proxy_fresh(instance):
+            raise KeyProxyRefusal(503, "cannot confirm right now which sessions are running; try again")
         try:
             info = os.stat(path)
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
@@ -7400,17 +7438,14 @@ def key_proxy_allowed_names(config, network):
                               for e in denied))
 
 
-def key_proxy_forget(pid):
-    # Under key_proxy_lock: removes the record, if it is still that process's.
-    record = key_proxy_read(KEY_PROXY_RECORD)
-    if isinstance(record, dict) and record.get("pid") == pid:
-        with contextlib.suppress(FileNotFoundError):
-            (key_proxy_state() / KEY_PROXY_RECORD).unlink()
-
-
 def key_proxy_running():
+    # The record of a verified, serving key proxy, or None.
     record = key_proxy_read(KEY_PROXY_RECORD)
-    return record if key_proxy_alive(record) and type(record.get("port")) is int else None
+    if (isinstance(record, dict) and record.get("state") == "serving" and type(record.get("port")) is int
+            and same_process(record.get("pid"), record.get("start"))
+            and same_process(record.get("server_pid"), record.get("server_start"))):
+        return record
+    return None
 
 
 def key_proxy_serving(port):
@@ -7419,6 +7454,61 @@ def key_proxy_serving(port):
     # and requests.
     record = key_proxy_running()
     return record is not None and record["port"] == port and proxy_listening(port)
+
+
+def key_proxy_older(record):
+    # One started by an srt-agent from before the states above, still running.
+    return isinstance(record, dict) and "state" not in record and type(record.get("port")) is int \
+        and same_process(record.get("pid"), record.get("start"))
+
+
+def key_proxy_mark(instance, state):
+    # Under key_proxy_lock: the instance's new state, if it is still the
+    # current one.
+    record = key_proxy_read(KEY_PROXY_RECORD)
+    if isinstance(record, dict) and record.get("instance") == instance:
+        key_proxy_write(KEY_PROXY_RECORD, {**record, "state": state})
+
+
+def key_proxy_claim(port, auto):
+    # Under key_proxy_lock: makes this process the starter of a new instance
+    # and returns its ID, or None if another live process is starting one.
+    record = key_proxy_read(KEY_PROXY_RECORD)
+    if key_proxy_older(record):
+        fail("the running key proxy (pid " + str(record["pid"]) + ") was started by an older srt-agent; replace it "
+             "with srt-agent key-proxy --reload, or stop it with --stop")
+    running = key_proxy_running()
+    if running is not None:
+        fail("the key proxy already runs on port " + str(running["port"]) + " (pid " + str(running["pid"])
+             + "); use srt-agent key-proxy --reload to restart it with the current keys and config, or --stop")
+    if isinstance(record, dict) and record.get("state") == "starting" and same_process(record.get("pid"),
+                                                                                      record.get("start")):
+        return None
+    if proxy_listening(port):
+        fail("127.0.0.1:" + str(port) + " is in use by a program that is not the key proxy; agents would send it "
+             "their requests. Free the port or set another keyProxy.port")
+    start = process_start(os.getpid())
+    if start in (None, "unknown"):
+        fail("cannot read this process's start time (ps failed), so the key proxy cannot be started safely")
+    instance = os.urandom(12).hex()
+    key_proxy_write(KEY_PROXY_RECORD, {"instance": instance, "state": "starting", "pid": os.getpid(), "start": start,
+                                       "port": port, "auto": auto})
+    return instance
+
+
+def key_proxy_wait(instance):
+    # Waits, without the lock, for an instance being started. True once it
+    # serves; False if it failed or its starter died.
+    deadline = time.monotonic() + KEY_PROXY_START_SECONDS
+    while time.monotonic() < deadline:
+        record = key_proxy_read(KEY_PROXY_RECORD)
+        if not isinstance(record, dict) or record.get("instance") != instance or record.get("state") != "starting":
+            record = key_proxy_running()
+            return record is not None and record["instance"] == instance
+        if not same_process(record["pid"], record["start"]):
+            return False
+        time.sleep(0.1)
+    return False
 
 
 def key_proxy_config(settings):
@@ -7521,8 +7611,8 @@ def key_proxy_command(settings, auto):
 
 
 def key_proxy_key_pipe(key_env):
-    # The keys for a "key-proxy --serve" process, on a pipe it reads as its
-    # standard input. Never in its environment: macOS lets every process of
+    # Keys for another srt-agent process, on a pipe; "key-proxy --serve" gets
+    # {"instance": its ID, "keys": them} on its standard input. Never in its environment: macOS lets every process of
     # yours read the environment another one was started with (ps -E).
     reader, writer = os.pipe()
     data = json.dumps(key_env).encode()
@@ -7536,13 +7626,14 @@ def key_proxy_key_pipe(key_env):
 KEY_PROXY_SERVE_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
 
-def spawn_key_proxy(settings, config, key_env, auto):
+def spawn_key_proxy(settings, instance, key_env, auto):
     # Starts "key-proxy --serve" detached (its own session, no terminal,
     # reparented to launchd: nothing of the caller's is inherited), the
-    # keys on its standard input. Returns once it listens.
-    log = os.open(key_proxy_log_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    # keys on its standard input, and waits, without the lock, until it
+    # serves. If it does not, the record says so and this fails.
+    log = os.open(key_proxy_log_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     command = key_proxy_command(settings, auto)
-    keys = key_proxy_key_pipe(key_env)
+    keys = key_proxy_key_pipe({"instance": instance, "keys": key_env})
     sys.stdout.flush()
     sys.stderr.flush()
     pid = os.fork()
@@ -7561,18 +7652,17 @@ def spawn_key_proxy(settings, config, key_env, auto):
     os.close(log)
     os.close(keys)
     os.waitpid(pid, 0)
-    deadline = time.monotonic() + KEY_PROXY_START_SECONDS
-    while time.monotonic() < deadline:
-        if key_proxy_serving(config["port"]):
-            return True
-        time.sleep(0.1)
+    if key_proxy_wait(instance):
+        return
+    # Too late from here on, should it still come up: it finds the record
+    # no longer starting.
+    with key_proxy_lock():
+        key_proxy_mark(instance, "stopped")
     try:
         tail = key_proxy_log_path().read_text(errors="replace")[-2000:].strip()
     except OSError:
         tail = ""
-    print("srt-agent: the key proxy did not start (log: " + str(key_proxy_log_path()) + ")"
-          + ("\n" + tail if tail else ""), file=sys.stderr)
-    return False
+    fail("the key proxy did not start (log: " + str(key_proxy_log_path()) + ")" + ("\n" + tail if tail else ""))
 
 
 def key_proxy_for_launch(settings, agent):
@@ -7589,40 +7679,53 @@ def key_proxy_for_launch(settings, agent):
 def ensure_key_proxy(settings, config, key_env, names):
     # Leases this launch (its pid becomes srt's) with a new session token
     # for the key names its policy allows, and starts the key proxy if none
-    # listens. Returns the token for the sandbox. A key proxy that cannot
-    # start (no keys, inside a sandbox) does not stop the launch: the agent's
-    # requests fail instead. Another program on the port, or a key proxy
-    # still on an earlier port, does: the agent would send it its requests.
+    # runs. Returns the token for the sandbox once an instance can authorize
+    # it, or fails, and the launch with it: the agent's provider URL points
+    # at the port, so it would send its requests to whatever listens there.
     token = os.urandom(32).hex()
     port = config["port"]
-    with key_proxy_lock():
-        record = key_proxy_running()
-        if record is not None and record["port"] != port:
-            fail("the key proxy runs on port " + str(record["port"]) + " (pid " + str(record["pid"]) + ") but keyProxy"
-                 ".port is " + str(port) + "; stop it first: srt-agent key-proxy --stop")
-        if proxy_listening(port) and not key_proxy_serving(port):
-            fail("127.0.0.1:" + str(port) + " is in use by a program that is not the key proxy; the agent would "
-                 "send it its requests. Free the port or set another keyProxy.port")
-        leases = key_proxy_live_leases() + [{
-            "pid": os.getpid(), "start": process_start(os.getpid()) or "unknown",
-            "token": hashlib.sha256(token.encode()).hexdigest(),
-            "names": {name: config["keys"][name]["upstream"]["url"] for name in names}}]
-        key_proxy_write(KEY_PROXY_LEASES, leases)
-        if key_proxy_serving(port):
-            return token
-        if not key_env:
-            print("srt-agent: warning: the key proxy is not running and this launch has no keys to start it; "
-                  "start it through keychain-env (e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent run ...) "
-                  "or with srt-agent key-proxy --detach", file=sys.stderr)
-            return token
-        if os.environ.get("SANDBOX_RUNTIME") == "1":
-            print("srt-agent: warning: the key proxy is not running and cannot be started inside a sandbox",
-                  file=sys.stderr)
-            return token
-        if spawn_key_proxy(settings, config, key_env, auto=True):
+    start = process_start(os.getpid())
+    if start in (None, "unknown"):
+        fail("cannot read this process's start time (ps failed), which the key proxy needs to recognize the session")
+    lease = {"pid": os.getpid(), "start": start, "token": hashlib.sha256(token.encode()).hexdigest(),
+             "names": {name: config["keys"][name]["upstream"]["url"] for name in names}}
+
+    def add_lease():
+        leases = key_proxy_read(KEY_PROXY_LEASES)
+        leases = leases if isinstance(leases, list) else []
+        if lease not in leases:
+            key_proxy_write(KEY_PROXY_LEASES, leases + [lease])
+
+    for _ in range(3):  # again if the one another launch was starting failed
+        with key_proxy_lock():
+            record = key_proxy_running()
+            if record is not None:
+                if record["port"] != port:
+                    fail("the key proxy runs on port " + str(record["port"]) + " (pid " + str(record["pid"])
+                         + ") but keyProxy.port is " + str(port) + "; stop it first: srt-agent key-proxy --stop")
+                add_lease()
+                return token
+            current = key_proxy_read(KEY_PROXY_RECORD)
+            starting = isinstance(current, dict) and current.get("state") == "starting" \
+                and same_process(current.get("pid"), current.get("start"))
+            if starting:
+                instance, mine = current["instance"], False
+            elif not key_env:
+                fail("the key proxy is not running and this launch has no keys to start it; start it through "
+                     "keychain-env (e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent run ...) or with "
+                     "srt-agent key-proxy --detach")
+            elif os.environ.get("SANDBOX_RUNTIME") == "1":
+                fail("the key proxy is not running and cannot be started inside a sandbox")
+            else:
+                instance, mine = key_proxy_claim(port, auto=True), True
+            add_lease()
+        if mine:
+            spawn_key_proxy(settings, instance, key_env, auto=True)
             print("srt-agent: started the key proxy on http://" + KEY_PROXY_HOSTNAME + ":" + str(config["port"])
                   + " (stops with the last session using it)", file=sys.stderr)
-    return token
+            return token
+        key_proxy_wait(instance)
+    fail("the key proxy another launch was starting did not start (log: " + str(key_proxy_log_path()) + ")")
 
 
 def run_key_proxy_here(settings):
@@ -7638,7 +7741,11 @@ def run_key_proxy_here(settings):
         fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
              "e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent key-proxy")
     command = key_proxy_command(settings, False)
-    keys = key_proxy_key_pipe(key_env)
+    with key_proxy_lock():
+        instance = key_proxy_claim(config["port"], auto=False)  # this process goes on as the server
+    if instance is None:
+        fail("the key proxy is being started already")
+    keys = key_proxy_key_pipe({"instance": instance, "keys": key_env})
     os.dup2(keys, 0)
     os.close(keys)
     sys.stdout.flush()
@@ -7651,20 +7758,22 @@ def read_key_proxy_keys(config):
     # --serve: the keys come on standard input (see key_proxy_key_pipe).
     if sys.stdin.isatty():
         fail("--serve is internal: it reads its keys from a pipe")
+    # Returns (instance ID, keys, names without a key).
     try:
-        key_env = json.loads(sys.stdin.buffer.read(65536) or b"{}")
+        given = json.loads(sys.stdin.buffer.read(65536) or b"{}")
     except ValueError:
         fail("--serve could not read its keys")
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
-    if not isinstance(key_env, dict):
+    key_env = given.get("keys") if isinstance(given, dict) else None
+    if not isinstance(key_env, dict) or not re.fullmatch(r"[0-9a-f]{24}", str(given.get("instance"))):
         fail("--serve could not read its keys")
     wanted = {entry["env"] for entry in config["keys"].values()}
     key_env = {k: v for k, v in key_env.items() if k in wanted and isinstance(v, str) and v}
     missing = [name + " (" + entry["env"] + ")" for name, entry in sorted(config["keys"].items())
                if entry["env"] not in key_env]
-    return key_env, missing
+    return given["instance"], key_env, missing
 
 
 def serve_key_proxy(settings, auto):
@@ -7672,8 +7781,9 @@ def serve_key_proxy(settings, auto):
     if os.environ.get("SANDBOX_RUNTIME") == "1":
         fail("key-proxy holds your API keys and must run outside the sandbox")
     import threading
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no key in a core dump
     config = key_proxy_required(settings)
-    key_env, missing = read_key_proxy_keys(config)
+    instance, key_env, missing = read_key_proxy_keys(config)
     keys = {name: (entry["upstream"], key_env[entry["env"]])
             for name, entry in config["keys"].items() if entry["env"] in key_env}
     if not keys:
@@ -7691,19 +7801,29 @@ def serve_key_proxy(settings, auto):
     for name in missing:
         key_proxy_log("warning: no key for " + name + "; requests naming it are refused")
     port = config["port"]
-    running = key_proxy_running()
-    if running is not None:
-        # One key proxy per account: a second would overwrite its record,
-        # and --stop could no longer reach the first.
-        fail("a key proxy already runs on port " + str(running["port"]) + " (pid " + str(running["pid"])
-             + "); stop it first: srt-agent key-proxy --stop")
     try:
-        server = make_key_proxy_server(port, keys, key_proxy_sessions_reader())
+        server = make_key_proxy_server(port, keys, key_proxy_sessions_reader(instance))
     except OSError as error:
-        fail("cannot listen on 127.0.0.1:" + str(port) + " (" + (error.strerror or str(error))
-             + "); is the key proxy already running? (srt-agent key-proxy --stop)")
-    me = {"pid": os.getpid(), "start": process_start(os.getpid()) or "unknown", "port": port, "auto": auto}
-    key_proxy_write(KEY_PROXY_RECORD, me)
+        with key_proxy_lock():
+            key_proxy_mark(instance, "stopped")
+        fail("cannot listen on 127.0.0.1:" + str(port) + " (" + (error.strerror or str(error)) + ")")
+    with key_proxy_lock():
+        record = key_proxy_read(KEY_PROXY_RECORD)
+        if not isinstance(record, dict) or record.get("instance") != instance or record.get("state") != "starting":
+            # Its starter gave up or died, and another may have started since.
+            server.server_close()
+            fail("this key proxy is no longer wanted; not serving")
+        start = process_start(os.getpid())
+        if key_proxy_observe(instance) is None or start in (None, "unknown"):
+            key_proxy_mark(instance, "stopped")
+            server.server_close()
+            fail("cannot see which sessions are running (ps failed)")
+        for path in key_proxy_state().glob(KEY_PROXY_FRESH + "*"):  # earlier instances authorize nothing
+            if path.name != KEY_PROXY_FRESH + instance:
+                path.unlink(missing_ok=True)
+        key_proxy_write(KEY_PROXY_RECORD, {
+            "instance": instance, "state": "serving", "pid": os.getpid(), "start": start,
+            "server_pid": os.getpid(), "server_start": start, "port": port, "auto": auto})
     state = {"stopping": False, "forced": False}
 
     def stop(signum, _):
@@ -7714,35 +7834,47 @@ def serve_key_proxy(settings, auto):
             return
         state["stopping"] = True
 
-        def run():
-            # In a thread of its own: shutdown() waits for serve_forever.
-            server.begin_drain()
-            server.shutdown()
-            server.server_close()
-        threading.Thread(target=run, daemon=True).start()
+        # In a thread of its own: shutdown() waits for serve_forever.
+        threading.Thread(target=begin_stop, daemon=True).start()
+
+    def begin_stop():
+        # Under the lock, so that a launch finds either a key proxy that
+        # serves or a closed port and a record saying so.
+        try:
+            with key_proxy_lock():
+                close()
+        except RuntimeError as error:  # the lock: stop regardless
+            key_proxy_log("warning: " + str(error))
+            close()
+
+    def close():
+        key_proxy_mark(instance, "draining")
+        server.begin_drain()
+        server.shutdown()
+        server.server_close()
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, stop)
 
     def watch():
-        time.sleep(KEY_PROXY_GRACE_SECONDS)
-        while not state["stopping"]:
-            with key_proxy_lock():
-                if state["stopping"]:
-                    return
-                live = key_proxy_live_leases()
-                key_proxy_write(KEY_PROXY_LEASES, live)
-                if auto and not live:
-                    # Under the lock: a launch either leased before this
-                    # check, or finds the port closed and starts a new one.
-                    state["stopping"] = True
-                    server.begin_drain()
-                    server.shutdown()
-                    server.server_close()
-                    key_proxy_forget(me["pid"])
-                    key_proxy_log("no session uses the key proxy any more; stopping")
-                    return
+        while True:
             time.sleep(KEY_PROXY_WATCH_SECONDS)
+            try:
+                with key_proxy_lock():
+                    if state["stopping"]:
+                        return
+                    live = key_proxy_observe(instance)
+                    if live is None:
+                        key_proxy_log("warning: cannot see which sessions are running (ps failed)")
+                    elif auto and not live:
+                        # Under the lock: a launch either leased before this
+                        # check, or finds the port closed and starts a new one.
+                        state["stopping"] = True
+                        close()
+                        key_proxy_log("no session uses the key proxy any more; stopping")
+                        return
+            except (RuntimeError, OSError) as error:
+                key_proxy_log("warning: " + str(error))  # stops authorizing if this goes on
 
     # Prunes ended sessions (their tokens stop working); in auto mode also
     # stops once none is left.
@@ -7754,40 +7886,59 @@ def serve_key_proxy(settings, auto):
         server.serve_forever()
     finally:
         server.server_close()
-        # No longer the key proxy, though it may still finish requests: the
-        # next one can start.
-        with key_proxy_lock():
-            key_proxy_forget(me["pid"])
+        # Draining, no longer the key proxy: the next one can start.
         if server.admitted:
             key_proxy_log("finishing requests in flight")
         server.finish_requests(KEY_PROXY_DRAIN_SECONDS, lambda: state["forced"])
+        with key_proxy_lock():
+            key_proxy_mark(instance, "stopped")
+        (key_proxy_state() / (KEY_PROXY_FRESH + instance)).unlink(missing_ok=True)
         key_proxy_log("key proxy stopped")
 
 
 def key_proxy_signal(record, signum, what):
-    # Signals the recorded proxy, only if it is certainly that process.
-    if not key_proxy_alive(record, exact=True):
-        fail("cannot confirm that pid " + str(record["pid"]) + " is still the key proxy; stop it yourself")
+    # Signals a verified key proxy and waits, without the lock, until it no
+    # longer serves (it may still finish requests).
     os.kill(record["pid"], signum)
     deadline = time.monotonic() + KEY_PROXY_START_SECONDS
-    while proxy_listening(record["port"]):
+    while True:
+        current = key_proxy_read(KEY_PROXY_RECORD)
+        serving = key_proxy_running() if current != record else record
+        if (serving is None or serving["pid"] != record["pid"]) and not key_proxy_older(current):
+            with key_proxy_lock():  # held by it until its port is closed
+                return
+        # An older one removes its record late; a killed one never does.
+        if not same_process(record["pid"], record["start"]) or (key_proxy_older(record)
+                                                                and not proxy_listening(record["port"])):
+            return
         if time.monotonic() > deadline:
             fail("the key proxy (pid " + str(record["pid"]) + ") did not " + what + " within "
                  + str(KEY_PROXY_START_SECONDS) + " seconds")
         time.sleep(0.1)
 
 
+def key_proxy_to_replace():
+    # Under key_proxy_lock: the running key proxy, of this or an older
+    # srt-agent, or None. Fails while one is being started or reloaded.
+    record = key_proxy_read(KEY_PROXY_RECORD)
+    if key_proxy_older(record):
+        return record
+    if isinstance(record, dict) and record.get("state") == "starting" and same_process(record.get("pid"),
+                                                                                      record.get("start")):
+        fail("the key proxy is being started or reloaded already; try again")
+    return key_proxy_running()
+
+
 def stop_key_proxy():
-    record = key_proxy_running()
+    with key_proxy_lock():
+        record = key_proxy_to_replace()
     if record is None:
         print("srt-agent: the key proxy is not running", file=sys.stderr)
         return
     key_proxy_signal(record, signal.SIGTERM, "stop")
-    with key_proxy_lock():
-        key_proxy_forget(record["pid"])
-    print("srt-agent: stopped the key proxy (pid " + str(record["pid"]) + "); it finishes requests already sent to a "
-          "provider first" if process_start(record["pid"]) is not None else
-          "srt-agent: stopped the key proxy (pid " + str(record["pid"]) + ")", file=sys.stderr)
+    print("srt-agent: stopped the key proxy (pid " + str(record["pid"]) + ")"
+          + ("; it finishes the requests already sent to a provider first" if process_start(record["pid"]) else ""),
+          file=sys.stderr)
 
 
 def start_key_proxy(settings, reload=False):
@@ -7803,24 +7954,21 @@ def start_key_proxy(settings, reload=False):
     if not key_env:
         fail("None of the keyProxy variables is set: " + ", ".join(missing) + ". Start the key proxy with them, "
              "e.g. KEYCHAIN_ENV=<entry> keychain-env run srt-agent key-proxy " + ("--reload" if reload else "--detach"))
+    auto = False
+    replaced = None
+    if reload:
+        with key_proxy_lock():
+            replaced = key_proxy_to_replace()
+        if replaced is not None:
+            auto = bool(replaced.get("auto"))
+            key_proxy_signal(replaced, signal.SIGHUP, "stop listening")
     with key_proxy_lock():
-        record = key_proxy_running()
-        replaced = record is not None
-        auto = False
-        if replaced:
-            if not reload:
-                fail("the key proxy is already running (pid " + str(record["pid"]) + "); use --reload to restart it "
-                     "with the current keys and config, or --stop")
-            auto = bool(record.get("auto"))
-            key_proxy_signal(record, signal.SIGHUP, "stop listening")
-            # It finishes its requests in flight, but is no longer the key
-            # proxy: the new one records itself.
-            with contextlib.suppress(FileNotFoundError):
-                (key_proxy_state() / KEY_PROXY_RECORD).unlink()
-        if proxy_listening(config["port"]):
-            fail("127.0.0.1:" + str(config["port"]) + " is in use by another program")
-        if not spawn_key_proxy(settings, config, key_env, auto=auto):
-            raise SystemExit(1)
+        if key_proxy_older(replaced) and key_proxy_read(KEY_PROXY_RECORD) == replaced:
+            (key_proxy_state() / KEY_PROXY_RECORD).unlink()  # it stopped listening; it may still finish requests
+        instance = key_proxy_claim(config["port"], auto)
+    if instance is None:
+        fail("the key proxy is being started or reloaded already; try again")
+    spawn_key_proxy(settings, instance, key_env, auto)
     for name in missing:
         print("srt-agent: warning: no key for " + name + "; requests naming it are refused", file=sys.stderr)
     record = key_proxy_running()
@@ -7902,6 +8050,9 @@ def global_messaging_root(create=False):
     return root
 
 
+PS_ENV = {"LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/bin:/bin"}
+
+
 def process_start(pid):
     try:
         os.kill(pid, 0)
@@ -7912,12 +8063,28 @@ def process_start(pid):
     try:
         result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
-                                env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/bin:/bin"})
+                                env=PS_ENV)
     except (OSError, subprocess.TimeoutExpired):
         # Restricted hosts may disallow process inspection. Retain a live
         # lease conservatively rather than risk changing its registry.
         return "unknown"
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else "unknown"
+
+
+def process_table():
+    # One look at every process: {pid: start time, as process_start gives
+    # it}, or None if ps failed.
+    try:
+        result = subprocess.run(["/bin/ps", "-A", "-o", "pid=,lstart="], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=2, env=PS_ENV)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    table = {}
+    for line in result.stdout.splitlines():
+        pid, _, start = line.strip().partition(" ")
+        if pid.isdigit() and start.strip():
+            table[int(pid)] = start.strip()
+    return table if result.returncode == 0 and table else None
 
 
 def registry_has_live_sessions(directory, project, global_registry):

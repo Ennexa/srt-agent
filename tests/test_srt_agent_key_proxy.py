@@ -461,8 +461,10 @@ class ServerTest(unittest.TestCase):
                          {"silent": 503, "request line": 503, "headers": 503, "body": 503, "chunks": 503})
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(self.server.admitted, 1)
-        # Accepted after the drain began (the listener is about to close).
-        self.assertIn(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), (0, 503))
+        # Accepted after the drain began (the listener is about to close):
+        # refused, or reset as its request is never read.
+        with contextlib.suppress(ConnectionError):
+            self.assertIn(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), (0, 503))
         self.server.finish_requests(10)
         self.assertEqual(self.server.admitted, 0)
         self.assertEqual(self.status(admitted), 200)
@@ -552,9 +554,28 @@ class ServerTest(unittest.TestCase):
         return real(target, headers, keys, self.port, sessions)
 
 
+# Inside a sandbox (an agent running these tests) ps does not start, and the
+# key proxy then rightly refuses to work. Stand in for it there: a process's
+# start time is a constant for as long as it runs. Used by the launcher under
+# test here and in the spawned key proxies (as source).
+WITHOUT_PS = """
+def without_ps(module):
+    import os
+    if module.process_start(os.getpid()) != "unknown":
+        return
+    real = module.process_start
+    module.process_start = lambda pid: None if real(pid) is None else "started"
+    class Table:
+        def get(self, pid):
+            return module.process_start(pid) if type(pid) is int else None
+    module.process_table = Table
+"""
+exec(WITHOUT_PS)
+
+
 # Runs the launcher in a spawned key proxy with a scratch account home and
 # short timers, so tests never touch your real state folder.
-WRAPPER = """
+WRAPPER = WITHOUT_PS + """
 import importlib.machinery, importlib.util, sys
 from pathlib import Path
 script, home = sys.argv[1], sys.argv[2]
@@ -576,7 +597,7 @@ def noted(name, data):  # which processes ever published themselves
         (Path(home) / ("published-" + str(os.getpid()))).touch()
     write(name, data)
 module.key_proxy_write = noted
-module.KEY_PROXY_GRACE_SECONDS = 0.3
+without_ps(module)
 module.KEY_PROXY_WATCH_SECONDS = 0.2
 try:
     module.main(sys.argv[3:])
@@ -608,6 +629,7 @@ class Scratch(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.sa = load_launcher()
         self.sa.account_home = lambda: self.home
+        without_ps(self.sa)
         self.sa.key_proxy_command = lambda settings, auto: [
             sys.executable, "-I", "-c", WRAPPER, str(SCRIPT), str(self.home), "--settings", str(settings),
             "key-proxy", "--serve", "auto" if auto else "manual"]
@@ -641,8 +663,22 @@ class Scratch(unittest.TestCase):
     def listening(self):
         return self.sa.proxy_listening(self.port)
 
+    def leases(self):
+        return self.sa.key_proxy_read(self.sa.KEY_PROXY_LEASES) or []
+
     def record(self):
         return self.sa.key_proxy_read(self.sa.KEY_PROXY_RECORD)
+
+
+    def add_lease(self, token):
+        # A live session: this process.
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
+            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()),
+            "token": hashlib.sha256(token).hexdigest(),
+            "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
+
+    def stopped(self):
+        return self.sa.key_proxy_running() is None and not self.listening()
 
 
 class CommandTest(Scratch):
@@ -677,7 +713,7 @@ class CommandTest(Scratch):
         self.assertNotIn("sk-first", self.log())
 
         os.environ["TEST_OPENAI_KEY"] = "sk-again"
-        with self.assertRaisesRegex(RuntimeError, "already running"):
+        with self.assertRaisesRegex(RuntimeError, "already runs"):
             self.command("--detach")
 
         os.environ["TEST_OPENAI_KEY"] = "sk-second"
@@ -689,8 +725,9 @@ class CommandTest(Scratch):
         self.wait_for(lambda: self.sa.process_start(first["pid"]) is None)
 
         self.assertIn("stopped", self.command("--stop"))
-        self.assertFalse(self.listening())
-        self.wait_for(lambda: self.record() is None)
+        self.assertTrue(self.stopped())
+        self.wait_for(lambda: self.record()["state"] == "stopped")
+        self.assertEqual(list(self.sa.key_proxy_state().glob("key-proxy-fresh-*")), [])
         self.assertIn("not running", self.command("--stop"))
 
     def test_reload_finishes_admitted_requests_and_refuses_the_others(self):
@@ -701,10 +738,7 @@ class CommandTest(Scratch):
         self.command("--detach")
         old = self.record()["pid"]
         # A live session (this process), so its requests are authorized.
-        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
-            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()) or "unknown",
-            "token": hashlib.sha256(b"reload-token").hexdigest(),
-            "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
+        self.add_lease(b"reload-token")
 
         def send(path, length):
             sock = socket.create_connection(("127.0.0.1", self.port), timeout=30)
@@ -740,10 +774,7 @@ class CommandTest(Scratch):
         (self.home / "upstream-port").write_text(str(upstream.port))
         os.environ["TEST_OPENAI_KEY"] = "sk"
         self.command("--detach")
-        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
-            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()) or "unknown",
-            "token": hashlib.sha256(b"token").hexdigest(),
-            "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
+        self.add_lease(b"token")
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         self.addCleanup(sock.close)
         sock.sendall(b"POST /long HTTP/1.1\r\nHost: 127.0.0.1:" + str(self.port).encode()
@@ -797,7 +828,13 @@ class CommandTest(Scratch):
         self.assertNotIn("TEST_OPENAI_KEY", captured["env"])
         self.assertNotIn("sk-secret", json.dumps(captured["env"]))
         self.assertEqual(captured["env"].get("TERM"), "xterm")
-        self.assertEqual(json.loads(captured["stdin"]), {"TEST_OPENAI_KEY": "sk-secret"})
+        given = json.loads(captured["stdin"])
+        self.assertEqual(given["keys"], {"TEST_OPENAI_KEY": "sk-secret"})
+        # This process goes on as that instance.
+        record = self.record()
+        self.assertEqual((record["instance"], record["state"], record["pid"]),
+                         (given["instance"], "starting", os.getpid()))
+        (self.sa.key_proxy_state() / self.sa.KEY_PROXY_RECORD).unlink()  # stop_any would kill this process
 
     def test_serve_refuses_a_terminal_for_its_keys(self):
         with mock.patch.object(self.sa.sys.stdin, "isatty", lambda: True), \
@@ -843,12 +880,12 @@ class AutoStartTest(Scratch):
         self.assertEqual(self.send({**google, **token})[0], 403)  # not this session's
         # Accepted: forwarded upstream, whatever that answers (502 without network).
         self.assertNotIn(self.send({**openai, **token})[0], (401, 403))
-        lease = self.sa.key_proxy_live_leases()[-1]
+        lease = self.leases()[-1]
         self.assertEqual(lease["names"], {"openai": CONFIG["keys"]["openai"]["upstream"]})
         session.kill()
         session.wait()
         # A token stops working once its session has ended.
-        self.wait_for(lambda: self.sa.key_proxy_live_leases() == [] and not self.listening())
+        self.wait_for(lambda: self.leases() == [] and not self.listening())
 
     def test_another_program_on_the_port_stops_the_launch(self):
         # Something else listening there is not the key proxy: the agent
@@ -860,7 +897,7 @@ class AutoStartTest(Scratch):
         other.listen()
         with self.assertRaisesRegex(RuntimeError, "not the key proxy"):
             self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
-        self.assertEqual(self.sa.key_proxy_live_leases(), [])
+        self.assertEqual(self.leases(), [])
         self.assertIsNone(self.sa.key_proxy_running())
 
     def test_a_key_proxy_on_another_port_stops_the_launch(self):
@@ -874,15 +911,78 @@ class AutoStartTest(Scratch):
         self.assertEqual(self.record(), first)
         self.assertFalse(self.sa.proxy_listening(new_port))
 
-    def test_a_second_key_proxy_refuses_to_start(self):
-        # Whatever its port: it would overwrite the running one's record.
+    def test_an_instance_nobody_waits_for_does_not_serve(self):
+        # The record names another instance: whatever this one's port, it
+        # would overwrite the running one's record.
         self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
         first = self.record()
         self.config.write_text(json.dumps({"keyProxy": {**CONFIG, "port": free_port()}}))
-        with mock.patch.object(self.sa, "read_key_proxy_keys", lambda config: ({"TEST_OPENAI_KEY": "sk"}, [])), \
-                self.assertRaisesRegex(RuntimeError, "already runs"):
+        with mock.patch.object(self.sa, "read_key_proxy_keys", lambda config: ("0" * 24, {"TEST_OPENAI_KEY": "sk"}, [])), \
+                mock.patch.object(self.sa.resource, "setrlimit"), self.assertRaisesRegex(RuntimeError, "no longer wanted"):
             self.sa.serve_key_proxy(str(self.config), auto=False)
         self.assertEqual(self.record(), first)
+
+    def test_an_instance_authorizes_nothing_without_its_own_fresh_look(self):
+        session = self.session()
+        self.ensure(session, {"TEST_OPENAI_KEY": "sk"})
+        headers = {"Authorization": "Bearer srt-agent-key-proxy:openai", "X-SRT-Agent-Key-Proxy": self.token}
+        self.assertNotIn(self.send(headers)[0], (401, 403, 503))
+        instance = self.record()["instance"]
+        with self.sa.key_proxy_lock():  # its watcher waits meanwhile
+            now = self.sa.key_proxy_clock()
+            for data in ({"instance": instance, "began": now - 16}, {"instance": instance, "began": now + 60},
+                         {"instance": "0" * 24, "began": now}, {"instance": instance}, []):
+                self.sa.key_proxy_write(self.sa.KEY_PROXY_FRESH + instance, data)
+                self.assertEqual(self.send(headers)[0], 503, data)
+            self.sa.key_proxy_write(self.sa.KEY_PROXY_FRESH + "0" * 24, {"instance": "0" * 24, "began": now})
+            self.assertEqual(self.send(headers)[0], 503, "another instance's look counted")
+        # Its next look restores it: the sessions were never dropped.
+        self.wait_for(lambda: self.send(headers)[0] not in (401, 403, 503))
+
+    def test_a_failed_look_drops_no_session_and_refreshes_nothing(self):
+        session = self.session()
+        self.ensure(session, {"TEST_OPENAI_KEY": "sk"})
+        instance = self.record()["instance"]
+        with self.sa.key_proxy_lock():
+            leases, fresh = self.leases(), self.sa.key_proxy_read(self.sa.KEY_PROXY_FRESH + instance)
+            with mock.patch.object(self.sa, "process_table", lambda: None):
+                self.assertIsNone(self.sa.key_proxy_observe(instance))
+            clock = iter([100.0, 106.0])  # a look that took too long
+            with mock.patch.object(self.sa, "key_proxy_clock", lambda: next(clock)):
+                self.assertIsNone(self.sa.key_proxy_observe(instance))
+            self.assertEqual(self.leases(), leases)
+            self.assertEqual(self.sa.key_proxy_read(self.sa.KEY_PROXY_FRESH + instance), fresh)
+
+    def test_a_launch_whose_start_time_is_unknown_is_refused(self):
+        with mock.patch.object(self.sa, "process_start", lambda pid: "unknown"), \
+                self.assertRaisesRegex(RuntimeError, "start time"):
+            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        self.assertIsNone(self.record())
+
+    def test_one_started_by_an_older_version_can_be_replaced(self):
+        # Its record has no state; it removes it when it ends.
+        old = subprocess.Popen([sys.executable, "-c", "import signal, socket, sys\n"
+                                "signal.signal(signal.SIGHUP, lambda *_: sys.exit())\n"
+                                "s = socket.create_server(('127.0.0.1', int(sys.argv[1])))\n"
+                                "print('up', flush=True)\nwhile True: s.accept()", str(self.port)],
+                               stdout=subprocess.PIPE)
+        self.addCleanup(old.stdout.close)
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        old.stdout.readline()
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {
+            "pid": old.pid, "start": self.sa.process_start(old.pid), "port": self.port, "auto": True})
+        with self.assertRaisesRegex(RuntimeError, "older srt-agent"):
+            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        os.environ["TEST_OPENAI_KEY"] = "sk"
+        self.ensure_lease()
+        self.assertIn("reloaded", self.command("--reload"))
+        self.assertTrue(self.record()["auto"])
+        self.assertEqual(self.record()["state"], "serving")
+        self.assertEqual(old.wait(5), 0)
+
+    def ensure_lease(self):
+        self.add_lease(b"some-session")  # an automatic one would stop without
 
     def test_keys_are_not_in_the_proxys_environment(self):
         self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk-secret"})
@@ -899,7 +999,7 @@ class AutoStartTest(Scratch):
         # A second launch finds it running and only leases.
         self.assertEqual(self.ensure(second, {"TEST_OPENAI_KEY": "sk"}), "")
         self.assertEqual(self.record()["pid"], pid)
-        self.assertEqual(len(self.sa.key_proxy_live_leases()), 2)
+        self.assertEqual(len(self.leases()), 2)
         first.kill()
         first.wait()
         time.sleep(1)
@@ -907,7 +1007,7 @@ class AutoStartTest(Scratch):
         second.kill()
         second.wait()
         self.wait_for(lambda: not self.listening())
-        self.wait_for(lambda: self.record() is None)
+        self.wait_for(lambda: self.record()["state"] == "stopped")
         self.assertIn("no session uses the key proxy any more", self.log())
 
     def test_reload_keeps_auto_mode(self):
@@ -920,19 +1020,24 @@ class AutoStartTest(Scratch):
         session.wait()
         self.wait_for(lambda: not self.listening())
 
-    def test_without_keys_it_only_warns(self):
-        errors = self.ensure(self.session(), {})
-        self.assertIn("not running and this launch has no keys", errors)
+    def test_without_keys_the_launch_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "no keys to start it"):
+            self.ensure(self.session(), {})
         self.assertFalse(self.listening())
+        self.assertEqual(self.leases(), [])
+
+    def test_the_process_table_agrees_with_single_lookups(self):
+        table = load_launcher().process_table()
+        if table is None:
+            self.skipTest("ps does not run here")
+        self.assertEqual(table[os.getpid()], load_launcher().process_start(os.getpid()))
 
 
 class ContractTest(Scratch):
     """The startup and reload contract of the sandboxed key proxy (plan 7.2),
     by behaviour only: which instance serves, what a returned token can do,
     what is left behind. Real processes; launches are forked, each with its
-    own pid. Tests marked expectedFailure state what today's code does not
-    do yet: once it does, they fail as unexpected successes, and the mark
-    goes."""
+    own pid."""
 
     SLOW = "import time; time.sleep(2)\n"
     BROKEN = "raise SystemExit('broken on purpose')\n"
@@ -1044,7 +1149,6 @@ class ContractTest(Scratch):
         self.assertTrue(all(self.known(r["token"]) for r in results))
 
     # 2. No process waits for a lock that the process it waits on needs.
-    @unittest.expectedFailure  # today the starter holds the lock until it listens
     def test_the_lock_is_free_while_an_instance_starts(self):
         self.prelude = self.SLOW
         _, result = self.launch()
@@ -1078,7 +1182,6 @@ class ContractTest(Scratch):
         self.assertEqual((first().get("known"), second().get("known")), (True, True))
 
     # 3. No token is returned without an instance that can authorize it.
-    @unittest.expectedFailure  # today the launch goes on with a warning
     def test_no_token_without_an_instance(self):
         self.sa.KEY_PROXY_START_SECONDS = 2
         self.prelude = self.BROKEN
@@ -1091,9 +1194,8 @@ class ContractTest(Scratch):
         self.sa.KEY_PROXY_START_SECONDS = 2
         self.prelude = self.BROKEN
         os.environ.update(self.KEYS)
-        with self.assertRaises(SystemExit) as stopped:
+        with self.assertRaisesRegex(RuntimeError, "did not start"):
             self.command("--detach")
-        self.assertEqual(stopped.exception.code, 1)
         self.assertIsNone(self.sa.key_proxy_running())
         self.assertFalse(self.sa.key_proxy_serving(self.port))
         # Nor anything that stops the next one.
@@ -1123,18 +1225,17 @@ class ContractTest(Scratch):
         token = self.launch()[1]()["token"]
         self.sa.KEY_PROXY_START_SECONDS = 2
         self.prelude = self.BROKEN
-        with self.assertRaises(SystemExit):
+        with self.assertRaisesRegex(RuntimeError, "did not start"):
             self.reload()
         self.assertFalse(self.listening())
         self.assertFalse(self.sa.key_proxy_serving(self.port))
-        self.assertEqual(len(self.sa.key_proxy_live_leases()), 1)
+        self.assertEqual(len(self.leases()), 1)
         self.sa.KEY_PROXY_START_SECONDS = 10
         self.prelude = ""
         self.reload()
         self.assertTrue(self.known(token))
         self.assertOneServer()
 
-    @unittest.expectedFailure  # today it waits for the first, then reloads again
     def test_a_second_reload_during_one_is_refused(self):
         self.assertTrue(self.launch()[1]().get("known"))
         self.prelude = self.SLOW
@@ -1163,7 +1264,6 @@ class ContractTest(Scratch):
         self.assertTrue(self.known(token), "the earlier session was lost with the server")
         self.assertOneServer()
 
-    @unittest.expectedFailure  # today a live pid and any listener are enough
     def test_a_live_pid_and_another_listener_are_not_an_instance(self):
         # A record as the current code writes it, whose server is gone; its
         # pid is that of a live process, and something else has the port.
