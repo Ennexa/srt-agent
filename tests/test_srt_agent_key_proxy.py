@@ -249,6 +249,7 @@ class FakeUpstream:
                 self.wfile.write(reply)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.handle_error = lambda *_: None  # tests cut replies off on purpose
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
