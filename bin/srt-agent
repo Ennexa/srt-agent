@@ -4572,7 +4572,7 @@ PROJECT_LAUNCHER_KEYS = ("path", "setEnv", "agentHome", "mcpServers", "lspServer
 # security is named in its own approval prompt. allowPty must stay true:
 # every agent runs on its own pseudo-terminal inside the sandbox.
 SWITCHES = {
-    "allowLocalBinding": ("network", "agents may run servers listening on this Mac"),
+    "allowLocalBinding": ("network", "agents may run servers listening on this Mac, and could take the key proxy's port while it is down"),
     "allowAllUnixSockets": ("network", "EVERY Unix socket, including Docker's (root) and agents holding your keys"),
     "enableWeakerNestedSandbox": (None, "a weaker sandbox, meant for running inside Docker"),
     "enableWeakerNetworkIsolation": (None, "weaker network isolation"),

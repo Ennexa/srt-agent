@@ -1851,7 +1851,7 @@ class TLSStub:
         self.context.load_cert_chain(str(cert), str(key))
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
-        self.requests, self.failed_handshakes = [], 0
+        self.requests, self.failed_handshakes, self.delay = [], 0, 0
         threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
@@ -1870,6 +1870,7 @@ class TLSStub:
                             break
                         data += chunk
                     self.requests.append(data)
+                    time.sleep(self.delay)
                     tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             except OSError:
                 self.failed_handshakes += 1
@@ -2219,6 +2220,324 @@ log("DONE")
             lines.append("chain %s: tunnel x%d, direct x%d; openssl verify %s"
                          % (" <- ".join(key), entry["tunnel"], entry["direct"], "; ".join(verdicts)))
         print("\n" + "\n".join(lines), file=sys.stderr)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class KeyServerTest(unittest.TestCase):
+    """7.2: the key proxy's supervisor on the host and its key server under
+    the real srt, against local TLS providers; and E29, reload and who can
+    take the port. No network needed. Two things differ from real use, both
+    set in the supervisor: the "system roots" are a test CA, and the policy
+    also allows the providers' loopback address, which srt asks for."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+    results = LocalBindingTest.results
+    PROBE = LocalBindingTest.PROBE
+    PATCHES = ""  # run in every supervisor (dry runs without ps use it)
+
+    SUPERVISOR = r"""
+import importlib.machinery, importlib.util, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("srt_agent", sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("srt_agent", loader))
+loader.exec_module(module)
+home, roots = Path(sys.argv[2]), sys.argv[3]
+module.account_home = lambda: home
+module.system_roots = lambda: Path(roots).read_text()
+real_policy = module.key_server_policy
+def key_server_policy(instance, upstreams):
+    policy = real_policy(instance, upstreams)
+    policy["network"]["allowedDomains"] += ["127.0.0.1:" + str(u["port"]) for u in upstreams]
+    return policy
+module.key_server_policy = key_server_policy
+try:
+    module.main(sys.argv[4:])
+except (RuntimeError, OSError) as error:
+    print("srt-agent: " + str(error), file=sys.stderr)
+    sys.exit(1)
+"""
+
+    SANDBOX_PROBE = r"""
+import errno, json, os, socket, sys
+from urllib.parse import urlsplit
+targets = json.loads(TARGETS)
+def log(text):
+    os.write(1, (text + "\n").encode())
+def attempt(name, action):
+    try:
+        action()
+        log(name + "=ALLOWED")
+    except OSError as error:
+        log(name + "=" + (errno.errorcode.get(error.errno) or repr(error)))
+def read(path):
+    with open(path, "rb") as handle:
+        handle.read(1)
+def write(folder):
+    path = os.path.join(folder, "srt-agent-probe-%d" % os.getpid())
+    with open(path, "w"):
+        pass
+    os.unlink(path)
+for name, path in targets["read"].items():
+    attempt("READ_" + name, lambda: read(path))
+for name, path in targets["write"].items():
+    attempt("WRITE_" + name, lambda: write(path))
+attempt("CONNECT_LOOPBACK", lambda: socket.create_connection(("127.0.0.1", targets["listener"]), 5).close())
+attempt("BIND_LOOPBACK", lambda: socket.create_server(("127.0.0.1", 0)).close())
+proxy = urlsplit(os.environ["HTTPS_PROXY"])
+import base64
+credentials = base64.b64encode((proxy.username + ":" + proxy.password).encode()).decode()
+for name, host in targets["tunnel"].items():
+    with socket.socket() as sock:
+        sock.settimeout(10)
+        sock.connect(("127.0.0.1", proxy.port))
+        sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n"
+                      % (host, host, credentials)).encode())
+        log("TUNNEL_" + name + "=" + sock.recv(200).split(b" ")[1].decode())
+log("DONE=1")
+"""
+
+    @classmethod
+    def tearDownClass(cls):
+        link = cls.sa.short_tmp(cls.home, "host", "key-proxy", None, create=False)
+        if link.is_symlink() and link.lstat().st_uid == os.getuid():
+            link.unlink()
+        SeatbeltTest.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        folder = Path(tempfile.mkdtemp(dir=str(self.base)))
+        self.certs = make_test_certificates(folder)
+        self.stubs = {name: TLSStub(*self.certs[cert]) for name, cert in
+                      (("good", "good"), ("slow", "good"), ("untrusted", "untrusted"), ("wrong", "wrong"))}
+        for stub in self.stubs.values():
+            self.addCleanup(stub.close)
+        with contextlib.closing(socket.socket()) as free:
+            free.bind(("127.0.0.1", 0))
+            self.port = free.getsockname()[1]
+        self.config_file = folder / "key-proxy.jsonc"
+        self.config_file.write_text(json.dumps({"keyProxy": {"port": self.port, "keys": {
+            name: {"upstream": "https://localhost.localdomain:" + str(stub.port) + "/v1", "env": "TEST_KEY"}
+            for name, stub in self.stubs.items()}}}))
+        self.prelude = ""
+        self.sa.key_proxy_command = lambda settings, auto: [
+            sys.executable, "-I", "-c", self.prelude + self.SUPERVISOR.replace(
+                "try:\n    module.main", self.PATCHES + "\ntry:\n    module.main"), str(SCRIPT), str(self.home),
+            str(self.certs["ca"]), "--settings", str(settings), "key-proxy", "--serve", "auto" if auto else "manual"]
+        patch = mock.patch.object(self.sa, "KEY_PROXY_START_SECONDS", 40)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.end)
+
+    def end(self):
+        record = self.record()
+        for name in ("pid", "server_pid"):
+            if isinstance(record, dict) and record.get("state") in ("serving", "draining") and name in record:
+                with contextlib.suppress(OSError):
+                    os.kill(record[name], 15)
+        with contextlib.suppress(FileNotFoundError):
+            (self.sa.key_proxy_state() / self.sa.KEY_PROXY_RECORD).unlink()
+
+    def record(self):
+        return self.sa.key_proxy_read(self.sa.KEY_PROXY_RECORD)
+
+    def log(self):
+        return self.sa.key_proxy_log_path().read_text()
+
+    def command(self, option, key="sk-first"):
+        with mock.patch.dict(os.environ, {"TEST_KEY": key}), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.sa.main(["--settings", str(self.config_file), "key-proxy", option])
+        return said.getvalue()
+
+    def lease(self):
+        # This process is the session.
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
+            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()),
+            "token": hashlib.sha256(b"token").hexdigest(),
+            "names": {name: "https://localhost.localdomain:" + str(stub.port) + "/v1"
+                      for name, stub in self.stubs.items()}}])
+
+    def request(self, name="good", token="token"):
+        import http.client
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            connection.request("POST", "/models", body=b"{}", headers={
+                "Host": "127.0.0.1:" + str(self.port), "X-SRT-Agent-Key-Proxy": token,
+                "Authorization": "Bearer srt-agent-key-proxy:" + name})
+            return connection.getresponse().status
+        except (OSError, http.client.HTTPException) as error:
+            return type(error).__name__
+        finally:
+            connection.close()
+
+    def wait_for(self, condition, what, seconds=20):
+        started = time.monotonic()
+        while not condition():
+            self.assertLess(time.monotonic() - started, seconds, what + "\n" + self.log())
+            time.sleep(0.02)
+        return time.monotonic() - started
+
+    def test_requests_reach_only_verified_providers(self):
+        self.lease()
+        self.command("--detach", "sk-real-key")
+        record = self.record()
+        found = {name: self.request(name) for name in ("good", "untrusted", "wrong")}
+        found["no token"] = self.request(token="guessed")
+        self.stubs["slow"].delay = 3
+        answer = []
+        slow = threading.Thread(target=lambda: answer.append(self.request("slow")), daemon=True)
+        slow.start()
+        self.wait_for(lambda: self.stubs["slow"].requests, "the slow request never arrived")
+        self.command("--stop")
+        closed = not self.sa.proxy_listening(self.port)
+        slow.join(20)
+        found["sent before --stop"] = answer and answer[0]
+        ended = self.wait_for(lambda: all(self.sa.process_start(record[p]) is None for p in ("pid", "server_pid")),
+                              "the key proxy did not end")
+        print("\n7.2 requests (srt %s): %s; ended %.1f s after the last reply\n%s"
+              % (self.srt_version, found, ended, self.log().strip()), file=sys.stderr)
+        self.assertEqual(found, {"good": 200, "untrusted": 502, "wrong": 502, "no token": 401,
+                                 "sent before --stop": 200})
+        self.assertTrue(closed)
+        request, = self.stubs["good"].requests
+        self.assertTrue(request.startswith(b"POST /v1/models HTTP/1.1\r\n"), request)
+        self.assertIn(b"Bearer sk-real-key\r\n", request)
+        self.assertNotIn(b"roxy-", request)  # neither srt's credentials nor the session token
+        self.assertEqual(self.stubs["untrusted"].requests + self.stubs["wrong"].requests, [])
+        self.assertNotIn("sk-real-key", self.log())
+
+    def test_the_key_servers_sandbox(self):
+        self.lease()
+        state = self.sa.key_proxy_state().resolve()
+        instance, other = "a" * 24, "b" * 24
+        for name in (instance, other):
+            self.sa.key_proxy_write(self.sa.KEY_PROXY_FRESH + name, {})
+            self.addCleanup((state / (self.sa.KEY_PROXY_FRESH + name)).unlink)
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {})
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        allowed = self.stubs["good"].port
+        policy = self.sa.key_server_policy(instance, [{"host": "localhost.localdomain", "port": allowed}])
+        policy["network"]["allowedDomains"].append("127.0.0.1:" + str(allowed))
+        settings = Path(tempfile.mkdtemp(dir=str(self.base))) / "policy.json"
+        settings.write_text(json.dumps(policy))
+        targets = {
+            "read": {"LEASES": state / self.sa.KEY_PROXY_LEASES, "OWN_FRESH": state / (self.sa.KEY_PROXY_FRESH + instance),
+                     "OTHER_FRESH": state / (self.sa.KEY_PROXY_FRESH + other),
+                     "RECORD": state / self.sa.KEY_PROXY_RECORD, "LOG": state / "key-proxy.log",
+                     "HOME": self.home / "secret.txt", "GLOBAL_CONFIG": self.settings,
+                     "KEY_PROXY_CONFIG": self.config_file, "PASSWD": "/private/etc/passwd"},
+            "write": {"STATE": state, "HOME": self.home, "PRIVATE_TMP": "/private/tmp"},
+            "listener": listener.getsockname()[1],
+            "tunnel": {"PROVIDER": "localhost.localdomain:" + str(allowed), "OTHER_PORT": "localhost.localdomain:1",
+                       "OTHER_HOST": "example.com:443"}}
+        self.sa.key_proxy_log_path().touch()
+        result = subprocess.run(
+            [self.srt, "--settings", str(settings), "--", self.sa.service_python()[0], "-I", "-c",
+             "TARGETS = " + repr(json.dumps(targets, default=str)) + self.SANDBOX_PROBE],
+            env={"PATH": str(Path(self.srt).parent) + ":/opt/homebrew/bin:/usr/bin:/bin", "HOME": str(self.home),
+                 "LC_ALL": "C"}, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        found = dict(re.findall(r"^(\w+)=(.*)$", result.stdout, re.M))
+        print("\n7.2 sandbox (srt %s): " % self.srt_version + "; ".join(k + "=" + v for k, v in found.items()),
+              file=sys.stderr)
+        self.assertIn("DONE", found, result.stdout + result.stderr)
+        self.assertEqual((found.pop("READ_LEASES"), found.pop("READ_OWN_FRESH")), ("ALLOWED", "ALLOWED"))
+        self.assertEqual((found.pop("TUNNEL_PROVIDER"), found.pop("TUNNEL_OTHER_PORT"), found.pop("TUNNEL_OTHER_HOST")),
+                         ("200", "403", "403"))
+        found.pop("DONE")
+        self.assertEqual({k: v for k, v in found.items() if v not in ("EPERM", "EACCES")}, {})
+        self.assertEqual(len(found), 12)
+
+    def in_background(self, *arguments):
+        # A command whose replacement is held up; returns (thread, outcome).
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(self.command(*arguments))
+            except (RuntimeError, SystemExit) as error:
+                outcome.append(error)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def test_e29_reload_and_who_can_take_the_port(self):
+        lines = []
+        self.lease()
+        lines.append("start: %.1f s" % self.timed(lambda: self.command("--detach")))
+        # Continuous requests across a reload to another key.
+        seen, stop = [], threading.Event()
+
+        def ask():
+            while not stop.is_set():
+                seen.append((time.monotonic(), self.request()))
+                time.sleep(0.02)
+        asking = threading.Thread(target=ask, daemon=True)
+        asking.start()
+        time.sleep(1)
+        lines.append("reload: %.1f s" % self.timed(lambda: self.command("--reload", "sk-second")))
+        reloaded = time.monotonic()
+        time.sleep(1)
+        stop.set()
+        asking.join(30)
+        failed = [(when, status) for when, status in seen if status != 200]
+        lines.append("requests: %d answered 200, others %s; without service for %.1f s" % (
+            len(seen) - len(failed), sorted({str(status) for _, status in failed}),
+            failed[-1][0] - failed[0][0] if failed else 0))
+        keys = [b"sk-second" in request for request in self.stubs["good"].requests]
+        self.assertEqual(keys, sorted(keys), "the old instance served after the new one")
+        self.assertTrue(keys and not keys[0] and keys[-1])
+        self.assertTrue(all(status == 200 for when, status in seen if when > reloaded), "refused after the reload")
+
+        # The replacement is paused once the old listener has closed.
+        self.prelude = "import time; time.sleep(20)\n"
+        thread, outcome = self.in_background("--reload", "sk-third")
+        self.wait_for(lambda: self.record()["state"] == "starting", "the reload did not begin")
+        self.assertFalse(self.sa.proxy_listening(self.port))
+        for label, network in (("no grant", {}), ("allowLocalBinding", {"allowLocalBinding": True}),
+                               ("allowLocalPorts", {"allowLocalPorts": [self.port]})):
+            found = self.results(network, [1, 1, self.port, "-"])
+            lines.append("bind the port in the gap, %s: %s" % (label, found["BIND_LISTED_UNUSED"]))
+            if not network:
+                self.assertEqual(found["BIND_LISTED_UNUSED"], "DENIED")
+        self.assertEqual(self.record()["state"], "starting", "the gap was too short for the probes")
+        # Taken in the gap: the replacement refuses to start.
+        with contextlib.closing(socket.create_server(("127.0.0.1", self.port))):
+            thread.join(60)
+            lines.append("port taken in the gap: " + str(outcome[0]).splitlines()[-1])
+            self.assertIsInstance(outcome[0], RuntimeError)
+            self.assertIn("cannot listen", str(outcome[0]))
+            self.assertEqual(self.record()["state"], "stopped")
+            self.prelude = ""
+            with self.assertRaisesRegex(RuntimeError, "not the key proxy"):
+                self.command("--detach")
+
+        # Crashes: the supervisor's, then the server's.
+        self.command("--detach")
+        self.assertEqual(self.request(), 200)
+        record = self.record()
+        os.kill(record["pid"], 9)
+        lines.append("supervisor killed: port closed after %.2f s, server gone after %.2f s more" % (
+            self.wait_for(lambda: not self.sa.proxy_listening(self.port), "the port stayed open"),
+            self.wait_for(lambda: self.sa.process_start(record["server_pid"]) is None, "the server stayed")))
+        self.command("--detach")
+        record = self.record()
+        os.kill(record["server_pid"], 9)
+        lines.append("srt killed: record stopped after %.2f s, port closed after %.2f s more" % (
+            self.wait_for(lambda: self.record()["state"] == "stopped", "still advertised"),
+            self.wait_for(lambda: not self.sa.proxy_listening(self.port), "the port stayed open")))
+        self.command("--detach")
+        self.assertEqual(self.request(), 200, "no service after the crashes")
+        self.command("--stop")
+        print("\nE29 (srt %s):\n  " % self.srt_version + "\n  ".join(lines), file=sys.stderr)
+
+    @staticmethod
+    def timed(action):
+        started = time.monotonic()
+        action()
+        return time.monotonic() - started
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
