@@ -889,22 +889,32 @@ IDLE_SECONDS = 600
 TARGET = re.compile(r"[\x21-\x7e]+\Z")
 HOP_BY_HOP = (b"proxy-authorization", b"proxy-connection", b"connection", b"keep-alive")
 host, port = sys.argv[1], int(sys.argv[2])
+
+
+def log(message, fd=2):
+    # Straight to the descriptor: its sandbox refuses fstat on a file or a
+    # terminal, and Python then starts with sys.stdout and sys.stderr None
+    # and print says nothing. A log that cannot be written (a closed
+    # terminal) must not cost a request.
+    try:
+        os.write(fd, ("srt-agent proxy: " + message + "\n").encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
+def stop(message):
+    log(message)
+    sys.exit(1)
+
+
 upstream = urlsplit(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "")
 if upstream.scheme != "http" or not upstream.hostname or not upstream.port:
-    sys.exit("srt-agent proxy: srt set no HTTP proxy (HTTPS_PROXY) in the sandbox")
+    stop("srt set no HTTP proxy (HTTPS_PROXY) in the sandbox")
 UPSTREAM = ("127.0.0.1" if upstream.hostname == "localhost" else upstream.hostname, upstream.port)
 AUTH = b""
 if upstream.username is not None:
     token = (unquote(upstream.username) + ":" + unquote(upstream.password or "")).encode()
     AUTH = b"Proxy-Authorization: Basic " + base64.b64encode(token) + b"\r\n"
-
-
-def log(message):
-    # A log that cannot be written (a closed terminal) must not cost a request.
-    try:
-        print("srt-agent proxy: " + message, file=sys.stderr, flush=True)
-    except (OSError, ValueError):
-        pass
 
 
 def read_head(sock, seconds):
@@ -1035,11 +1045,11 @@ listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     listener.bind((host, port))
 except OSError as error:
-    sys.exit("srt-agent proxy: cannot listen on " + host + ":" + str(port) + ": " + error.strerror
-             + ("; is this project's proxy already running? (or choose another with --port)"
-                if error.errno in (48, 98) else ""))
+    stop("cannot listen on " + host + ":" + str(port) + ": " + error.strerror
+         + ("; is this project's proxy already running? (or choose another with --port)"
+            if error.errno in (48, 98) else ""))
 listener.listen(128)
-print("srt-agent proxy: listening on http://" + host + ":" + str(port) + "; Ctrl-C stops it", flush=True)
+log("listening on http://" + host + ":" + str(port) + "; Ctrl-C stops it", fd=1)
 try:
     while True:
         try:

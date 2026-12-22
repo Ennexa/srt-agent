@@ -16,6 +16,7 @@ import json
 import os
 import pty
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -115,7 +116,8 @@ class FakeSrtProxy:
 class ForwarderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.code = load_launcher().PROXY_CODE
+        # As in its sandbox, where Python cannot fstat a log file or terminal.
+        cls.code = "import sys\nsys.stdout = sys.stderr = None\n" + load_launcher().PROXY_CODE
 
     def setUp(self):
         self.upstream = FakeSrtProxy()
@@ -135,6 +137,8 @@ class ForwarderTest(unittest.TestCase):
         self.addCleanup(self.process.stderr.close)
         self.addCleanup(self.process.stdout.close)
         self.addCleanup(self.stop, self.process)
+        ready, _, _ = select.select([self.process.stdout], [], [], 20)
+        self.assertTrue(ready, "the forwarder did not say that it listens")
         line = self.process.stdout.readline().decode()
         self.assertIn("listening on http://127.0.0.1:" + str(self.port), line)
 

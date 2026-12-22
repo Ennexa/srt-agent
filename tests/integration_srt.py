@@ -26,6 +26,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1340,6 +1341,8 @@ log("DONE=1")
         pid, master = pty.fork()
         if pid == 0:
             try:
+                # A background job ignores Ctrl-C, and srt would inherit that.
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
                 if code is not None:
                     self.sa.PROXY_CODE = code
                 os.environ["PROXY_MARKER"] = "srt-agent-marker"
