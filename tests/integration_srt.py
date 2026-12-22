@@ -2404,6 +2404,155 @@ process.exit(0);
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class SupervisorDeathTest(unittest.TestCase):
+    """E12, the part srt and macOS decide: when the supervisor dies (TERM,
+    HUP or KILL, its server idle or busy), the server sees EOF on its
+    lifetime socket and stops, srt with it, and nothing is left running.
+    Also recorded: TERM to srt itself, and a kill of the supervisor's
+    process group. The server's freshness rules are 7.2's contract tests."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+
+    # A stand-in supervisor, on the host: starts the server through srt with
+    # a socketpair on its stdin and keeps the other end, then waits.
+    SUPERVISOR = r'''
+import json, os, socket, subprocess, sys, time
+srt, policy, interpreter, server, log, mode = sys.argv[1:7]
+mine, theirs = socket.socketpair()
+with open(log, "ab") as out:
+    process = subprocess.Popen([srt, "--settings", policy, "--", interpreter, "-I", server, mode],
+                               stdin=theirs.fileno(), stdout=subprocess.PIPE, stderr=out,
+                               env=json.loads(os.environ["E12_ENV"]))
+theirs.close()
+ready = process.stdout.read(1)
+print("READY %r %d" % (ready, process.pid), flush=True)
+while True:
+    time.sleep(1)
+'''
+
+    SERVER = r'''
+import os, select, socket, sys, time
+os.write(2, b"PID=%d\n" % os.getpid())
+life = socket.socket(fileno=0)
+os.write(1, b"R")
+os.close(1)
+busy, start = sys.argv[1] == "busy", time.monotonic()
+while True:
+    ready, _, _ = select.select([life], [], [], 0.001 if busy else None)
+    if ready and life.recv(1) == b"":
+        os.write(2, b"LIFE_EOF after %.2f s\n" % (time.monotonic() - start))
+        sys.exit(0)
+    if busy:
+        sum(range(2000))  # stands in for serving a request
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.work = Path(tempfile.mkdtemp(prefix="srt-agent-e12-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        (self.work / "server.py").write_text(self.SERVER)
+        (self.work / "supervisor.py").write_text(self.SUPERVISOR)
+        env = {"PATH": "/usr/bin:/bin:" + str(Path(self.srt).parent), "LC_ALL": "C",
+               "DEVELOPER_DIR": os.environ.get("DEVELOPER_DIR") or "/Library/Developer/CommandLineTools"}
+        self.interpreter = subprocess.run(["/usr/bin/python3", "-I", "-c",
+                                           "import os, sys; print(os.path.realpath(sys.executable))"],
+                                          env=env, capture_output=True, text=True, timeout=60).stdout.strip()
+        (self.work / "policy.json").write_text(json.dumps({
+            "network": {"allowedDomains": [], "deniedDomains": [], "allowLocalBinding": False,
+                        "allowAllUnixSockets": False, "allowUnixSockets": [], "allowMachLookup": []},
+            "filesystem": {"denyRead": ["/"], "allowRead": [self.interpreter.split("/Versions/")[0], "/dev/urandom",
+                                                            str(self.work / "server.py")],
+                           "allowWrite": [], "denyWrite": []},
+            "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False, "allowAppleEvents": False}))
+        self.env = {**env, "E12_ENV": json.dumps(env)}
+
+    @staticmethod
+    def alive(pid):
+        # Running, not a zombie: a dead child its parent has not reaped yet
+        # still answers kill(pid, 0) (the stand-in supervisor never waits on
+        # srt, and this test reaps the supervisor only at the end of a case).
+        state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+        return bool(state.strip()) and not state.strip().startswith("Z")
+
+    def start(self, mode):
+        log = self.work / ("server-%s-%d.log" % (mode, time.monotonic_ns()))
+        supervisor = subprocess.Popen(
+            ["/usr/bin/python3", "-I", str(self.work / "supervisor.py"), self.srt, str(self.work / "policy.json"),
+             self.interpreter, str(self.work / "server.py"), str(log), mode],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        ready, _, _ = select.select([supervisor.stdout], [], [], 60)
+        if not ready:
+            os.killpg(supervisor.pid, 9)
+            supervisor.wait()
+            self.fail("no READY from the stand-in supervisor within 60 s; log: " + log.read_text()[-2000:]
+                      if log.exists() else "no READY from the stand-in supervisor within 60 s")
+        line = supervisor.stdout.readline().decode()
+        found = re.match(r"READY b'R' (\d+)", line)
+        self.assertIsNotNone(found, "the server did not start: %r %s" % (line, supervisor.stderr.read(2000) if
+                                                                        supervisor.poll() is not None else ""))
+        deadline = time.monotonic() + 10
+        while "PID=" not in log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        server = int(re.search(r"PID=(\d+)", log.read_text()).group(1))
+        self.addCleanup(self.reap, supervisor, int(found.group(1)), server)
+        return supervisor, int(found.group(1)), server, log
+
+    def reap(self, supervisor, srt, server):
+        for pid in (supervisor.pid, srt, server):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+        supervisor.wait()
+        supervisor.stdout.close()
+        supervisor.stderr.close()
+
+    def outcome(self, pids, log, limit=15):
+        # Seconds until each of pids is gone (None: still running at limit).
+        start, gone = time.monotonic(), {}
+        while time.monotonic() - start < limit and len(gone) < len(pids):
+            for name, pid in pids.items():
+                if name not in gone and not self.alive(pid):
+                    gone[name] = time.monotonic() - start
+            time.sleep(0.05)
+        text = log.read_text()
+        return {name: ("gone after %.1f s" % gone[name]) if name in gone else "STILL RUNNING"
+                for name in pids}, "LIFE_EOF" in text
+
+    def test_e12_supervisor_death_and_signals(self):
+        rows, failures = [], []
+        cases = [(mode, target, signal) for mode in ("idle", "busy")
+                 for target, signal in (("supervisor", 15), ("supervisor", 1), ("supervisor", 9),
+                                        ("srt", 15), ("supervisor group", 9))]
+        for mode, target, number in cases:
+            supervisor, srt, server, log = self.start(mode)
+            if target == "supervisor":
+                os.kill(supervisor.pid, number)
+            elif target == "srt":
+                os.kill(srt, number)
+            else:
+                os.killpg(supervisor.pid, number)
+            gone, eof = self.outcome({"supervisor": supervisor.pid, "srt": srt, "server": server}, log)
+            # Whatever survived (the supervisor itself when only srt was
+            # signalled): end it before the next case.
+            for pid in (supervisor.pid, srt, server):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+            supervisor.wait(timeout=30)
+            label = "%-5s %-16s SIG%-4s" % (mode, target, {1: "HUP", 9: "KILL", 15: "TERM"}[number])
+            rows.append(label + " supervisor %-18s server %-18s srt %-18s lifetime EOF seen: %s"
+                        % (gone["supervisor"], gone["server"], gone["srt"], eof))
+            print("\nE12 " + rows[-1], file=sys.stderr, flush=True)
+            if target == "supervisor" and (gone["server"] == "STILL RUNNING" or gone["srt"] == "STILL RUNNING"
+                                           or not eof):
+                failures.append(label)
+        print("\nE12 (srt %s):\n" % self.srt_version + "\n".join(rows), file=sys.stderr)
+        self.assertEqual(failures, [], "after the supervisor died, the server or srt kept running, or the server "
+                                       "never saw lifetime EOF")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
