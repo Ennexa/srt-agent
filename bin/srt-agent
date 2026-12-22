@@ -870,7 +870,7 @@ code = os.waitstatus_to_exitcode(status)
 sys.exit(128 - code if code < 0 else code)
 '''
 PROXY_CODE = r'''
-# srt-agent proxy, run inside srt by EXEC_CODE: an HTTP proxy on loopback for
+# srt-agent proxy, run inside srt directly: an HTTP proxy on loopback for
 # programs outside the sandbox, such as a browser. Each request goes on to
 # srt's own proxy (HTTPS_PROXY, set by srt for this sandbox) with srt's
 # credentials added, so srt's allowlist decides every connection, and a
@@ -3818,9 +3818,9 @@ def live_control_blocker(args, profile, policy_data):
         return "off"
     if args.command not in ("run", "proxy") or args.check or args.show:
         return "not for exec, --check or --show"
-    # A detached proxy has no terminal at all (its own session, stdin
-    # /dev/null), and runs no agent: nothing inside can type into a terminal.
-    if not (args.command == "proxy" and getattr(args, "detach", False)) and (
+    # The proxy never gets a terminal it could type into (leave_terminal), and
+    # runs no agent.
+    if args.command != "proxy" and (
             args.no_pty_isolation or not (os.isatty(0) and os.isatty(1))):
         return "needs pty isolation and a terminal"
     network = policy_data.get("network", {}) if isinstance(policy_data, dict) else {}
@@ -7592,18 +7592,12 @@ def start_key_proxy(settings, reload=False):
 
 def canonical_agent(name):
     name = AGENT_ALIASES.get(name, name)
-    if name == PROXY_PROFILE:
-        return name
     if not AGENT_NAME.match(name) or name in RESERVED_AGENT_NAMES:
         fail("Invalid agent name: " + json.dumps(name, ensure_ascii=True))
     return name
 
 
 def agent_profile(name, custom):
-    if name == PROXY_PROFILE:
-        # Only what every sandbox has; agents.proxy cannot exist (reserved).
-        return {"binary": None, "homeEnv": {}, "allowedDomains": [], "passEnv": [], "setEnv": {},
-                "prependArgs": [], "allowRead": []}
     if name not in AGENTS and name not in custom:
         fail("Unknown agent " + json.dumps(name, ensure_ascii=True) + "; built-ins are "
              + ", ".join(sorted(AGENTS)) + " (define others under agents)")
@@ -8260,6 +8254,45 @@ def anchor_temp(folder):
         os.close(fd)
 
 
+def refuse_storage_overlap(policy, own=(), allow_home=False):
+    # Reads cannot be denied back once allowed (allowRead beats denyRead), so
+    # sibling agents, other projects and the launcher's state (approval
+    # records with every setting, launch dirs, live session folders, proxy
+    # logs and key-proxy leases) stay unreadable only if no grant covers
+    # their roots. Refuse any grant that overlaps them, other than the
+    # launcher's own per-agent, per-project and per-launch entries (own).
+    roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base(), temp_base(),
+                                                  Path("/tmp") / temp_base().name, approval_directory().parent)
+                               for p in (base_dir, base_dir.resolve())))
+    for name in ("allowRead", "allowWrite"):
+        for entry in policy["filesystem"][name]:
+            text = entry["path"] if isinstance(entry, dict) else entry
+            if text in own:
+                continue
+            if isinstance(entry, str) and glob.has_magic(text):
+                # Every match lies under the last complete folder before the
+                # first wildcard (*, ?, [), even for a partial name like
+                # ~/.local/sha*: check that folder.
+                magic = min(i for i in (text.find(c) for c in "*?[") if i >= 0)
+                candidate = Path(text[:magic].rsplit("/", 1)[0] or "/")
+            else:
+                candidate = Path(text)
+            # Lexical '..' must not hide an overlap.
+            candidate = Path(os.path.normpath(candidate))
+            if allow_home and candidate == account_home():
+                continue  # --allow-home: documented to expose all agent storage
+            # APFS ignores case and Unicode normalization, and Seatbelt
+            # honours such a spelling (E15): ~/.local/State/SRT-agent reads
+            # the state folder. Compare without either; on a case-sensitive
+            # volume this only refuses a near-identical name.
+            folded = folded_path(candidate)
+            for root in map(folded_path, roots):
+                if folded == root or folded.is_relative_to(root) or root.is_relative_to(folded):
+                    fail(name + " grant overlaps agent storage, temp folders or srt-agent's state (other agents, "
+                         "projects or approval records would become reachable): "
+                         + text)
+
+
 def prepare(agent, project, settings, allow_local_binding=False, require_project_approval=True, allow_home=False,
             allow_cross_session_messaging=None, custom_messaging_socket=False, activate_messaging=True,
             requested_venv_mode=None, dry_run=False, launch_files=False, unsafe=False, with_groups=()):
@@ -8328,9 +8361,7 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     # What this project's remove dropped from inherited allows: a session
     # must not get it back live (allow-host restoring it applies at relaunch).
     profile["removed_domains"] = list(grants["remove"].get("network", {}).get("allowedDomains", []))
-    # The proxy runs the sandbox's own Python (sandbox_python), already on
-    # every agent's PATH and readable; agents run their binary.
-    executable = "/usr/bin/python3" if agent == PROXY_PROFILE else find_binary(profile["binary"], agent, project)
+    executable = find_binary(profile["binary"], agent, project)
     srt = find_binary("srt", "srt", project)
     storage = project_storage_path(project) if dry_run else project_storage(project)
     agent_root = ensure(storage, Path("agents") / agent)
@@ -8598,43 +8629,8 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
     policy["filesystem"] = copy.deepcopy(base_policy["filesystem"])
     for name, entries in additions.items():
         policy["filesystem"][name] = unique_entries(policy["filesystem"].get(name, []) + entries)
-    # Reads cannot be denied back once allowed (allowRead beats denyRead), so
-    # sibling agents, other projects and the launcher's state (approval
-    # records with every setting, launch dirs, live session folders, proxy
-    # logs and key-proxy leases) stay unreadable only if no grant covers
-    # their roots. Refuse any grant that overlaps them, other than the
-    # launcher's own per-agent, per-project and per-launch entries.
-    own = {str(p) for p in agent_paths + cache_paths} | set(messaging_filesystem_paths) | set(launch_paths)
-    roots = list(dict.fromkeys(p for base_dir in (storage_base(), cache_base(), temp_base(),
-                                                  Path("/tmp") / temp_base().name, approval_directory().parent)
-                               for p in (base_dir, base_dir.resolve())))
-    for name in ("allowRead", "allowWrite"):
-        for entry in policy["filesystem"][name]:
-            text = entry["path"] if isinstance(entry, dict) else entry
-            if text in own:
-                continue
-            if isinstance(entry, str) and glob.has_magic(text):
-                # Every match lies under the last complete folder before the
-                # first wildcard (*, ?, [), even for a partial name like
-                # ~/.local/sha*: check that folder.
-                magic = min(i for i in (text.find(c) for c in "*?[") if i >= 0)
-                candidate = Path(text[:magic].rsplit("/", 1)[0] or "/")
-            else:
-                candidate = Path(text)
-            # Lexical '..' must not hide an overlap.
-            candidate = Path(os.path.normpath(candidate))
-            if allow_home and candidate == account_home():
-                continue  # --allow-home: documented to expose all agent storage
-            # APFS ignores case and Unicode normalization, and Seatbelt
-            # honours such a spelling (E15): ~/.local/State/SRT-agent reads
-            # the state folder. Compare without either; on a case-sensitive
-            # volume this only refuses a near-identical name.
-            folded = folded_path(candidate)
-            for root in map(folded_path, roots):
-                if folded == root or folded.is_relative_to(root) or root.is_relative_to(folded):
-                    fail(name + " grant overlaps agent storage, temp folders or srt-agent's state (other agents, "
-                         "projects or approval records would become reachable): "
-                         + text)
+    refuse_storage_overlap(policy, {str(p) for p in agent_paths + cache_paths} | set(messaging_filesystem_paths)
+                           | set(launch_paths), allow_home)
     refuse_ineffective_read_blocks(policy["filesystem"]["allowRead"],
                                    list(base_policy["filesystem"].get("denyRead", [])) + list(grants["denyRead"]))
     policy_path = policy if dry_run else write_policy(policy_dir, agent, policy)
@@ -8718,6 +8714,181 @@ def prepare(agent, project, settings, allow_local_binding=False, require_project
                   "use xcode-select's choice instead", file=sys.stderr)
     return (srt, executable, policy_path, child_env, env, temp, messaging, profile, sorted(passed), path_dirs, venv,
             base_policy.get("tools"), agent_root, home_mode)
+
+
+def service_python():
+    # The interpreter srt-agent's own services run on, and the only folder it
+    # has to read: the framework binary behind /usr/bin/python3 (which is an
+    # xcrun stub that would need all of the Command Line Tools). Found, not
+    # hard-coded, as the version is in its path. It is the interpreter
+    # running this launcher, so nothing new is trusted.
+    real = Path(sys.executable or "/").resolve()
+    for folder in real.parents:
+        if folder.name.endswith(".framework"):
+            return str(real), folder
+    fail("srt-agent's services need Apple's Python (/usr/bin/python3); this one is not a framework: " + str(real))
+
+
+def service_policy(framework, allowed=(), denied=(), local_binding=False):
+    # The sandbox of a service srt-agent itself runs (now: the project
+    # proxy). Nothing comes from the agents' settings: it reads its
+    # interpreter and /dev/urandom, writes nothing, has no socket, Mach
+    # service, port or pseudo-terminal, and only what is named here is on.
+    policy = {
+        "network": {"allowedDomains": list(allowed), "deniedDomains": list(denied),
+                    "allowUnixSockets": [], "allowMachLookup": []},
+        # denyWrite: srt adds writable folders of its own, such as
+        # /private/tmp/claude, which every sandbox shares.
+        "filesystem": {"denyRead": ["/"], "allowRead": [literal(framework), "/dev/urandom"],
+                       "allowWrite": [], "denyWrite": ["/"]},
+        "allowPty": False,
+    }
+    for key, (section, _) in SWITCHES.items():
+        (policy if section is None else policy[section])[key] = False
+    policy["network"]["allowLocalBinding"] = local_binding
+    refuse_storage_overlap(policy)
+    return policy
+
+
+def prepare_project_proxy(project, settings, allow_home=False, requested_venv_mode=None, dry_run=False):
+    # srt-agent proxy: the approval an agent launch needs, whole, then a
+    # sandbox with nothing of the project but its domains. dry_run (--show):
+    # approve, create and write nothing; the policy comes back as a dict.
+    override_path, grants, project_data, project_raw = project_permissions(project, settings, allow_home=allow_home)
+    base_policy = load_base_policy(project, settings, allow_home=allow_home, removals=grants["remove"])
+    options = base_policy["launcher_options"]
+    mode = venv_mode(requested_venv_mode, options)
+    venv = detect_virtualenv(project, mode)
+    check_server_targets(project, base_policy, grants)
+    profile = {"networkApproval": options.get("networkApproval") or {},
+               # As for agents: what remove dropped cannot come back live.
+               "removed_domains": list(grants["remove"].get("network", {}).get("allowedDomains", []))}
+    if not dry_run:
+        profile["approval_digest"] = require_approval(project, override_path, project_raw, project_data, grants,
+                                                      base_policy, allow_home=allow_home, venv=venv, mode=mode)
+    network = base_policy["effective_configuration"]["network"]
+    domains = {}
+    for key in ("allowedDomains", "deniedDomains"):
+        inherited = network.get(key, [])
+        if not isinstance(inherited, list):
+            fail("network." + key + " must be an array")
+        domains[key] = list(dict.fromkeys(inherited + grants.get(key, [])))
+    python, framework = service_python()
+    policy = service_policy(framework, domains["allowedDomains"], domains["deniedDomains"], local_binding=True)
+    srt = find_binary("srt", "srt", project)
+    # srt itself runs on the host and needs a temp folder with a short name.
+    storage = project_storage_path(project) if dry_run else project_storage(project)
+    relative = Path("srt-tmp") / PROXY_PROFILE
+    host_temp = storage / relative if dry_run else private_dir(storage, relative)
+    host_temp_link = short_tmp(project, "host", PROXY_PROFILE, host_temp, create=not dry_run)
+    if not dry_run:
+        policy = write_policy(private_dir(approval_directory(create=True).parent, "policies/" + project_key(project)),
+                              PROXY_PROFILE, policy)
+    # The whole environment, for srt and the proxy alike: none of yours.
+    env = {"HOME": str(account_home()), "PATH": host_path(project), "TMPDIR": str(host_temp_link), "LC_ALL": "C"}
+    return srt, python, policy, env, profile
+
+
+def leave_terminal():
+    # srt-agent proxy, right before it becomes srt. The proxy gets no
+    # terminal it could type into: stdin is /dev/null, and a terminal on
+    # stdout or stderr is reopened write-only, without which macOS refuses
+    # to simulate input (TIOCSTI). It can still print. Nor does it start in
+    # the project, which its sandbox cannot read.
+    for fd in (0, 1, 2):
+        if fd == 0:
+            opened = os.open(os.devnull, os.O_RDONLY)
+        elif os.isatty(fd):
+            # F_GETPATH: os.ttyname searches /dev, which a sandbox may refuse.
+            path = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+            opened = os.open(path, os.O_WRONLY | os.O_NOCTTY)
+            if os.fstat(opened).st_rdev != os.fstat(fd).st_rdev:
+                fail(path + " is not the terminal on descriptor " + str(fd))
+        else:
+            continue
+        if opened == fd:
+            os.set_inheritable(fd, True)
+        else:
+            os.dup2(opened, fd)
+            os.close(opened)
+    os.chdir("/")
+
+
+def live_changes(args, profile, policy, srt, env):
+    # (why live network changes are off for this launch or None, the policy
+    # bytes every update is checked against). With --show, policy is a dict.
+    if not profile["networkApproval"].get("live"):
+        return "off", None
+    baseline = None
+    if args.show:
+        policy_data = policy
+    else:
+        # The exact bytes srt is started with.
+        baseline = read_regular(policy)
+        policy_data = parse_jsonc(baseline, str(policy), comments=False)
+    live_off = live_control_blocker(args, profile, policy_data) or srt_control_blocker(srt, env)
+    if live_off is not None and not args.show:
+        print("srt-agent: live network changes are off for this launch: " + live_off, file=sys.stderr)
+    return live_off, baseline
+
+
+def open_live_control(project, agent, profile, baseline):
+    # The control pipe and this session's registration, for the helper.
+    reader, writer = os.pipe()  # both non-inheritable
+    return {"reader": reader, "writer": writer, "baseline": baseline,
+            "pipe_ids": {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)},
+            "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"],
+            "removed": profile.get("removed_domains", []),
+            # Where allow-host/deny-host find this session.
+            "session": register_live_session(project, agent, profile.get("approval_digest") or "none")}
+
+
+def confirm_live_control(project, control):
+    if not confirm_live_registration(project, control["session"], control["helper_pid"]):
+        # The approval changed after this launch checked it and before the
+        # session could be found: a change made in between may have missed
+        # it. It runs on without live changes rather than drift.
+        print("srt-agent: the project's approval changed while launching; live network changes are off for this "
+              "session (relaunch to get them)", file=sys.stderr)
+
+
+def hand_over_control(control, command):
+    # The helper holds the only write end; srt gets the read end as its one
+    # extra inheritable descriptor.
+    control_fd = install_control_fd(control["reader"])
+    leaks = control_pipe_leaks(control_fd, control["pipe_ids"])
+    if leaks:
+        fail("Control pipe still open on descriptors " + ", ".join(map(str, leaks)) + "; not launching")
+    command[3:3] = ["--control-fd", str(control_fd)]
+
+
+def launch_project_proxy(args, project, settings):
+    srt, python, policy, env, profile = prepare_project_proxy(
+        project, settings, allow_home=args.allow_home, requested_venv_mode=args.venv_mode, dry_run=args.show)
+    port = args.port or proxy_port(project)
+    command = [srt, "--settings", "<policy file written at launch>" if args.show else str(policy), "--",
+               python, "-I", "-c", PROXY_CODE, PROXY_HOST, str(port)]
+    live_off, baseline = live_changes(args, profile, policy, srt, env)
+    if args.show:
+        print(json.dumps({"project": str(project), "agent": PROXY_PROFILE,
+                          "live_network_changes": "on" if live_off is None else "off (" + live_off + ")",
+                          "environment": env,
+                          "command": ["<inline python>" if part == PROXY_CODE else part for part in command],
+                          "policy": policy}, indent=2))
+        return
+    print("srt-agent: any program on this Mac can use the proxy; it reaches only what this project's policy "
+          "allows.", file=sys.stderr)
+    if args.detach:
+        detach_proxy(port, proxy_log_path(project))  # returns only in the detached child
+    control = open_live_control(project, PROXY_PROFILE, profile, baseline) if live_off is None else None
+    if control:
+        # No notify: there are no agent events, the helper only serves live changes.
+        start_notify_relay(None, None, PROXY_PROFILE, project, control)
+        confirm_live_control(project, control)
+    leave_terminal()
+    if control:
+        hand_over_control(control, command)
+    os.execve(srt, command, env)
 
 
 def root_protected(path, directory=False):
@@ -8907,7 +9078,7 @@ def parse_cli(argv):
     proxy.add_argument("--port", type=int, default=None, metavar="PORT",
                        help="Port to listen on (default: 30000-39999, fixed per project)")
     proxy.add_argument("--no-pty-isolation", action="store_true",
-                       help="Attach the proxy directly to this terminal instead of a fresh pseudo-terminal")
+                       help=argparse.SUPPRESS)  # accepted, no effect: the proxy never reads the terminal
     proxy.add_argument("--detach", action="store_true",
                        help="After approval, run in the background without a terminal: print the proxy's pid once "
                             "it listens, log to srt-agent's state folder; stop it with kill -TERM -<pid>")
@@ -8962,15 +9133,7 @@ def parse_cli(argv):
             parser.error("--port must be between 1024 and 65535")
         if args.detach and args.show:
             parser.error("--detach cannot be combined with --show")
-        if args.detach:
-            args.no_pty_isolation = True  # no terminal to relay
-        args.agent = PROXY_PROFILE
-        args.allow_local_binding = True  # it listens on 127.0.0.1
         args.check = False
-        args.unsafe = False
-        args.allow_cross_session_messaging = "off"
-        args.custom_messaging_socket = False
-        args.agent_args = []
     elif args.command == "key-proxy" and forwarded:
         parser.error("key-proxy takes no arguments after --")
     elif forwarded:
@@ -9075,15 +9238,18 @@ def main(argv=None):
         return
     if sys.platform != "darwin":
         fail("This policy is for macOS; adapt system read paths before using it elsewhere")
-    agent_args = args.agent_args
     allow_home = args.allow_home
     project = project_root(args.project, allow_home=allow_home)
     # Relative to the project, as load_base_policy reads it: the key proxy
     # (started from here, or by a later launch) must read the same file.
     settings = str(resolve_project_path(project, settings, canonical=False))
+    if args.command == "proxy":
+        launch_project_proxy(args, project, settings)
+        return
+    agent_args = args.agent_args
     # Before prepare reads the environment: keys for the key proxy never
     # reach the sandbox, whatever passEnv says.
-    key_proxy, key_env = (None, {}) if args.command == "proxy" else key_proxy_for_launch(settings, args.agent)
+    key_proxy, key_env = key_proxy_for_launch(settings, args.agent)
     srt, executable, policy, child_env, env, temp, messaging, profile, passed, path_dirs, venv, tools, agent_root, home_mode = prepare(
         args.agent, project, settings, allow_local_binding=args.allow_local_binding,
         require_project_approval=not args.show,
@@ -9178,9 +9344,6 @@ def main(argv=None):
     prefix = [srt, "--settings", "<policy file written at launch>" if args.show else str(policy), "--", python, "-I", "-c"]
     if args.command == "exec":
         command = prefix + [EXEC_CODE] + agent_args
-    elif args.command == "proxy":
-        port = args.port or proxy_port(project)
-        command = prefix + [EXEC_CODE, python, "-I", "-c", PROXY_CODE, PROXY_HOST, str(port)]
     else:
         command = prefix + [EXEC_CODE, executable] + agent_args
     if args.check:
@@ -9207,18 +9370,7 @@ def main(argv=None):
     elif not args.no_pty_isolation and not args.show:
         env["SRT_AGENT_PTY"] = "1"
     # Live network changes: decided here so --show can report it too.
-    live_off, baseline = "off", None
-    if profile["networkApproval"].get("live"):
-        if args.show:
-            policy_data = policy  # a dry run returns the policy itself
-        else:
-            # The exact bytes srt is started with: every update is checked
-            # against them.
-            baseline = read_regular(policy)
-            policy_data = parse_jsonc(baseline, str(policy), comments=False)
-        live_off = live_control_blocker(args, profile, policy_data) or srt_control_blocker(srt, env)
-        if live_off is not None and not args.show:
-            print("srt-agent: live network changes are off for this launch: " + live_off, file=sys.stderr)
+    live_off, baseline = live_changes(args, profile, policy, srt, env)
     key_names = []
     if key_proxy is not None:
         # The names whose upstream this session's own policy allows: the
@@ -9248,7 +9400,7 @@ def main(argv=None):
                           "lsp_servers": shown_servers.get("lspServers", []), **extra,
                           "agent_home": {"mode": home_mode, "path": child_env["HOME"]},
                           "environment": child_env, "passed_host_variables": passed,
-                          "command": [part if part not in (EXEC_CODE, CHECK_CODE, PROXY_CODE) else "<inline python>"
+                          "command": [part if part not in (EXEC_CODE, CHECK_CODE) else "<inline python>"
                                       for part in command],
                           "policy": effective}, indent=2))
         return
@@ -9266,48 +9418,23 @@ def main(argv=None):
             child[KEY_PROXY_TOKEN_ENV] = token
             env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
     key_env = None
-    if args.command == "proxy":
-        print("srt-agent: any program on this Mac can use the proxy; it reaches only what this project's policy "
-              "allows.", file=sys.stderr)
-    elif args.allow_local_binding:
+    if args.allow_local_binding:
         print("srt-agent: --allow-local-binding also lets the agent reach every service listening on localhost.",
               file=sys.stderr)
     if args.project:
         os.chdir(project)
-    if args.command == "proxy" and args.detach:
-        detach_proxy(port, proxy_log_path(project))  # returns only in the detached child
     notify = profile.get("notify")
-    control, pipe_ids = None, set()
-    if live_off is None:  # only srt-agent run and proxy get here with it on
-        reader, writer = os.pipe()  # both non-inheritable
-        pipe_ids = {(os.fstat(e).st_dev, os.fstat(e).st_ino) for e in (reader, writer)}
-        control = {"reader": reader, "writer": writer, "baseline": baseline,
-                   "timeout": profile["networkApproval"]["controlWriteTimeoutSeconds"],
-                   "removed": profile.get("removed_domains", []),
-                   # Where allow-host/deny-host find this session.
-                   "session": register_live_session(project, args.agent, profile.get("approval_digest") or "none")}
-    if args.command == "proxy":
-        notify = None  # no agent events: the helper serves live changes only
-    if (notify or control) and args.command in ("run", "proxy") and not args.check:
+    # Only srt-agent run gets here with live changes on.
+    control = open_live_control(project, args.agent, profile, baseline) if live_off is None else None
+    if (notify or control) and args.command == "run" and not args.check:
         fifo = start_notify_relay(notify, temp, args.agent, project, control)
         if fifo:
             child = json.loads(env["SRT_AGENT_CHILD_ENV"])
             child["SRT_AGENT_NOTIFY"] = fifo
             env["SRT_AGENT_CHILD_ENV"] = json.dumps(child, ensure_ascii=True)
-    if control and not confirm_live_registration(project, control["session"], control["helper_pid"]):
-        # The approval changed after this launch checked it and before the
-        # session could be found: a change made in between may have missed
-        # it. It runs on without live changes rather than drift.
-        print("srt-agent: the project's approval changed while launching; live network changes are off for this "
-              "session (relaunch to get them)", file=sys.stderr)
     if control:
-        # The helper holds the only write end; srt gets the read end as its
-        # one extra inheritable descriptor.
-        control_fd = install_control_fd(control["reader"])
-        leaks = control_pipe_leaks(control_fd, pipe_ids)
-        if leaks:
-            fail("Control pipe still open on descriptors " + ", ".join(map(str, leaks)) + "; not launching")
-        command[3:3] = ["--control-fd", str(control_fd)]
+        confirm_live_control(project, control)
+        hand_over_control(control, command)
     # exec keeps the real TTY and signals; do not pipe interactive agent I/O.
     os.execve(srt, command, env)
 

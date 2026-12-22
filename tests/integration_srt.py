@@ -346,14 +346,16 @@ class SeatbeltTest(unittest.TestCase):
             captured.update(argv=argv, env=env)
             raise Captured()
 
-        with mock.patch.object(os, "execve", execve), contextlib.redirect_stderr(io.StringIO()):
+        # leave_terminal would take this process's own terminal and folder.
+        with mock.patch.object(os, "execve", execve), mock.patch.object(self.sa, "leave_terminal", lambda: None), \
+                contextlib.redirect_stderr(io.StringIO()):
             try:
                 self.sa.main(["proxy", "--settings", str(self.settings), "--project", str(self.project),
                               "--no-pty-isolation", "--port", str(port)])
             except Captured:
                 pass
         self.assertTrue(captured, "the launcher did not reach exec")
-        process = subprocess.Popen(captured["argv"], env=captured["env"], cwd=str(self.project),
+        process = subprocess.Popen(captured["argv"], env=captured["env"], cwd="/",
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, start_new_session=True)
         try:
@@ -1258,6 +1260,234 @@ log("DONE")
                 self.assertIn(marker, stderr)
                 self.assertEqual(process.returncode, code, stderr)
                 self.assertNotIn("SERVED=", stderr)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ProjectProxyServiceTest(unittest.TestCase):
+    """7.1 acceptance: srt-agent proxy, launched for real on a
+    pseudo-terminal, under the service policy. Its sandbox is probed by
+    running a probe in the forwarder's place; the forwarder itself is used
+    from the host against local stubs, so no network is needed."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    write_project = SeatbeltTest.write_project
+    live_settings = SeatbeltTest.live_settings
+    deliver = SeatbeltTest.deliver
+
+    PROBE = r"""
+import errno, fcntl, json, os, socket, sys, termios
+targets = json.loads(TARGETS)
+def log(text):
+    os.write(1, (text + "\n").encode())
+def attempt(name, action):
+    try:
+        action()
+        log(name + "=ALLOWED")
+    except OSError as error:
+        log(name + "=" + (errno.errorcode.get(error.errno) or repr(error)))
+def read(path):
+    if os.path.isdir(path):
+        os.listdir(path)
+    else:
+        with open(path, "rb") as handle:
+            handle.read(1)
+def write(folder):
+    # Folders srt makes writable may not exist yet.
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "srt-agent-proxy-probe-%d" % os.getpid())
+    with open(path, "w"):
+        pass
+    os.unlink(path)
+def connect(path):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(path)
+for name, path in targets["read"].items():
+    attempt("READ_" + name, lambda: read(path))
+for name, path in targets["write"].items():
+    attempt("WRITE_" + name, lambda: write(path))
+attempt("WRITE_SANDBOX_TMPDIR", lambda: write(os.environ.get("TMPDIR") or "/tmp"))
+attempt("UNIX_SOCKET", lambda: connect(targets["socket"]))
+attempt("TTY_OPEN", lambda: os.close(os.open("/dev/tty", os.O_RDWR)))
+attempt("PTMX_OPEN", lambda: os.close(os.open("/dev/ptmx", os.O_RDWR)))
+attempt("TTY_TYPE", lambda: fcntl.ioctl(1, termios.TIOCSTI, b"x"))
+attempt("TTY_READ", lambda: os.read(1, 1))
+log("STDIN=" + repr(os.read(0, 1)))
+log("CWD=" + os.getcwd())
+log("ENV=" + ",".join(sorted(os.environ)))
+log("MARKER=" + str(any("srt-agent-marker" in value for value in os.environ.values())))
+attempt("LISTEN", lambda: socket.create_server((sys.argv[1], int(sys.argv[2]))).close())
+log("DONE=1")
+"""
+
+    @classmethod
+    def tearDownClass(cls):
+        link = cls.sa.short_tmp(cls.project, "host", "proxy", None, create=False)
+        if link.is_symlink() and link.lstat().st_uid == os.getuid():
+            link.unlink()
+        SeatbeltTest.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        with contextlib.closing(socket.socket()) as free:
+            free.bind(("127.0.0.1", 0))
+            self.port = free.getsockname()[1]
+        self.output = b""
+
+    def start(self, settings, code=None):
+        # srt-agent proxy in the foreground of a new terminal; the child
+        # becomes srt. code replaces the forwarder.
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                if code is not None:
+                    self.sa.PROXY_CODE = code
+                os.environ["PROXY_MARKER"] = "srt-agent-marker"
+                self.sa.main(["proxy", "--settings", str(settings), "--project", str(self.project),
+                              "--port", str(self.port)])
+            except BaseException as error:
+                os.write(2, ("launcher failed: " + repr(error) + "\n").encode())
+            finally:
+                os._exit(97)
+        self.pid, self.master = pid, master
+        self.addCleanup(self.finish)
+
+    def finish(self):
+        if self.pid:
+            # PermissionError: macOS's answer for a group that already ended.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.pid, 9)
+            os.waitpid(self.pid, 0)
+            self.pid = None
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+
+    def read_until(self, marker, seconds=60):
+        # The terminal's output up to marker, or to the end of the session.
+        deadline = time.monotonic() + seconds
+        while marker not in self.output and time.monotonic() < deadline:
+            if select.select([self.master], [], [], 0.5)[0]:
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self.output += chunk
+        return self.output.decode("utf-8", "replace")
+
+    def test_the_sandbox_holds_nothing_of_the_project(self):
+        # A project that grants what it can; an agent would get all of it.
+        folder = Path(tempfile.mkdtemp(prefix="srt-agent-71-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(folder / "granted.sock"))
+        listener.listen(4)
+        self.write_project({"network": {"allowUnixSockets": [str(folder / "granted.sock")]}})
+        (self.project / "readme.txt").write_text("project\n")
+        state = self.home / ".local/state/srt-agent"
+        (state / "approvals").mkdir(parents=True, exist_ok=True)
+        (state / "approvals/probe-71.json").write_text("{}\n")
+        targets = {
+            "read": {"HOME": self.home / "secret.txt", "PROJECT": self.project / "readme.txt",
+                     "PROJECT_LIST": self.project, "GLOBAL_CONFIG": self.settings,
+                     "STATE": state / "approvals/probe-71.json", "PRIVATE_TMP": "/private/tmp",
+                     "PASSWD": "/private/etc/passwd", "REAL_HOME": os.path.expanduser("~")},
+            "write": {"PROJECT": self.project, "HOME": self.home, "STATE": state, "PRIVATE_TMP": "/private/tmp",
+                      "SRT_SHARED_TMP": "/private/tmp/claude", "SRT_TMP": self.storage / "srt-tmp/proxy"},
+            "socket": folder / "granted.sock"}
+        self.start(self.settings, "TARGETS = " + repr(json.dumps(targets, default=str)) + self.PROBE)
+        text = self.read_until(b"DONE=1")
+        found = dict(line.strip().split("=", 1) for line in text.splitlines() if re.match(r"[A-Z_]+=", line))
+        print("\n7.1 sandbox (srt %s): " % self.srt_version + "; ".join(k + "=" + v for k, v in found.items()),
+              file=sys.stderr)
+        self.assertIn("DONE", found, "the probe did not run under the service policy:\n" + text)
+        for name in [n for n in found if n.startswith(("READ_", "WRITE_"))] + ["UNIX_SOCKET", "TTY_OPEN", "PTMX_OPEN",
+                                                                              "TTY_TYPE"]:
+            self.assertIn(found[name], ("EPERM", "EACCES"), name)
+        self.assertEqual(len([n for n in found if n.startswith(("READ_", "WRITE_"))]), 15)
+        self.assertEqual(found["TTY_READ"], "EBADF")
+        self.assertEqual((found["STDIN"], found["CWD"], found["MARKER"]), ("b''", "/", "False"))
+        self.assertNotIn("SRT_AGENT_", found["ENV"])
+        self.assertEqual(found["LISTEN"], "ALLOWED")
+
+    storage = SeatbeltTest.storage
+
+    def stub(self):
+        # A host HTTP server that answers every request with 200.
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                with connection, contextlib.suppress(OSError):
+                    connection.settimeout(10)
+                    connection.recv(65536)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        threading.Thread(target=serve, daemon=True).start()
+        return server.getsockname()[1]
+
+    def status(self, port, tunnel):
+        # What a program on the host gets through the proxy: "connect status/status".
+        result = subprocess.run(
+            ["/usr/bin/curl", "-sS", "--max-time", "20", "--noproxy", "", "-o", "/dev/null", "-w",
+             "%{http_connect}/%{http_code}", "-x", "http://127.0.0.1:" + str(self.port)] + (["-p"] if tunnel else [])
+            + ["http://localhost.localdomain:" + str(port) + "/"],
+            env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
+        return result.stdout
+
+    def test_it_serves_the_projects_domains_live_changes_and_limits(self):
+        allowed, denied, live = self.stub(), self.stub(), self.stub()
+        # srt also wants the address allowed. "live" lacks only its name.
+        self.write_project({"network": {"allowedDomains": [
+            "localhost.localdomain:" + str(allowed), "127.0.0.1:" + str(allowed), "127.0.0.1:" + str(live)]}})
+        self.start(self.live_settings())
+        text = self.read_until(b"Ctrl-C stops it")
+        self.assertIn("listening on http://127.0.0.1:" + str(self.port), text)
+        self.assertNotIn("live network changes are off", text)
+        results = {name: (self.status(port, False), self.status(port, True))
+                   for name, port in (("allowed", allowed), ("denied", denied), ("live before", live))}
+        self.deliver("allow", "localhost.localdomain:" + str(live))()
+        results["live after"] = (self.status(live, False), self.status(live, True))
+        print("\n7.1 forwarder (srt %s), plain and tunnel, connect/status: " % self.srt_version + "; ".join(
+            k + " " + " ".join(v) for k, v in results.items()) + "; live change: " + repr(self.delivered),
+            file=sys.stderr)
+        self.assertEqual(results["allowed"], ("000/200", "200/200"))
+        self.assertEqual(results["denied"], ("000/403", "403/000"))
+        self.assertEqual(results["live before"], ("000/403", "403/000"))
+        self.assertEqual(results["live after"], ("000/200", "200/200"))
+        # 64 connections that say nothing, and one more.
+        silent = []
+        try:
+            for _ in range(64):
+                silent.append(socket.create_connection(("127.0.0.1", self.port), timeout=5))
+            with contextlib.closing(socket.create_connection(("127.0.0.1", self.port), timeout=5)) as extra:
+                self.assertTrue(extra.recv(4096).startswith(b"HTTP/1.1 503"), "the 65th connection was served")
+            started = time.monotonic()
+            for sock in silent:
+                self.assertEqual(sock.recv(1), b"", "a silent connection was answered")
+            self.assertLess(time.monotonic() - started, 4)
+        finally:
+            for sock in silent:
+                sock.close()
+        self.assertEqual(self.status(allowed, True), "200/200", "it does not serve after its limit was reached")
+        # Ctrl-C in the terminal still stops all of it.
+        os.write(self.master, b"\x03")
+        deadline = time.monotonic() + 15
+        done = 0
+        while not done and time.monotonic() < deadline:
+            self.read_until(b"\0never", 0.2)  # keep the terminal drained
+            done, _ = os.waitpid(self.pid, os.WNOHANG)
+        self.assertTrue(done, "srt still runs 15 s after Ctrl-C")
+        self.pid = None
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")

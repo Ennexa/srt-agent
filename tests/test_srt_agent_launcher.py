@@ -1487,6 +1487,7 @@ class ProxyApprovalTest(unittest.TestCase):
         def detach(*args, **kwargs):
             raise self.Launched("detach")
         with mock.patch.object(self.sa.os, "execve", execve), mock.patch.object(self.sa, "detach_proxy", detach), \
+                mock.patch.object(self.sa, "leave_terminal", lambda: None), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             try:
                 self.sa.main(["proxy", "--no-pty-isolation", "--port", "38123", *arguments])

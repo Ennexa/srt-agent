@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import pty
 import re
 import shutil
 import socket
@@ -355,6 +356,8 @@ class ProxyProject(unittest.TestCase):
         self.sa.short_tmp = lambda root, kind, name, target, create=True: real_short_tmp(
             root, kind, name, target, create=False)
         self.sa.require_approval = lambda *args, **kwargs: "none"
+        # It would take this test's own terminal and folder; see TerminalTest.
+        self.sa.leave_terminal = lambda: None
         cwd = os.getcwd()
         os.chdir(self.project)
         self.addCleanup(os.chdir, cwd)
@@ -385,28 +388,88 @@ class ProxyCommandTest(ProxyProject):
         self.assertEqual(self.sa.proxy_port(self.project), expected)
         self.assertEqual(command[-2:], ["127.0.0.1", str(expected)])
         self.assertEqual(self.launch("--port", "41234")[-2:], ["127.0.0.1", "41234"])
+        # Straight on the framework interpreter: no agent wrapper, no stub.
+        separator = command.index("--")
+        self.assertEqual(command[separator + 1:separator + 4], [os.path.realpath(sys.executable), "-I", "-c"])
+        self.assertNotIn(self.sa.EXEC_CODE, command)
 
-    def test_policy_is_the_projects_without_agent_additions(self):
-        shown = self.show()
-        network = shown["policy"]["network"]
-        self.assertIn("example.com", network["allowedDomains"])
-        self.assertIn("shop.example", network["allowedDomains"])
-        self.assertNotIn("claude-only.example", network["allowedDomains"])
-        self.assertTrue(network["allowLocalBinding"])
+    def grant_everything(self):
+        # Something of every kind an agent could get, from every layer.
+        (self.home / "notes").mkdir()
+        (self.home / "tools").mkdir()
+        (self.config / "groups/agent").mkdir(parents=True)
+        (self.config / "groups/agent/proxy.jsonc").write_text(json.dumps(
+            {"network": {"allowedDomains": ["agent-group.example"]}}))
+        (self.config / "config.jsonc").write_text(json.dumps({
+            "network": {"allowedDomains": ["example.com", "dropped.example"], "deniedDomains": ["bad.example"],
+                        "allowUnixSockets": ["/private/var/run/mDNSResponder"],
+                        "allowMachLookup": ["com.apple.trustd.agent"], "allowLocalPorts": [7878],
+                        "allowAllUnixSockets": True},
+            "filesystem": {"allowRead": ["/usr", "~/notes"]},
+            "allowAppleEvents": True, "enableWeakerNetworkIsolation": True, "enableWeakerNestedSandbox": True,
+            "passEnv": ["PROXY_TEST_SECRET"], "setEnv": {"FROM_SET_ENV": "1"}, "path": ["~/tools"],
+        }))
+        (self.project / ".srt-agent.jsonc").write_text(json.dumps({
+            "filesystem": {"allowRead": ["."], "allowWrite": ["."]},
+            "network": {"allowedDomains": ["shop.example"], "deniedDomains": ["worse.example"],
+                        "allowLocalPorts": [7879]},
+            "remove": {"network": {"allowedDomains": ["dropped.example"]}}}))
+
+    def test_the_policy_is_the_projects_domains_and_nothing_else(self):
+        self.grant_everything()
+        framework = next(p for p in Path(os.path.realpath(sys.executable)).parents if p.name.endswith(".framework"))
+        with mock.patch.dict(os.environ, {"PROXY_TEST_SECRET": "leaked"}):
+            shown = self.show()
+        self.assertEqual(shown["policy"], {
+            "network": {"allowedDomains": ["example.com", "shop.example"],
+                        "deniedDomains": ["bad.example", "worse.example"],
+                        "allowUnixSockets": [], "allowMachLookup": [],
+                        "allowLocalBinding": True, "allowAllUnixSockets": False},
+            "filesystem": {"denyRead": ["/"], "allowRead": [str(framework), "/dev/urandom"],
+                           "allowWrite": [], "denyWrite": ["/"]},
+            "allowPty": False, "enableWeakerNestedSandbox": False, "enableWeakerNetworkIsolation": False,
+            "allowAppleEvents": False})
         self.assertEqual(shown["agent"], "proxy")
-        self.assertEqual(shown["mcp_servers"], [])
-        self.assertFalse(shown["cross_session_messaging"]["enabled"])
         self.assertIn("<inline python>", shown["command"])
 
-    def test_storage_is_its_own_and_write_protected_for_agents(self):
+    def test_the_environment_is_srts_own(self):
+        self.grant_everything()
+        captured = {}
+
+        def execve(path, command, env):
+            captured.update(env=env, policy=json.loads(Path(command[2]).read_text()))
+            raise Launched()
+        with mock.patch.dict(os.environ, {"PROXY_TEST_SECRET": "leaked", "ANTHROPIC_API_KEY": "leaked"}), \
+                mock.patch.object(self.sa.os, "execve", execve), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(Launched):
+            self.sa.main(["proxy"])
+        self.assertEqual(sorted(captured["env"]), ["HOME", "LC_ALL", "PATH", "TMPDIR"])
+        self.assertNotIn("leaked", json.dumps(captured["env"]))
+        self.assertEqual(captured["policy"], self.show()["policy"], "--show differs from the policy srt gets")
+
+    def test_show_creates_nothing(self):
+        before = sorted(self.base.rglob("*"))
+        self.show()
+        self.assertEqual(sorted(self.base.rglob("*")), before)
+
+    def test_a_python_outside_a_framework_is_refused(self):
+        with mock.patch.object(self.sa.sys, "executable", "/bin/sh"), self.assertRaisesRegex(RuntimeError, "framework"):
+            self.show()
+
+    def test_a_service_grant_over_the_state_folder_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "overlaps"):
+            self.sa.service_policy(self.home / ".local/state")
+
+    def test_it_has_no_agent_home_and_srts_folder_is_write_protected_for_agents(self):
         self.launch()
         storage = self.sa.project_storage_path(self.project)
-        self.assertTrue((storage / "agents/proxy/home").is_dir())
+        self.assertFalse((storage / "agents").exists())
+        self.assertTrue((storage / "srt-tmp/proxy").is_dir())
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.sa.main(["run", "--show", "claude"])
         denied = json.loads(out.getvalue())["policy"]["filesystem"]["denyWrite"]
-        self.assertTrue(any(entry.endswith("agents/proxy") for entry in denied), denied)
+        self.assertIn(str(storage / "srt-tmp"), denied)
 
     def test_name_is_reserved_for_agents(self):
         for command in (["run", "proxy"], ["exec", "proxy"]):
@@ -466,13 +529,11 @@ class ProxyCommandTest(ProxyProject):
 class DetachTest(ProxyProject):
     """proxy --detach: approval in the terminal, then a detached child."""
 
-    def test_detach_cannot_be_shown_and_never_relays_a_terminal(self):
+    def test_detach_cannot_be_shown(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.sa.main(["proxy", "--detach", "--show"])
-        args = self.sa.parse_cli(["proxy", "--detach"])
-        self.assertTrue(args.no_pty_isolation)
 
-    def test_a_detached_proxy_takes_live_changes_without_a_terminal(self):
+    def test_the_proxy_takes_live_changes_without_a_terminal(self):
         def args(**extra):
             values = {"command": "proxy", "check": False, "show": False, "no_pty_isolation": True, "detach": True}
             values.update(extra)
@@ -481,9 +542,10 @@ class DetachTest(ProxyProject):
         blocker = self.sa.live_control_blocker
         with mock.patch.object(os, "isatty", lambda fd: False):
             self.assertIsNone(blocker(args(), on, {"network": {}}))
-            # In the foreground, the usual rule: a terminal and pty isolation.
-            self.assertEqual(blocker(args(detach=False), on, {}), "needs pty isolation and a terminal")
-            self.assertEqual(blocker(args(detach=False, no_pty_isolation=False), on, {}),
+            # In the foreground too: leave_terminal takes the terminal away.
+            self.assertIsNone(blocker(args(detach=False), on, {"network": {}}))
+            # For an agent, the usual rule: a terminal and pty isolation.
+            self.assertEqual(blocker(args(command="run", no_pty_isolation=False), on, {}),
                              "needs pty isolation and a terminal")
             self.assertIn("strictAllowlist", blocker(args(), on, {"network": {"strictAllowlist": True}}))
 
@@ -571,6 +633,73 @@ class DetachTest(ProxyProject):
         self.assertIn("--control-fd", captured["command"])
         relay.assert_called_once_with(None, "proxy", True)  # no notify, live control only
         self.assertEqual(calls[0], "setsid")
+
+
+class TerminalTest(unittest.TestCase):
+    """leave_terminal, on a real pseudo-terminal: what follows it (srt and
+    the proxy) can print to the terminal but neither read nor type into it."""
+
+    CHILD = r'''
+import errno, fcntl, os, sys, termios
+def attempt(name, action):
+    try:
+        action()
+        print(name + "=ALLOWED")
+    except OSError as error:
+        print(name + "=" + errno.errorcode[error.errno])
+print("CWD=" + os.getcwd())
+print("STDIN=" + repr(os.read(0, 1)))
+for fd in (1, 2):
+    attempt("TYPE%d" % fd, lambda: fcntl.ioctl(fd, termios.TIOCSTI, b"x"))
+    attempt("READ%d" % fd, lambda: os.read(fd, 1))
+print("DONE")
+'''
+
+    def run_child(self, leave):
+        sa = load_launcher()
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                if leave:
+                    sa.leave_terminal()
+                else:
+                    os.set_blocking(1, False)
+                os.execv(sys.executable, [sys.executable, "-I", "-c", self.CHILD])
+            finally:
+                os._exit(97)
+        output = b""
+        os.write(master, b"" if leave else b"y\n")
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+        os.close(master)
+        self.assertEqual(os.waitpid(pid, 0)[1], 0, output)
+        return dict(line.strip().split("=", 1) for line in output.decode().splitlines() if "=" in line)
+
+    def test_the_terminal_can_only_be_written(self):
+        found = self.run_child(leave=True)
+        self.assertEqual(found, {"CWD": "/", "STDIN": "b''", "TYPE1": "EPERM", "READ1": "EBADF",
+                                 "TYPE2": "EPERM", "READ2": "EBADF"})
+
+    def test_the_probe_sees_a_terminal_that_was_not_taken_away(self):
+        # READ only: macOS, or a sandbox around these tests, may refuse
+        # typing whatever the descriptor, so TYPE cannot be the control.
+        found = self.run_child(leave=False)
+        self.assertEqual(found.get("READ1"), "ALLOWED", found)
+
+    def test_plain_files_are_kept(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", "import importlib.machinery, importlib.util, os, sys\n"
+             "loader = importlib.machinery.SourceFileLoader('s', sys.argv[1])\n"
+             "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('s', loader))\n"
+             "loader.exec_module(m); m.leave_terminal(); print(os.getcwd(), os.read(0, 9)); os.write(2, b'log')",
+             str(SCRIPT)], input=b"typed", capture_output=True, timeout=60)
+        self.assertEqual((result.stdout, result.stderr[-3:]), (b"/ b''\n", b"log"), result.stderr)
 
 
 if __name__ == "__main__":
