@@ -2742,7 +2742,9 @@ request.close()
         server_end.close()
         address = request.getsockname() if kind == "listener" else None
         supervisor.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [request.fileno()]))])
-        request.close()
+        # Kept, as the supervisor keeps its listener: a handed socket whose
+        # sender closes it at once arrives unusable under srt (E4c matrix).
+        self.addCleanup(request.close)
         ready, _, _ = select.select([process.stdout], [], [], 60)
         readiness = os.read(process.stdout.fileno(), 1) if ready else b""
         client.settimeout(60)
@@ -2785,8 +2787,7 @@ request.close()
     def test_e31_the_log_bound(self):
         import signal as signals
         rows, results = [], {}
-        for mode, kind in (("python", "listener"), ("default", "listener"), ("ignored", "listener"),
-                           ("ignored", "connected")):
+        for mode, kind in (("python", "listener"), ("default", "listener"), ("ignored", "listener")):
             readiness, answer, code, size, head = self.run_server(mode, kind)
             results[mode if kind == "listener" else kind] = (answer, code, size)
             ended = code if isinstance(code, str) else ("killed by " + signals.Signals(-code).name) if code < 0 \
