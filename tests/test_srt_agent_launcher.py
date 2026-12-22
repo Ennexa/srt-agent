@@ -1453,6 +1453,90 @@ class HostCommandTest(unittest.TestCase):
         self.assertTrue(self.sa.approval_path(self.project).exists())
 
 
+class ProxyApprovalTest(unittest.TestCase):
+    """E22: srt-agent proxy uses the ordinary whole-project approval. With a
+    combined filesystem and network change pending, an unattended proxy
+    launch is refused; an interactive one (--detach included, before it
+    detaches) shows the full prompt, every project privilege and not only
+    the network the proxy gets, and records the approval an agent launch
+    accepts, and the other way round."""
+
+    write_project = LauncherTest.write_project
+    approve = HostCommandTest.approve  # an agent-style approval, through the prompt
+
+    def setUp(self):
+        HostCommandTest.setUp(self)
+        (self.home / "notes").mkdir()
+        self.write_project({"filesystem": {"allowRead": ["~/notes"]},
+                            "network": {"allowedDomains": ["api.example.org:443"]}})
+
+    class Launched(Exception):
+        pass
+
+    def proxy(self, *arguments, answers=("y",), interactive=True):
+        # main() for srt-agent proxy, stopped at the exec of srt (or at the
+        # detach); returns what reached the terminal.
+        self.answers = list(answers)
+        self.output.seek(0)
+        self.output.truncate()
+        self.sa.interactive_terminal = lambda: interactive
+
+        def execve(*args):
+            raise self.Launched("exec")
+
+        def detach(*args, **kwargs):
+            raise self.Launched("detach")
+        with mock.patch.object(self.sa.os, "execve", execve), mock.patch.object(self.sa, "detach_proxy", detach), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.sa.main(["proxy", "--no-pty-isolation", "--port", "38123", *arguments])
+            except self.Launched as stop:
+                return str(stop), self.output.getvalue()
+        self.fail("the proxy launch neither exec'd srt nor detached")
+
+    def agent_approved(self):
+        # True if an unattended agent launch would start without asking.
+        self.sa.interactive_terminal = lambda: False
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.sa.prepare("claude", self.project, self.settings, require_project_approval=True)
+            return True
+        except RuntimeError:
+            return False
+
+    def test_an_unattended_proxy_launch_with_pending_changes_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "approv"):
+            self.proxy(interactive=False)
+        self.assertFalse(self.sa.approval_path(self.project).exists(), "an approval was recorded")
+        self.assertFalse(self.agent_approved())
+
+    def test_an_interactive_proxy_launch_shows_every_privilege_and_records_the_approval(self):
+        stopped, shown = self.proxy()
+        self.assertEqual(stopped, "exec")
+        self.assertIn("api.example.org:443", shown)
+        self.assertIn("~/notes", shown, "the prompt left out a filesystem grant the proxy itself does not get")
+        self.assertTrue(self.agent_approved(), "an agent launch did not accept the proxy's approval")
+        # Approved now: the proxy starts unattended, without a prompt.
+        stopped, shown = self.proxy(answers=(), interactive=False)
+        self.assertEqual((stopped, shown), ("exec", ""))
+
+    def test_an_agent_approval_lets_the_proxy_start_unattended(self):
+        self.approve()
+        stopped, shown = self.proxy(answers=(), interactive=False)
+        self.assertEqual((stopped, shown), ("exec", ""))
+
+    def test_a_declined_prompt_records_nothing(self):
+        with self.assertRaises(RuntimeError):
+            self.proxy(answers=("n",))
+        self.assertFalse(self.sa.approval_path(self.project).exists())
+
+    def test_detach_prompts_in_the_terminal_before_detaching(self):
+        stopped, shown = self.proxy("--detach")
+        self.assertEqual(stopped, "detach")
+        self.assertIn("~/notes", shown)
+        self.assertTrue(self.sa.approval_path(self.project).exists(), "detached before the approval was recorded")
+
+
 class ControlChannelTest(unittest.TestCase):
     """Live network changes: config, update lines, the channel, the fds."""
 
