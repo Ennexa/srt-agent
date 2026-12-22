@@ -124,7 +124,7 @@ class ForwarderTest(unittest.TestCase):
         self.addCleanup(self.upstream.close)
         self.start()
 
-    def start(self, **limits):
+    def start(self, stderr=subprocess.PIPE, **limits):
         # The forwarder on a free port, with the given limits shortened.
         code = self.code
         for name, value in limits.items():
@@ -133,8 +133,9 @@ class ForwarderTest(unittest.TestCase):
         self.port = free_port()
         env = {"PATH": "/usr/bin:/bin", "HTTPS_PROXY": self.upstream.url()}
         self.process = subprocess.Popen([sys.executable, "-I", "-c", code, "127.0.0.1", str(self.port)],
-                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(self.process.stderr.close)
+                                        env=env, stdout=subprocess.PIPE, stderr=stderr)
+        if self.process.stderr is not None:
+            self.addCleanup(self.process.stderr.close)
         self.addCleanup(self.process.stdout.close)
         self.addCleanup(self.stop, self.process)
         ready, _, _ = select.select([self.process.stdout], [], [], 20)
@@ -254,6 +255,38 @@ class ForwarderTest(unittest.TestCase):
         with contextlib.suppress(ConnectionError):
             self.assertEqual(sock.recv(4096), b"")
         self.assertEqual(self.upstream.requests, [])
+
+    def test_the_head_limit_does_not_count_what_follows_the_head(self):
+        head = b"CONNECT allowed.test:443 HTTP/1.1\r\nX: "
+        head += b"a" * (65535 - len(head))
+        sock = self.connect()
+        sock.sendall(head + b"\r\n\r\n" + b"b" * 5000)
+        self.assertEqual(read_head(sock)[0], b"HTTP/1.1 200 Connection Established")
+
+    def test_a_log_nobody_reads_stops_nothing(self):
+        self.stop()
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b"x" * 512)
+        os.set_blocking(writer, True)
+        self.start(stderr=writer, MAX_CONNECTIONS=1)
+        os.close(writer)
+        self.assertIn(b"403", self.tunnel(b"blocked.test:443")[1])  # logged, or would be
+        deadline = time.monotonic() + 5
+        while b"200" not in (held := self.tunnel_or_refusal())[1]:
+            self.assertLess(time.monotonic(), deadline)
+        for _ in range(2):  # the first of these logs
+            self.assertTrue(read_head(self.connect())[0].startswith(b"HTTP/1.1 503"))
+        held[0].close()
+
+    def tunnel_or_refusal(self):
+        try:
+            return self.tunnel()
+        except ConnectionError:
+            return None, b""
 
     def test_connections_over_the_limit_get_503_until_one_ends(self):
         self.stop()
@@ -695,6 +728,22 @@ print("DONE")
         # typing whatever the descriptor, so TYPE cannot be the control.
         found = self.run_child(leave=False)
         self.assertEqual(found.get("READ1"), "ALLOWED", found)
+
+    def test_a_closed_stdin_does_not_cost_the_control_pipe(self):
+        # The pipe is made before leave_terminal replaces descriptor 0.
+        code = ("import importlib.machinery, importlib.util, os, stat, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('s', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('s', loader))\n"
+                "loader.exec_module(m)\nos.close(0)\n"
+                "class Stop(Exception): pass\n"
+                "def prepare(*a, **k):\n    global pipe; pipe = os.pipe(); raise Stop\n"
+                "m.prepare_project_proxy = prepare\n"
+                "args = type('A', (), {'allow_home': 0, 'venv_mode': None, 'show': 0})()\n"
+                "try: m.launch_project_proxy(args, None, None)\nexcept Stop: pass\n"
+                "m.leave_terminal()\n"
+                "print(all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in pipe))\n")
+        result = subprocess.run([sys.executable, "-I", "-c", code, str(SCRIPT)], capture_output=True, timeout=60)
+        self.assertEqual(result.stdout, b"True\n", result.stderr)
 
     def test_plain_files_are_kept(self):
         result = subprocess.run(

@@ -889,16 +889,22 @@ IDLE_SECONDS = 600
 TARGET = re.compile(r"[\x21-\x7e]+\Z")
 HOP_BY_HOP = (b"proxy-authorization", b"proxy-connection", b"connection", b"keep-alive")
 host, port = sys.argv[1], int(sys.argv[2])
+log_lock = threading.Lock()
 
 
 def log(message, fd=2):
     # Straight to the descriptor: its sandbox refuses fstat on a file or a
     # terminal, and Python then starts with sys.stdout and sys.stderr None
     # and print says nothing. A log that cannot be written (a closed
-    # terminal) must not cost a request.
+    # terminal, a full pipe nobody reads) must not cost a request, nor stop
+    # the accepting thread: such a line is dropped. A writable pipe takes
+    # 512 bytes without blocking; the lock keeps this the only writer.
+    line = ("srt-agent proxy: " + message).encode("utf-8", "replace")[:500] + b"\n"
     try:
-        os.write(fd, ("srt-agent proxy: " + message + "\n").encode("utf-8", "replace"))
-    except OSError:
+        with log_lock:
+            if select.select([], [fd], [], 0)[1]:
+                os.write(fd, line)
+    except (OSError, ValueError):
         pass
 
 
@@ -928,9 +934,11 @@ def read_head(sock, seconds):
             return None, b""
         sock.settimeout(left)
         chunk = sock.recv(4096)
-        if not chunk or len(data) + len(chunk) > HEAD_LIMIT:
-            return None, b""
         data += chunk
+        # The limit is for the head alone: a body may follow it right away.
+        end = data.find(b"\r\n\r\n")
+        if not chunk or (len(data) - 3 if end < 0 else end) > HEAD_LIMIT:
+            return None, b""
     head, _, rest = data.partition(b"\r\n\r\n")
     return head, rest
 
@@ -7001,27 +7009,30 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
             self.reader = RequestReader(self.connection)
             self.rfile = io.BufferedReader(self.reader)
             self.held = 0  # bytes of the body budget
-            with server.lock:
-                server.receiving.add(self.connection)
-                if server.draining:
-                    server.stop_reading(self.connection)
+            self.parsed = False
 
         def finish(self):
             try:
                 super().finish()
             finally:
                 self.release_body()
-                with server.lock:
-                    server.receiving.discard(self.connection)
-                    server.lock.notify_all()
+
+        def handle_one_request(self):
+            super().handle_one_request()
+            if server.draining and not self.parsed:
+                self.refuse_unread()  # it had sent nothing yet
 
         def parse_request(self):
+            self.parsed = True
             if server.draining:  # its request line may be cut short
-                self.command = self.path = self.requestline = ""
-                self.request_version = "HTTP/1.1"
-                self.refuse(503, DRAINING)
+                self.refuse_unread()
                 return False
             return super().parse_request()
+
+        def refuse_unread(self):
+            self.command = self.path = self.requestline = ""
+            self.request_version = "HTTP/1.1"
+            self.refuse(503, DRAINING)
 
         def hold_body(self, size):
             with server.lock:
@@ -7130,6 +7141,13 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
             if connection.timeout is not None:
                 connection.timeout = min(connection.timeout, left)
             try:
+                # The timeout covers neither the name lookup nor all of
+                # connecting together: look again before sending anything.
+                connection.connect()
+                if self.reader.left() <= 0:
+                    connection.close()
+                    self.refuse(504, upstream["host"] + ": connecting took too long; nothing was sent")
+                    return
                 connection.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
                 for header, value in headers:
                     connection.putheader(header, value)
@@ -7145,14 +7163,19 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
                 connection.close()
                 self.refuse(502, upstream["host"] + ": " + (str(error) or type(error).__name__))
                 return
+            problem = ""
             try:
                 self.relay(response, keys[name][1], KEY_PROXY_MARKER + name)
-            except OSError:
-                pass  # the agent went away
+                if self.command != "HEAD" and response.length:
+                    problem = "; the provider's reply ended early"
+            except http.client.HTTPException as error:
+                problem = "; the provider's reply ended early (" + type(error).__name__ + ")"
+            except OSError as error:
+                problem = "; cut off (" + type(error).__name__ + ")"  # by either side
             finally:
                 connection.close()
             key_proxy_log(self.command + " " + name + " " + upstream["host"] + path.partition("?")[0][:200] + " -> "
-                          + str(response.status) + " (" + str(round(time.monotonic() - started, 1)) + "s)")
+                          + str(response.status) + " (" + str(round(time.monotonic() - started, 1)) + "s)" + problem)
 
         def relay(self, response, key, marker):
             # Streamed as it arrives (server-sent events): with a length as
@@ -7186,6 +7209,7 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
 
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
+        request_queue_size = KEY_PROXY_CONNECTIONS  # 5 by default: a burst would be dropped
 
         def __init__(self):
             self.lock = threading.Condition()
@@ -7204,20 +7228,36 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
                     request.send(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 self.shutdown_request(request)
                 return
+            # Here and not in its thread, which may not run for a while: a
+            # drain has to know every accepted connection.
+            with self.lock:
+                self.receiving.add(request)
+                if self.draining:
+                    self.stop_reading(request)
             try:
                 super().process_request(request, address)
             except BaseException:  # no thread started
-                self.slots.release()
+                self.release(request)
                 raise
 
         def process_request_thread(self, request, address):
             try:
                 super().process_request_thread(request, address)
             finally:
-                self.slots.release()
+                self.release(request)
+
+        def release(self, request):
+            with self.lock:
+                self.receiving.discard(request)
+                self.lock.notify_all()
+            self.slots.release()
 
         def handle_error(self, request, address):
-            pass  # a client that went away; a traceback could show its request
+            # Not the traceback, which could show the request. An OSError is
+            # a client that went away.
+            kind = sys.exc_info()[0]
+            if kind is not None and not issubclass(kind, OSError):
+                key_proxy_log("internal error in a request: " + kind.__name__)
 
         def stop_reading(self, connection):
             with contextlib.suppress(OSError):
@@ -7231,12 +7271,14 @@ def make_key_proxy_server(port, keys, sessions, connect=None, host=PROXY_HOST):
                 for connection in self.receiving:
                     self.stop_reading(connection)
 
-        def finish_requests(self, seconds):
+        def finish_requests(self, seconds, forced=lambda: False):
             # After begin_drain: the refusals are sent, and admitted requests
-            # get up to seconds to finish.
+            # get up to seconds to finish, or until forced() is true.
+            deadline = time.monotonic() + seconds
             with self.lock:
                 self.lock.wait_for(lambda: not self.receiving, timeout=2)
-                self.lock.wait_for(lambda: self.admitted == 0, timeout=seconds)
+                while self.admitted and not forced() and time.monotonic() < deadline:
+                    self.lock.wait(0.2)
 
     server = Server()
     return server
@@ -7356,6 +7398,14 @@ def key_proxy_allowed_names(config, network):
                   if any(domain_entry_covers(e, entry["upstream"]["host"], entry["upstream"]["port"]) for e in allowed)
                   and not any(domain_entry_covers(e, entry["upstream"]["host"], entry["upstream"]["port"])
                               for e in denied))
+
+
+def key_proxy_forget(pid):
+    # Under key_proxy_lock: removes the record, if it is still that process's.
+    record = key_proxy_read(KEY_PROXY_RECORD)
+    if isinstance(record, dict) and record.get("pid") == pid:
+        with contextlib.suppress(FileNotFoundError):
+            (key_proxy_state() / KEY_PROXY_RECORD).unlink()
 
 
 def key_proxy_running():
@@ -7654,21 +7704,25 @@ def serve_key_proxy(settings, auto):
              + "); is the key proxy already running? (srt-agent key-proxy --stop)")
     me = {"pid": os.getpid(), "start": process_start(os.getpid()) or "unknown", "port": port, "auto": auto}
     key_proxy_write(KEY_PROXY_RECORD, me)
-    state = {"draining": False, "stopping": False}
+    state = {"stopping": False, "forced": False}
 
-    def stop(drain):
-        # From a thread of its own: shutdown() waits for serve_forever.
+    def stop(signum, _):
+        # Every stop drains (--stop and Ctrl-C as well as --reload's SIGHUP);
+        # a second SIGTERM or Ctrl-C does not wait for requests in flight.
+        if state["stopping"]:
+            state["forced"] = state["forced"] or signum != signal.SIGHUP
+            return
+        state["stopping"] = True
+
         def run():
-            state["draining"] = drain
-            state["stopping"] = True
+            # In a thread of its own: shutdown() waits for serve_forever.
             server.begin_drain()
             server.shutdown()
             server.server_close()
         threading.Thread(target=run, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, lambda *_: stop(False))
-    signal.signal(signal.SIGINT, lambda *_: stop(False))
-    signal.signal(signal.SIGHUP, lambda *_: stop(True))  # --reload: finish what is in flight
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
 
     def watch():
         time.sleep(KEY_PROXY_GRACE_SECONDS)
@@ -7685,6 +7739,7 @@ def serve_key_proxy(settings, auto):
                     server.begin_drain()
                     server.shutdown()
                     server.server_close()
+                    key_proxy_forget(me["pid"])
                     key_proxy_log("no session uses the key proxy any more; stopping")
                     return
             time.sleep(KEY_PROXY_WATCH_SECONDS)
@@ -7699,14 +7754,13 @@ def serve_key_proxy(settings, auto):
         server.serve_forever()
     finally:
         server.server_close()
-        if state["draining"]:
-            key_proxy_log("reloading: finishing requests in flight")
-        server.finish_requests(KEY_PROXY_DRAIN_SECONDS if state["draining"] else 0)
+        # No longer the key proxy, though it may still finish requests: the
+        # next one can start.
         with key_proxy_lock():
-            record = key_proxy_read(KEY_PROXY_RECORD)
-            if isinstance(record, dict) and record.get("pid") == me["pid"]:
-                with contextlib.suppress(FileNotFoundError):
-                    (key_proxy_state() / KEY_PROXY_RECORD).unlink()
+            key_proxy_forget(me["pid"])
+        if server.admitted:
+            key_proxy_log("finishing requests in flight")
+        server.finish_requests(KEY_PROXY_DRAIN_SECONDS, lambda: state["forced"])
         key_proxy_log("key proxy stopped")
 
 
@@ -7729,7 +7783,11 @@ def stop_key_proxy():
         print("srt-agent: the key proxy is not running", file=sys.stderr)
         return
     key_proxy_signal(record, signal.SIGTERM, "stop")
-    print("srt-agent: stopped the key proxy (pid " + str(record["pid"]) + ")", file=sys.stderr)
+    with key_proxy_lock():
+        key_proxy_forget(record["pid"])
+    print("srt-agent: stopped the key proxy (pid " + str(record["pid"]) + "); it finishes requests already sent to a "
+          "provider first" if process_start(record["pid"]) is not None else
+          "srt-agent: stopped the key proxy (pid " + str(record["pid"]) + ")", file=sys.stderr)
 
 
 def start_key_proxy(settings, reload=False):
@@ -8972,6 +9030,19 @@ def prepare_project_proxy(project, settings, allow_home=False, requested_venv_mo
     return srt, python, policy, env, profile
 
 
+def open_standard_descriptors():
+    # Started with stdin, stdout or stderr closed: put /dev/null there, so
+    # that no pipe or file opened later gets a number leave_terminal replaces.
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            opened = os.open(os.devnull, os.O_RDWR)  # the lowest free number: fd
+            if opened != fd:
+                fail("cannot open descriptor " + str(fd))
+            os.set_inheritable(fd, True)
+
+
 def leave_terminal():
     # srt-agent proxy, right before it becomes srt. The proxy gets no
     # terminal it could type into: stdin is /dev/null, and a terminal on
@@ -9046,6 +9117,7 @@ def hand_over_control(control, command):
 
 
 def launch_project_proxy(args, project, settings):
+    open_standard_descriptors()
     srt, python, policy, env, profile = prepare_project_proxy(
         project, settings, allow_home=args.allow_home, requested_venv_mode=args.venv_mode, dry_run=args.show)
     port = args.port or proxy_port(project)

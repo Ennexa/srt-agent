@@ -219,12 +219,21 @@ class FakeUpstream:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 received.append((self.path, dict(self.headers.items()), body))
-                if self.path.endswith("/stream"):
+                if self.path.endswith(("/cut", "/short")):
+                    # A reply that ends early: inside a chunk, or its length.
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header(*(("Transfer-Encoding", "chunked") if self.path.endswith("/cut")
+                                       else ("Content-Length", "10")))
+                    self.end_headers()
+                    self.wfile.write(b"10\r\nabc" if self.path.endswith("/cut") else b"abc")
+                    return
+                if self.path.endswith(("/stream", "/slow", "/long")):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    for i in range(3):
+                    for i in range({"stream": 3, "slow": 10, "long": 40}[self.path.rpartition("/")[2]]):
                         data = b"data: part%d\n\n" % i
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                         self.wfile.flush()
@@ -254,7 +263,7 @@ class ServerTest(unittest.TestCase):
         self.addCleanup(self.upstream.close)
         self.keys = keys_for(CONFIG, {"openai": "sk-real-openai", "google": "g-real"})
         self.keys["openai"][0]["port"] = self.upstream.port
-        connect = lambda upstream: http.client.HTTPConnection("127.0.0.1", upstream["port"], timeout=5)
+        self.connect = lambda upstream: http.client.HTTPConnection("127.0.0.1", upstream["port"], timeout=5)
         log = io.StringIO()
         patch = mock.patch.object(sa, "key_proxy_log", lambda message: log.write(message + "\n"))
         patch.start()
@@ -262,7 +271,8 @@ class ServerTest(unittest.TestCase):
         self.log = log
         self.sessions = {hashlib.sha256(b"session-token").hexdigest(): {"openai": self.keys["openai"][0]["url"]}}
         self.lookup = lambda: self.sessions
-        self.server = sa.make_key_proxy_server(0, self.keys, lambda: self.lookup(), connect=connect)
+        self.server = sa.make_key_proxy_server(0, self.keys, lambda: self.lookup(),
+                                                connect=lambda upstream: self.connect(upstream))
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -438,7 +448,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 200)
 
     def test_a_drain_refuses_what_is_not_admitted_and_finishes_the_rest(self):
-        admitted = self.raw(self.head(b"Content-Length: 2").replace(b"/chat/completions", b"/stream") + b"{}")
+        admitted = self.raw(self.head(b"Content-Length: 2").replace(b"/chat/completions", b"/slow") + b"{}")
         self.until(lambda: self.upstream.received)
         waiting = {"silent": self.raw(b""), "request line": self.raw(b"POST /cha"),
                    "headers": self.raw(self.head()[:-20]), "body": self.raw(self.head(b"Content-Length: 9") + b"{}"),
@@ -448,7 +458,7 @@ class ServerTest(unittest.TestCase):
         started = time.monotonic()
         self.server.begin_drain()
         self.assertEqual({name: self.status(sock) for name, sock in waiting.items()},
-                         {"silent": 0, "request line": 503, "headers": 503, "body": 503, "chunks": 503})
+                         {"silent": 503, "request line": 503, "headers": 503, "body": 503, "chunks": 503})
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(self.server.admitted, 1)
         # Accepted after the drain began (the listener is about to close).
@@ -459,21 +469,84 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(self.upstream.received), 1)
 
     def test_admission_and_drain_are_one_decision(self):
-        # The body is complete and authorized; the drain begins before the
-        # admission. Nothing goes upstream.
-        held = threading.Event()
+        # The lock is held from the second authorization on, so the request
+        # is at its admission when the drain begins. Whatever it decided
+        # without the lock (not draining yet) must not count.
+        authorizing, held = threading.Event(), threading.Event()
         calls = []
 
-        def sessions_then_drain():
+        def lookup():
             calls.append(1)
             if len(calls) == 2:
-                self.server.begin_drain()
-                held.set()
-            return dict(self.sessions)
-        self.lookup = sessions_then_drain
-        self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 503)
-        self.assertTrue(held.is_set())
+                authorizing.set()
+                held.wait(5)
+            return self.sessions
+        self.lookup = lookup
+        sock = self.raw(self.head(b"Content-Length: 2") + b"{}")
+        self.assertTrue(authorizing.wait(5))
+        with self.server.lock:
+            held.set()
+            time.sleep(0.3)
+            self.assertEqual(self.upstream.received, [], "admitted without the lock")
+            self.server.begin_drain()
+        self.assertEqual(self.status(sock), 503)
         self.assertEqual(self.upstream.received, [])
+
+    def test_a_drain_waits_for_a_connection_whose_thread_has_not_started(self):
+        entered, go = threading.Event(), threading.Event()
+        real = self.server.finish_request
+
+        def finish_request(request, address):
+            entered.set()
+            go.wait(5)
+            real(request, address)
+        self.server.finish_request = finish_request
+        sock = self.raw(b"")
+        self.assertTrue(entered.wait(5))
+        self.server.begin_drain()
+        drained = threading.Thread(target=self.server.finish_requests, args=(5,), daemon=True)
+        drained.start()
+        drained.join(0.3)
+        self.assertTrue(drained.is_alive(), "the drain ended without this connection")
+        go.set()
+        self.assertEqual(self.status(sock), 503)
+        drained.join(5)
+        self.assertFalse(drained.is_alive())
+
+    def test_nothing_is_sent_once_connecting_took_too_long(self):
+        # As a slow name lookup would: no socket timeout covers it.
+        real = self.connect
+
+        def connect(upstream):
+            connection = real(upstream)
+            opened = connection.connect
+
+            def slow():
+                time.sleep(1.2)
+                opened()
+            connection.connect = slow
+            return connection
+        self.connect = connect
+        with mock.patch.object(sa, "KEY_PROXY_ADMISSION_SECONDS", 1):
+            self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 504)
+        time.sleep(0.1)
+        self.assertEqual(self.upstream.received, [])
+
+    def test_a_reply_that_ends_early_is_logged(self):
+        for path in (b"/cut", b"/short"):
+            self.log.truncate(self.log.seek(0))
+            self.status(self.raw(self.head(b"Content-Length: 2").replace(b"/chat/completions", path) + b"{}"))
+            self.until(lambda: "-> 200" in self.log.getvalue())
+            self.assertIn("ended early", self.log.getvalue(), path)
+
+    def test_an_internal_error_is_logged_without_the_request(self):
+        def broken():
+            raise KeyError("session-token")
+        self.lookup = broken
+        self.assertEqual(self.status(self.raw(self.head(b"Content-Length: 2") + b"{}")), 0)
+        self.until(lambda: "internal error" in self.log.getvalue())
+        self.assertIn("KeyError", self.log.getvalue())
+        self.assertNotIn("session-token", self.log.getvalue())
 
     def rewrite_any_port(self, target, headers, keys, port, sessions, real=sa.key_proxy_rewrite):
         return real(target, headers, keys, self.port, sessions)
@@ -497,6 +570,12 @@ if upstream.exists():
     make = module.make_key_proxy_server
     module.make_key_proxy_server = lambda port, keys, sessions: make(port, keys, sessions, connect=lambda u:
         http.client.HTTPConnection("127.0.0.1", int(upstream.read_text()), timeout=5))
+write = module.key_proxy_write
+def noted(name, data):  # which processes ever published themselves
+    if name == module.KEY_PROXY_RECORD:
+        (Path(home) / ("published-" + str(os.getpid()))).touch()
+    write(name, data)
+module.key_proxy_write = noted
 module.KEY_PROXY_GRACE_SECONDS = 0.3
 module.KEY_PROXY_WATCH_SECONDS = 0.2
 try:
@@ -653,6 +732,49 @@ class CommandTest(Scratch):
         self.assertTrue(answer.startswith(b"HTTP/1.1 200 ") and answer.endswith(b"0\r\n\r\n"), answer)
         self.assertEqual([path for path, _, _ in upstream.received], ["/v1/stream"])
         self.wait_for(lambda: self.sa.process_start(old) is None)
+
+    def streaming(self):
+        # A running key proxy with a request whose reply takes 16 seconds.
+        upstream = FakeUpstream()
+        self.addCleanup(upstream.close)
+        (self.home / "upstream-port").write_text(str(upstream.port))
+        os.environ["TEST_OPENAI_KEY"] = "sk"
+        self.command("--detach")
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, [{
+            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()) or "unknown",
+            "token": hashlib.sha256(b"token").hexdigest(),
+            "names": {"openai": CONFIG["keys"]["openai"]["upstream"]}}])
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(sock.close)
+        sock.sendall(b"POST /long HTTP/1.1\r\nHost: 127.0.0.1:" + str(self.port).encode()
+                     + b"\r\nX-SRT-Agent-Key-Proxy: token\r\nAuthorization: Bearer srt-agent-key-proxy:openai"
+                     + b"\r\nContent-Length: 2\r\n\r\n{}")
+        self.assertTrue(sock.recv(4096).startswith(b"HTTP/1.1 200 "))
+        return self.record()["pid"], sock
+
+    def test_stop_finishes_admitted_requests_and_a_new_one_can_start(self):
+        old, sock = self.streaming()
+        self.addCleanup(self.kill, old)
+        self.assertIn("stopped", self.command("--stop"))
+        self.assertFalse(self.listening())
+        os.environ["TEST_OPENAI_KEY"] = "sk"
+        self.command("--detach")
+        self.assertNotEqual(self.record()["pid"], old)
+        time.sleep(0.5)
+        sock.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                self.assertNotEqual(sock.recv(65536), b"", "the reply was cut off")
+                time.sleep(0.01)
+        # A second signal ends it at once.
+        self.assertIsNotNone(self.sa.process_start(old))
+        os.kill(old, 15)
+        self.wait_for(lambda: self.sa.process_start(old) is None, seconds=3)
+        self.assertTrue(self.listening())
+
+    def kill(self, pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
 
     def test_in_the_terminal_it_restarts_without_the_keys_in_its_environment(self):
         os.environ["TEST_OPENAI_KEY"] = "sk-secret"
@@ -814,10 +936,13 @@ class ContractTest(Scratch):
 
     SLOW = "import time; time.sleep(2)\n"
     BROKEN = "raise SystemExit('broken on purpose')\n"
-    KEYS = {"TEST_OPENAI_KEY": "sk", "TEST_GOOGLE_KEY": "g"}  # both, for known()
+    KEYS = {"TEST_OPENAI_KEY": "sk"}
 
     def setUp(self):
         super().setUp()
+        self.upstream = FakeUpstream()
+        self.addCleanup(self.upstream.close)
+        (self.home / "upstream-port").write_text(str(self.upstream.port))
         self.prelude = ""  # run first by every server started from now on
         real = self.sa.key_proxy_command
 
@@ -841,15 +966,14 @@ class ContractTest(Scratch):
                 os.kill(pid, 9)
 
     def known(self, token):
-        # Whether the serving instance knows this session: a key name it may
-        # not use is refused with 403, an unknown token with 401. Nothing
-        # goes upstream. None: nothing answers.
+        # Whether the serving instance forwards this session's request to the
+        # provider it may use (a stand-in answers). None: nothing listens.
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             connection.request("POST", "/models", body=b"{}", headers={
                 "Host": "127.0.0.1:" + str(self.port), "X-SRT-Agent-Key-Proxy": token,
-                "x-goog-api-key": "srt-agent-key-proxy:google"})
-            return {403: True, 401: False}[connection.getresponse().status]
+                "Authorization": "Bearer srt-agent-key-proxy:openai"})
+            return connection.getresponse().status == 200
         except OSError:
             return None
         finally:
@@ -935,12 +1059,15 @@ class ContractTest(Scratch):
                 return True
             except BlockingIOError:
                 return False
-        found = False
-        while not found and not self.listening():
-            found = free()
+        # The server sleeps for 2 s first: all that while nobody may hold it.
+        time.sleep(0.5)
+        samples = []
+        while len(samples) < 20:
+            samples.append(free())
             time.sleep(0.05)
+        self.assertFalse(self.listening(), "the start was not slow enough for this test")
         self.assertTrue(result().get("known"))
-        self.assertTrue(found, "held for the whole start")
+        self.assertTrue(all(samples), samples)
 
     # 3, 4. A returned token works at once, however long the start took.
     def test_a_token_works_as_soon_as_it_is_returned(self):
@@ -957,6 +1084,7 @@ class ContractTest(Scratch):
         self.prelude = self.BROKEN
         result = self.launch()[1]()
         self.assertNotIn("token", result)
+        self.assertRegex(result.get("error", ""), r"^RuntimeError\(.*key proxy")  # refused, not crashed
 
     # 5. A failed initialization leaves no serving record.
     def test_a_failed_start_leaves_nothing_serving(self):
@@ -1012,11 +1140,17 @@ class ContractTest(Scratch):
         self.prelude = self.SLOW
         first = self.fork(lambda: {"said": self.reload()})[1]
         self.wait_for(lambda: len(self.servers()[0]) == 2)
+        error = None
         try:
-            with self.assertRaises((RuntimeError, SystemExit)):
-                self.reload()
-        finally:
-            self.assertIn("said", first())
+            self.reload()
+        except (RuntimeError, SystemExit) as refused:
+            error = refused
+        during = not self.listening()
+        self.assertIn("said", first())
+        self.assertIsInstance(error, RuntimeError)
+        self.assertTrue(during, "it waited for the first reload to finish")
+        self.assertEqual(len(self.servers()[0]), 2, "it started another replacement")
+        self.assertOneServer()
 
     # 7. An instance whose server is gone is not advertised as usable.
     def test_a_killed_server_is_replaced_by_the_next_launch(self):
@@ -1031,14 +1165,22 @@ class ContractTest(Scratch):
 
     @unittest.expectedFailure  # today a live pid and any listener are enough
     def test_a_live_pid_and_another_listener_are_not_an_instance(self):
+        # A record as the current code writes it, whose server is gone; its
+        # pid is that of a live process, and something else has the port.
+        self.assertTrue(self.launch()[1]().get("known"))
+        record = self.record()
+        for pid in self.servers()[1]:
+            os.kill(pid, 9)
+        self.wait_for(lambda: not self.servers()[1] and not self.listening())
+        alive = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(alive.wait)
+        self.addCleanup(alive.kill)
+        self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {
+            **record, "pid": alive.pid, "start": self.sa.process_start(alive.pid)})
         other = socket.create_server(("127.0.0.1", self.port))
         self.addCleanup(other.close)
-        self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {
-            "pid": os.getpid(), "start": self.sa.process_start(os.getpid()), "port": self.port, "auto": True})
-        # stop_any would otherwise kill the recorded process: this one.
-        self.addCleanup((self.sa.key_proxy_state() / self.sa.KEY_PROXY_RECORD).unlink)
         config = self.sa.key_proxy_required(str(self.config))
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "not the key proxy"):
             self.sa.ensure_key_proxy(str(self.config), config, self.KEYS, ["openai"])
 
     # 8. A starter that dies after spawning, and a second one.
@@ -1046,6 +1188,7 @@ class ContractTest(Scratch):
         self.prelude = self.SLOW
         dying, _ = self.launch()
         self.wait_for(lambda: self.servers()[0])
+        abandoned = self.servers()[0][0]
         self.end(dying)
         self.assertFalse(self.listening(), "the first server was not slow enough for this test")
         self.prelude = ""
@@ -1054,6 +1197,9 @@ class ContractTest(Scratch):
         time.sleep(2.5)  # the first server has woken up by now
         self.assertOneServer()
         self.assertTrue(self.known(result["token"]))
+        self.assertNotEqual(self.record()["pid"], abandoned)
+        self.assertEqual([path.name for path in self.home.glob("published-*")],
+                         ["published-" + str(self.record()["pid"])], "the abandoned server published itself")
 
 
 class LaunchScratch(unittest.TestCase):
