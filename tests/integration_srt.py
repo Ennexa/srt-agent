@@ -2308,6 +2308,102 @@ for name, where in found.items():
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class ProcessInfoRuleTest(unittest.TestCase):
+    """E9 follow-up: which Seatbelt rule, added to srt's own profile, stops a
+    sandbox reading other processes' arguments and environment (sysctl
+    KERN_PROCARGS2). srt's library generates the profile for the probe
+    agent's real policy; the observer runs under sandbox-exec with it, and
+    with one rule appended per variant (the last matching rule wins).
+    Recorded; asserts only that the unchanged profile reproduces E9."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    tearDownClass = classmethod(SeatbeltTest.tearDownClass.__func__)
+    write_project = SeatbeltTest.write_project
+    captured_launch = SeatbeltTest.captured_launch
+
+    VARIANTS = [
+        ("srt profile unchanged", ""),
+        ("deny sysctl kern.procargs2", '(deny sysctl-read (sysctl-name "kern.procargs2"))'),
+        ("deny sysctl prefix kern.procargs", '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'),
+        ("deny every sysctl-read", "(deny sysctl-read)"),
+        ("deny process-info* for others", "(deny process-info* (target others))"),
+        ("deny process-info*", "(deny process-info*)"),
+    ]
+
+    WRAP = r'''
+import { SandboxManager } from "DIST/index.js";
+import { loadConfig } from "DIST/utils/config-loader.js";
+const loaded = loadConfig(process.argv[2]);
+if (loaded.kind !== "ok") { console.error("settings: " + loaded.kind); process.exit(2); }
+await SandboxManager.initialize(loaded.config);
+process.stdout.write(await SandboxManager.wrapWithSandbox("/usr/bin/true"));
+process.exit(0);
+'''
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({})
+
+    def srt_profile(self):
+        # srt's own Seatbelt profile for the probe agent's policy file.
+        policy = self.captured_launch("true")["argv"][2]  # srt --settings <policy> -- ...
+        dist = Path(os.path.realpath(self.srt)).parent  # .../sandbox-runtime/dist/cli.js
+        script = self.project / "e9_wrap.mjs"
+        script.write_text(self.WRAP.replace("DIST", str(dist)))
+        node = shutil.which("node", path=str(Path(self.srt).parent) + ":/opt/homebrew/bin:/usr/local/bin")
+        self.assertIsNotNone(node, "node not found next to srt")
+        result = subprocess.run([node, str(script), policy], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        words = shlex.split(result.stdout)
+        self.assertIn("-p", words, "no sandbox-exec profile in the wrapped command:\n" + result.stdout[:400])
+        return words[words.index("-p") + 1]
+
+    def test_e9_which_rule_stops_reading_other_processes(self):
+        profile = self.srt_profile()
+        # Two holders: one in the observer's process group (both children
+        # of this process), one in a session of its own, as another launch
+        # would be.
+        holders, marks = {}, {}
+        for name, own_session in (("group", False), ("session", True)):
+            marks[name] = "srt-agent-e9-holder-" + name + "-" + os.urandom(8).hex()
+            holders[name] = subprocess.Popen(["/usr/bin/python3", "-I", "-c", "import time; time.sleep(120)"],
+                                             env={"DEVELOPER_DIR": os.environ.get("DEVELOPER_DIR")
+                                                  or "/Library/Developer/CommandLineTools", "E9_HOLDER": marks[name]},
+                                             start_new_session=own_session)
+            self.addCleanup(holders[name].wait)
+            self.addCleanup(holders[name].kill)
+        observer = self.project / "e9_observer.py"
+        observer.write_text(ServiceSecretTest.OBSERVER)
+        listed = self.project / "e9_markers"
+        listed.write_text("".join(name + "=" + mark + "\n" for name, mark in marks.items()))
+        env = self.captured_launch("true")["env"]
+        time.sleep(1)  # let the holder exec
+        rows = {}
+        for label, rule in self.VARIANTS:
+            result = subprocess.run(["/usr/bin/sandbox-exec", "-p", profile + "\n" + rule + "\n", "/usr/bin/python3",
+                                     "-I", str(observer), str(listed)], env=env, cwd=str(self.project),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            pids = re.search(r"^PIDS=(-?\d+)", result.stdout, re.M)
+            counts = re.search(r"PROCARGS readable (\d+) refused (\d+)", result.stdout)
+            seen = {name: re.search(r"^SEEN_" + name + r"=(\S+)$", result.stdout, re.M) for name in holders}
+            if not counts:
+                tail = (result.stderr.strip().splitlines() or ["no output"])[-1][:100]
+                rows[label] = "did not run (exit %d): %s" % (result.returncode, tail)
+            else:
+                rows[label] = "pids listed %s; readable %s, refused %s; holder in group %s, in own session %s" % (
+                    pids.group(1), counts.group(1), counts.group(2), *(
+                        "READ" if seen[name] and str(holders[name].pid) in seen[name].group(1).split(",")
+                        else "not read" for name in ("group", "session")))
+        rules = [line.strip() for line in profile.splitlines() if "process-info" in line or "process*" in line]
+        print("\nE9 rules (srt %s, profile %d bytes):\nprofile lines naming process-info: %s\n"
+              % (self.srt_version, len(profile), rules or "none")
+              + "\n".join("%-34s %s" % item for item in rows.items()), file=sys.stderr)
+        self.assertIn("in own session READ", rows["srt profile unchanged"],
+                      "the unchanged profile does not reproduce E9")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class AgentServerListTest(unittest.TestCase):
     """Cheap checks of the mcpServers adapters with the real agents, by what
     their own list commands do; skipped per agent that is not installed.
