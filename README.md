@@ -573,6 +573,31 @@ The `compat` flags matter: pi turns some features on only for the providers' own
 - **Where it runs:** on the host, not in srt: it must be able to reach the providers and is refused inside a sandbox. It is one process for your account, not per project.
 - **Limits:** a session can spend your quota on any endpoint of the providers it may use, not only inference. Its token is in its own environment, so any program running as you could read it there and use the key proxy until that session ends: one outside the sandbox (`ps -E`), and also one inside another sandbox, since srt does not stop a sandbox reading other processes' environments. The same holds for the credentials of srt's own proxy. None can read the keys. Use keys with spending limits all the same.
 
+### Workers for an orchestrator (`srt-agent worker`)
+
+One agent session, the orchestrator, can hand tasks to other agents, the workers, and read their answers. You start every worker yourself; no agent can start another. Name them in the project file:
+
+```jsonc
+"agentTasks": {"orchestrators": ["claude", "codex"], "workers": ["codex", "pi"]}
+```
+
+```bash
+srt-agent worker codex --name reviewer     # in one terminal; --name is optional
+srt-agent run claude                       # in another: "ask reviewer to check this diff"
+```
+
+Orchestrators can be Claude, Codex or Pi, workers Codex or Pi. The orchestrator gets three tools (`list_workers`, `ask_worker`, `wait_task`) through an MCP server named `srt-agent-tasks`; it may ask you to allow them.
+
+- **Clean or continued:** each task starts a new session of the worker's agent. An answer comes with a conversation ID; a follow-up that names it resumes that session, also after the worker was restarted.
+- **One task at a time:** a busy worker refuses. For parallel work, start more workers. A task ends after 15 minutes.
+- **Read-only:** a worker cannot change the project, whatever your settings grant. It can write only its agent's home and temp folder, the project cache if used, and its own results. The orchestrator makes the changes.
+- **Watching:** the worker's terminal shows each task, what the agent is doing, how it ended, and the command that opens its session afterwards (`srt-agent run codex -- resume <id>`). Codex leaves such sessions out of its `/resume` list; `srt-agent run codex -- resume --include-non-interactive` lists them. Wait until a task has ended before opening its session. Ctrl-C stops the worker and its task. A task is never run again by itself: not after a crash, and not by the next worker of that name.
+- **Agent options** after `--` apply to every task, e.g. `srt-agent worker codex -- -m <model>`. The project's `mcpServers` are not passed to workers.
+- **What you approve:** each pair is a HIGH line, because the orchestrator can use everything the worker's agent has without asking you: its sign-in, its past sessions in this project and its network access. The worker's answers can in turn influence the orchestrator. A read-only worker can still change its agent's home, which later sessions of that agent use. The named agents trust each other: one orchestrator could forge another's request. Other agents and projects cannot reach the tasks, except launches with `--allow-home`.
+- **Not with** `--allow-home`, `allowAllUnixSockets` or a shared `agentHome`.
+
+Tasks and answers stay in the project's storage, in `tasks/`. Nothing removes them yet; you can delete that folder while no worker or orchestrator runs.
+
 ## Switches
 
 srt's on/off settings may be set in any layer; later layers win (project last). Turning one on is asked about at approval. A project file lives in the repository the agent can write, so it may turn on only `allowLocalBinding`. The other switches let code act outside the sandbox: a project file may turn them off, but only the global config, a group or the imported srt file may turn them on.
@@ -727,6 +752,7 @@ srt-agent project allow-host | deny-host [--session ID[,ID...]] HOST:PORT... # t
 srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # saved
 srt-agent project allow-group-hosts [--session ID[,ID...]] GROUP...        # a group's domain lists, temporary
 srt-agent project sessions
+srt-agent worker [--name NAME] AGENT [-- OPTIONS]    # a read-only agent that answers an orchestrator's tasks
 srt-agent proxy [--port PORT] [--detach] [--show]    # the project's network policy as an HTTP proxy
 srt-agent key-proxy [--detach | --stop | --reload]   # holds inference API keys outside every sandbox
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--no-path] [--force]
@@ -883,6 +909,7 @@ What it does not:
 - The macOS Keychain is not isolated by `HOME`.
 - `--allow-local-binding` and `allowedDomains: ["localhost"]` let an agent reach every service listening on your Mac, including root-owned ones. `allowLocalPorts` narrows that to the ports you name, but not what the service behind a port can do.
 - `srt-agent key-proxy` keeps keys out of the sandbox, not their use: a session can spend your quota with the providers its policy allows, and a program running as you can read a session's token from its environment. Live `deny-host` does not reach it.
+- Agents named together in `agentTasks` are one trust domain: an orchestrator can use a worker's agent, and a worker's answers reach the orchestrator, without asking you.
 - `srt-agent proxy` limits only the programs that choose to use it. A program outside the sandbox that an agent controls (a browser through DevTools) can be steered around it.
 - Any Unix socket you grant is a door to a process outside the sandbox (Docker's socket means root). The approval prompt warns about the common ones.
 - An agent can run `sudo`; it still needs your password. Never approve a password or Touch ID prompt you did not start yourself.

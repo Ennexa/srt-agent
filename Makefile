@@ -32,6 +32,7 @@ test:
 	/usr/bin/python3 -I tests/test_srt_agent_servers.py
 	/usr/bin/python3 -I tests/test_srt_agent_proxy.py
 	/usr/bin/python3 -I tests/test_srt_agent_key_proxy.py
+	/usr/bin/python3 -I tests/test_srt_agent_workers.py
 
 integration:
 	/usr/bin/python3 -I tests/integration_srt.py

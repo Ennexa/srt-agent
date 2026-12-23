@@ -1761,8 +1761,8 @@ print(json.dumps(out))
         on = {"networkApproval": {"live": True}}
         blocker = self.sa.live_control_blocker
         self.assertEqual(blocker(args(), {"networkApproval": {}}, {}), "off")
-        self.assertEqual(blocker(args(command="exec"), on, {}), "not for exec, --check or --show")
-        self.assertEqual(blocker(args(check=True), on, {}), "not for exec, --check or --show")
+        self.assertEqual(blocker(args(command="exec"), on, {}), "not for exec, worker, --check or --show")
+        self.assertEqual(blocker(args(check=True), on, {}), "not for exec, worker, --check or --show")
         self.assertEqual(blocker(args(no_pty_isolation=True), on, {}), "needs pty isolation and a terminal")
         with mock.patch.object(os, "isatty", lambda fd: True):
             self.assertIsNone(blocker(args(), on, {"network": {}}))

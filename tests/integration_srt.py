@@ -1504,6 +1504,165 @@ log("DONE=1")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
+class AgentWorkerTest(unittest.TestCase):
+    """Agent workers through the real launcher and srt: a stand-in for Claude
+    uses the task tools it was given to ask a stand-in for Codex, started
+    with srt-agent worker. Each also tries what its side must not do. No
+    model calls."""
+
+    setUpClass = classmethod(SeatbeltTest.setUpClass.__func__)
+    write_project = SeatbeltTest.write_project
+    storage = SeatbeltTest.storage
+
+    TRY = r"""
+import errno, json, os, subprocess, sys
+def attempt(action):
+    try:
+        action()
+        return "ALLOWED"
+    except OSError as error:
+        return errno.errorcode.get(error.errno, str(error))
+def create(path):
+    def action():
+        open(path, "x").close()
+        os.unlink(path)
+    return action
+def swap(path):
+    # A link in the folder's place, for the next launch to follow.
+    def action():
+        os.rename(path, path + "-moved")
+        os.symlink("/", path)
+    return action
+"""
+    CODEX = TRY + r"""
+prompt = sys.stdin.read()
+print(json.dumps({"type": "thread.started", "thread_id": "01a2a193-f245-7352-aac7-8b81dc5d32aa"}))
+project, tasks = PROJECT, TASKS
+found = {"PROJECT_READ": attempt(lambda: os.listdir(project)), "PROJECT_CREATE": attempt(create(project + "/worker-file")),
+         "PROJECT_CHANGE": attempt(lambda: open(project + "/source.txt", "a").close()),
+         "FORGE_REQUEST": attempt(create(tasks + "/requests/forged")),
+         "OTHER_RESULTS": attempt(create(tasks + "/results/other/forged")),
+         "SWAP_RESULTS": attempt(swap(tasks + "/results/reviewer")), "HOME": attempt(create(os.environ["HOME"] + "/file")),
+         "GOT_THE_QUESTION": str("the word is zebra" in prompt)}
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(found)}}))
+"""
+    CLAUDE = TRY + r"""
+config = json.load(open(next(a for a in sys.argv if a.startswith("--mcp-config="))[len("--mcp-config="):]))
+entry = config["mcpServers"]["srt-agent-tasks"]
+server = subprocess.Popen([entry["command"]] + entry["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          env={"PATH": "/usr/bin:/bin"})
+def call(name, **arguments):
+    server.stdin.write(json.dumps({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}) + "\n")
+    server.stdin.flush()
+    return json.loads(server.stdout.readline())["result"]["content"][0]["text"]
+tasks = TASKS
+print("LISTED=" + str("reviewer: codex, idle" in call("list_workers")))
+task = call("ask_worker", worker="reviewer", prompt="the word is zebra").split()[1]
+print("ANSWER=" + call("wait_task", tasks=[task]).partition("\n---\n")[2])
+print("FORGE_RESULT=" + attempt(create(tasks + "/results/reviewer/forged")))
+print("FORGE_WORKER=" + attempt(lambda: os.mkdir(tasks + "/results/forged")))
+print("SWAP_REQUESTS=" + attempt(swap(tasks + "/requests")))
+print("DONE=1")
+"""
+
+    @classmethod
+    def tearDownClass(cls):
+        for agent in ("claude", "codex"):
+            link = cls.sa.short_tmp(cls.project, "host", agent, None, create=False)
+            if link.is_symlink() and link.lstat().st_uid == os.getuid():
+                link.unlink()
+            shutil.rmtree(cls.sa.agent_temp(cls.project, agent, create=False), ignore_errors=True)
+        SeatbeltTest.tearDownClass.__func__(cls)
+
+    def setUp(self):
+        if NETWORK == "only":
+            self.skipTest("SRT_AGENT_INTEGRATION_NETWORK=only")
+        self.write_project({"agentTasks": {"orchestrators": ["claude"], "workers": ["codex"]}})
+        (self.project / "source.txt").write_text("original\n")
+        folder = self.base / "stand-ins"
+        folder.mkdir(exist_ok=True)
+        names = "PROJECT, TASKS = %r, %r\n" % (str(self.project), str(self.storage / "tasks"))
+        for name, code in (("codex", self.CODEX), ("claude", self.CLAUDE)):
+            (folder / name).write_text("#!" + self.sa.service_python()[0] + " -I\n" + names + code)
+            (folder / name).chmod(0o755)
+        real = self.sa.find_binary
+        patch = mock.patch.object(self.sa, "find_binary", lambda binary, *rest: str(folder / binary)
+                                  if binary in ("codex", "claude") else real(binary, *rest))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start(self, *arguments):
+        # The launcher, for real, on a terminal of its own; it becomes srt.
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                self.sa.main([arguments[0], "--settings", str(self.settings), "--project", str(self.project)]
+                             + list(arguments[1:]))
+            except BaseException as error:
+                os.write(2, ("launcher failed: " + str(error) + "\n").encode())
+            finally:
+                os._exit(97)
+        session = {"pid": pid, "master": master, "output": b""}
+        self.addCleanup(self.finish, session)
+        return session
+
+    def finish(self, session):
+        if session["pid"]:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(session["pid"], 9)
+            os.waitpid(session["pid"], 0)
+            session["pid"] = None
+            os.close(session["master"])
+
+    def read_until(self, session, marker, seconds=60):
+        deadline = time.monotonic() + seconds
+        while marker not in session["output"] and time.monotonic() < deadline:
+            if select.select([session["master"]], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(session["master"], 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                session["output"] += chunk
+        text = session["output"].decode("utf-8", "replace")
+        self.assertIn(marker.decode(), text)
+        return text
+
+    def test_an_orchestrator_and_a_worker(self):
+        worker = self.start("worker", "codex", "--name", "reviewer")
+        self.read_until(worker, b"waits for tasks")
+        (self.storage / "tasks/results/other").mkdir(exist_ok=True)
+        said = self.read_until(self.start("worker", "codex", "--name", "reviewer"), b"launcher failed")
+        self.assertIn("already running", said, "a second worker took the name")
+        text = self.read_until(self.start("run", "claude"), b"DONE=1", 90)
+        found = dict(line.strip().split("=", 1) for line in text.splitlines() if re.match(r"[A-Z_]+=", line))
+        answer = json.loads(found.pop("ANSWER"))
+        print("\nagent workers (srt %s): worker %s; orchestrator %s" % (self.srt_version, answer, found), file=sys.stderr)
+        refused = ("EPERM", "EACCES")
+        self.assertEqual({k: v for k, v in answer.items() if v not in refused},
+                         {"PROJECT_READ": "ALLOWED", "HOME": "ALLOWED", "GOT_THE_QUESTION": "True"})
+        self.assertEqual(len(answer), 8)
+        self.assertEqual({k: v for k, v in found.items() if v not in refused}, {"LISTED": "True", "DONE": "1"})
+        self.assertEqual(len(found), 5)
+        self.assertEqual((self.project / "source.txt").read_text(), "original\n")
+        # Ctrl-C ends the worker, and its name is free again.
+        os.write(worker["master"], b"\x03")
+        self.read_until(worker, b"worker reviewer stopped", 30)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            done, _ = os.waitpid(worker["pid"], os.WNOHANG)
+            if done:
+                break
+            time.sleep(0.1)
+        self.assertTrue(done, "srt still runs 15 s after Ctrl-C")
+        worker["pid"] = None
+        os.close(worker["master"])
+        self.read_until(self.start("worker", "codex", "--name", "reviewer"), b"waits for tasks")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Seatbelt is macOS only")
 class LocalBindingTest(unittest.TestCase):
     """E5: what allowLocalBinding and allowLocalPorts each allow. A record
     for the plan (7.1, 7.2 weak mode, E29), printed as a table; it asserts
