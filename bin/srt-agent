@@ -1141,7 +1141,9 @@ def short(text, limit=200):
 TASK_SERVER_CODE = r'''
 
 # The orchestrator's task tools: an MCP server on stdin and stdout.
-WAIT_SECONDS = 45  # below every agent's limit for one tool call
+# How long one wait_task call may take: below the agent's own limit for a tool
+# call. Claude allowed 290 s (W3); pi's default is 60 s; others untested.
+WAIT_SECONDS = {"claude": 240}.get(sys.argv[3], 45)
 FINAL = ("done", "failed", "cancelled", "timed-out", "refused")
 INSTRUCTIONS = (
     "Workers are other coding agents the user started for this project; you cannot start one. Give one a task when an "

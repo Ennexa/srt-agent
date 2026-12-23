@@ -275,7 +275,7 @@ class TaskTest(Scratch):
         self.requests.mkdir(parents=True)
         self.number = 0
         self.server = self.start([self.sa.TASK_COMMON + self.sa.TASK_SERVER_CODE.replace(
-            "WAIT_SECONDS = 45", "WAIT_SECONDS = 20"), str(self.requests), str(self.results), "claude"],
+            '{"claude": 240}.get(sys.argv[3], 45)', "20"), str(self.requests), str(self.results), "claude"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.lock = threading.Lock()
 
@@ -337,6 +337,13 @@ class TaskTest(Scratch):
         head, _, rest = text.partition("\n")
         match = re.match(r"task (\w+), worker [\w-]+, ([\w-]+)(?:, conversation (\w+))?", head)
         return match.group(2), match.group(3), rest.partition("\n---\n")[2] or rest, match.group(1)
+
+    def test_each_agent_waits_within_its_own_limit(self):
+        for agent, seconds in (("claude", 240), ("codex", 45), ("pi", 45)):
+            result = subprocess.run([sys.executable, "-I", "-c", self.sa.TASK_COMMON + self.sa.TASK_SERVER_CODE,
+                                     str(self.requests), str(self.results), agent], capture_output=True, text=True,
+                                    input='{"id": 1, "method": "tools/list"}\n', timeout=20)
+            self.assertIn("Waits up to " + str(seconds) + " seconds", result.stdout)
 
     def test_the_server_introduces_itself(self):
         self.assertIn("self-contained", self.rpc("initialize", protocolVersion="2025-06-18")["instructions"])
