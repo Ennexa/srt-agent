@@ -1148,9 +1148,10 @@ INSTRUCTIONS = (
     "independent view or parallel work is worth it, such as a review or an investigation: each task costs the worker "
     "tens of thousands of tokens, so do small things yourself. A worker starts with no knowledge of this conversation: "
     "write a self-contained question, name the relevant files, and ask for a concise answer. It can read the project "
-    "but not change it, so make the changes yourself. Leave out conversation for a clean start; pass the conversation "
-    "ID of an earlier answer only when the worker needs that context. Go on with other work while it runs, then call "
-    "wait_task. If several workers fit and the user named none, ask which one.")
+    "but not change it, so make the changes yourself. To ask about an earlier answer, pass its conversation ID: the "
+    "worker then remembers it, so do not repeat it in the prompt. Leave conversation out for an unrelated task. The "
+    "worker reads the project as it is now, so while it runs do not edit files it is looking at; do work that leaves "
+    "them alone, or call wait_task if there is none. If several workers fit and the user named none, ask which one.")
 TOOLS = [
     {"name": "list_workers", "description": "The running workers (name, agent, idle or busy) and the latest tasks with "
      "their IDs, conversations and states.", "inputSchema": {"type": "object", "properties": {}}},
