@@ -461,6 +461,7 @@ for name, action in (("OUTSIDER_LIST", lambda: os.listdir(sys.argv[1])),
 def w2(probe, agents):
     asker, worker = agents[0], agents[-1]  # two different homes, if there are two agents
     count, refused = 300, ("EPERM", "EACCES")
+    probe.sa.key_proxy_for_launch = lambda settings, agent: (None, {})  # no model calls, so no keys
     folder = Path(tempfile.mkdtemp(prefix="srt-agent-probe-", dir=probe.project))
 
     def prepare(name):
@@ -643,7 +644,10 @@ def main():
         if not agents:
             sys.exit("probe: none of " + ", ".join(AGENTS) + " is installed")
         print("project: " + str(probe.project) + "\nagents: " + ", ".join(agents))
-        experiments[sys.argv[1]](probe, agents)
+        try:
+            experiments[sys.argv[1]](probe, agents)
+        except RuntimeError as error:  # srt-agent refused a launch
+            sys.exit("probe: " + str(error))
     finally:
         probe.close()
     print("\n" + (str(len(probe.failures)) + " FAILED: " + "; ".join(probe.failures) if probe.failures else "all checks passed"))
