@@ -967,11 +967,27 @@ class AutoStartTest(Scratch):
         # Its next look restores it: the sessions were never dropped.
         self.wait_for(lambda: self.send(headers)[0] not in (401, 403, 503))
 
+    def test_a_launch_right_after_sleep_waits_for_a_usable_token(self):
+        self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        instance, real = self.record()["instance"], self.sa.key_proxy_running
+
+        def running():
+            # Found serving, but its last look was before the sleep.
+            self.sa.key_proxy_write(self.sa.KEY_PROXY_FRESH + instance, {
+                "instance": instance, "began": self.sa.key_proxy_clock() - 3600})
+            return real()
+        with mock.patch.object(self.sa, "key_proxy_running", running):
+            self.ensure(self.session(), {})
+        self.assertNotIn(self.send({"Authorization": "Bearer srt-agent-key-proxy:openai",
+                                    "X-SRT-Agent-Key-Proxy": self.token})[0], (401, 403, 503))
+
     def test_a_failed_look_drops_no_session_and_refreshes_nothing(self):
         session = self.session()
         self.ensure(session, {"TEST_OPENAI_KEY": "sk"})
         instance = self.record()["instance"]
         with self.sa.key_proxy_lock():
+            # One whose session is gone: only a good look may drop it.
+            self.sa.key_proxy_write(self.sa.KEY_PROXY_LEASES, self.leases() + [{**self.leases()[0], "pid": 2 ** 30}])
             leases, fresh = self.leases(), self.sa.key_proxy_read(self.sa.KEY_PROXY_FRESH + instance)
             with mock.patch.object(self.sa, "process_table", lambda: None):
                 self.assertIsNone(self.sa.key_proxy_observe(instance))
@@ -980,6 +996,7 @@ class AutoStartTest(Scratch):
                 self.assertIsNone(self.sa.key_proxy_observe(instance))
             self.assertEqual(self.leases(), leases)
             self.assertEqual(self.sa.key_proxy_read(self.sa.KEY_PROXY_FRESH + instance), fresh)
+            self.assertEqual(len(self.sa.key_proxy_observe(instance)), 1)
 
     def test_a_launch_whose_start_time_is_unknown_is_refused(self):
         with mock.patch.object(self.sa, "process_start", lambda pid: "unknown"), \
@@ -1000,8 +1017,9 @@ class AutoStartTest(Scratch):
         old.stdout.readline()
         self.sa.key_proxy_write(self.sa.KEY_PROXY_RECORD, {
             "pid": old.pid, "start": self.sa.process_start(old.pid), "port": self.port, "auto": True})
-        with self.assertRaisesRegex(RuntimeError, "older srt-agent"):
-            self.ensure(self.session(), {"TEST_OPENAI_KEY": "sk"})
+        for keys in ({"TEST_OPENAI_KEY": "sk"}, {}):  # a launch usually has none
+            with self.assertRaisesRegex(RuntimeError, "older srt-agent.*--reload"):
+                self.ensure(self.session(), keys)
         os.environ["TEST_OPENAI_KEY"] = "sk"
         self.ensure_lease()
         self.assertIn("reloaded", self.command("--reload"))

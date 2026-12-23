@@ -2472,7 +2472,8 @@ log("DONE=1")
 
         def ask():
             while not stop.is_set():
-                seen.append((time.monotonic(), self.request()))
+                asked = time.monotonic()
+                seen.append((asked, self.request(), time.monotonic()))
                 time.sleep(0.02)
         asking = threading.Thread(target=ask, daemon=True)
         asking.start()
@@ -2482,14 +2483,17 @@ log("DONE=1")
         time.sleep(1)
         stop.set()
         asking.join(30)
-        failed = [(when, status) for when, status in seen if status != 200]
+        failed = [status for _, status, _ in seen if status != 200]
+        # Without service: at most from the last answer before the first
+        # failure to the first answer after the last one.
+        bad = [i for i, (_, status, _) in enumerate(seen) if status != 200]
+        gap = seen[bad[-1] + 1][2] - seen[bad[0] - 1][2] if bad else 0
         lines.append("requests: %d answered 200, others %s; without service for %.1f s" % (
-            len(seen) - len(failed), sorted({str(status) for _, status in failed}),
-            failed[-1][0] - failed[0][0] if failed else 0))
+            len(seen) - len(failed), sorted(map(str, set(failed))), gap))
         keys = [b"sk-second" in request for request in self.stubs["good"].requests]
         self.assertEqual(keys, sorted(keys), "the old instance served after the new one")
         self.assertTrue(keys and not keys[0] and keys[-1])
-        self.assertTrue(all(status == 200 for when, status in seen if when > reloaded), "refused after the reload")
+        self.assertTrue(all(status == 200 for when, status, _ in seen if when > reloaded), "refused after the reload")
 
         # The replacement is paused once the old listener has closed.
         self.prelude = "import time; time.sleep(20)\n"

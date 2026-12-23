@@ -7386,9 +7386,9 @@ def key_proxy_observe(instance):
     live = [lease for lease in (leases if isinstance(leases, list) else [])
             if isinstance(lease, dict) and isinstance(lease.get("start"), str)
             and processes.get(lease.get("pid")) == lease["start"]]
-    key_proxy_write(KEY_PROXY_LEASES, live)
     if key_proxy_clock() - began > KEY_PROXY_CYCLE_SECONDS:
         return None
+    key_proxy_write(KEY_PROXY_LEASES, live)
     key_proxy_write(KEY_PROXY_FRESH + instance, {"instance": instance, "began": began})
     return live
 
@@ -7483,13 +7483,17 @@ def key_proxy_mark(instance, state):
         key_proxy_write(KEY_PROXY_RECORD, {**record, "state": state})
 
 
+def refuse_older_key_proxy(record):
+    if key_proxy_older(record):
+        fail("the running key proxy (pid " + str(record["pid"]) + ") was started by an older srt-agent; replace it "
+             "with srt-agent key-proxy --reload (with its keys, through keychain-env), or stop it with --stop")
+
+
 def key_proxy_claim(port, auto):
     # Under key_proxy_lock: makes this process the starter of a new instance
     # and returns its ID, or None if another live process is starting one.
     record = key_proxy_read(KEY_PROXY_RECORD)
-    if key_proxy_older(record):
-        fail("the running key proxy (pid " + str(record["pid"]) + ") was started by an older srt-agent; replace it "
-             "with srt-agent key-proxy --reload, or stop it with --stop")
+    refuse_older_key_proxy(record)
     running = key_proxy_running()
     if running is not None:
         fail("the key proxy already runs on port " + str(running["port"]) + " (pid " + str(running["pid"])
@@ -7738,8 +7742,9 @@ def ensure_key_proxy(settings, config, key_env, names, project):
                     fail("the key proxy runs on port " + str(record["port"]) + " (pid " + str(record["pid"])
                          + ") but keyProxy.port is " + str(port) + "; stop it first: srt-agent key-proxy --stop")
                 add_lease()
-                return token
+                break
             current = key_proxy_read(KEY_PROXY_RECORD)
+            refuse_older_key_proxy(current)
             starting = isinstance(current, dict) and current.get("state") == "starting" \
                 and same_process(current.get("pid"), current.get("start"))
             if starting:
@@ -7759,7 +7764,18 @@ def ensure_key_proxy(settings, config, key_env, names, project):
                   + " (stops with the last session using it)", file=sys.stderr)
             return token
         key_proxy_wait(instance)
-    fail("the key proxy another launch was starting did not start (log: " + str(key_proxy_log_path()) + ")")
+    else:
+        fail("the key proxy another launch was starting did not start (log: " + str(key_proxy_log_path()) + ")")
+    # Right after sleep it authorizes nobody until its next look at the
+    # sessions, a few seconds later: the token must work once returned.
+    fresh = key_proxy_state() / (KEY_PROXY_FRESH + record["instance"])
+    deadline = time.monotonic() + KEY_PROXY_START_SECONDS
+    while not key_proxy_fresh(fresh, record["instance"]):
+        if time.monotonic() > deadline:
+            fail("the key proxy (pid " + str(record["pid"]) + ") cannot tell which sessions are running; see its log: "
+                 + str(key_proxy_log_path()))
+        time.sleep(0.1)
+    return token
 
 
 def run_key_proxy_here(settings):
