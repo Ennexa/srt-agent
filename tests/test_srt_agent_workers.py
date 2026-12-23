@@ -349,6 +349,32 @@ class TaskTest(Scratch):
         self.assertIn("self-contained", self.rpc("initialize", protocolVersion="2025-06-18")["instructions"])
         self.assertEqual([t["name"] for t in self.rpc("tools/list")["tools"]], ["list_workers", "ask_worker", "wait_task"])
 
+    def listed(self, *arguments):
+        said = io.StringIO()
+        with mock.patch.dict(os.environ), contextlib.redirect_stdout(said):
+            os.environ.pop("SANDBOX_RUNTIME", None)
+            self.sa.main(list(arguments or ["worker"]))
+        return said.getvalue()
+
+    def test_without_an_agent_the_running_workers_are_listed(self):
+        self.assertIn("No workers are running in " + str(self.project), self.listed())
+        process = self.worker()
+        self.worker("second", agent="pi")
+        self.assertEqual(self.listed(), "reviewer: codex, idle\nsecond: pi, idle\n")
+        self.assertEqual(self.listed("workers"), self.listed())
+        self.ask("sleep 30")
+        self.wait_for(lambda: "reviewer: codex, busy" in self.listed())
+        process.send_signal(signal.SIGINT)
+        self.wait_for(lambda: self.listed() == "second: pi, idle\n")
+
+    def test_listing_takes_no_worker_options_and_not_in_a_sandbox(self):
+        for arguments in (["--name", "reviewer"], ["--no-pty-isolation"], ["--", "-m", "x"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
+                self.sa.main(["worker"] + arguments)
+            self.assertIn("name the agent", said.getvalue())
+        with mock.patch.dict(os.environ, {"SANDBOX_RUNTIME": "1"}), self.assertRaisesRegex(RuntimeError, "outside"):
+            self.sa.main(["worker"])
+
     def test_new_tasks_start_clean_and_follow_ups_remember(self):
         for agent in ("codex", "pi"):
             with self.subTest(agent=agent):

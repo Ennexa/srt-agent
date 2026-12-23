@@ -1137,6 +1137,27 @@ def short(text, limit=200):
     text = "".join(c if c.isprintable() else " " for c in str(text)[:limit * 4])
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def worker_record(results, name):
+    # The worker's own record, with "running" added, or None.
+    if not isinstance(name, str) or not NAME.match(name):
+        return None
+    record = read_record(os.path.join(results, name, "worker.json"))
+    if record is None:
+        return None
+    seen = record.get("seen")
+    fresh = isinstance(seen, (int, float)) and time.time() - seen < LOST_SECONDS
+    return {**record, "name": name, "running": bool(fresh and record.get("state") in ("idle", "busy"))}
+
+
+def running_workers(results):
+    found = [worker_record(results, name) for name in names_in(results)]
+    return [record for record in found if record and record["running"]]
+
+
+def worker_line(record):
+    return "%s: %s, %s" % (record["name"], short(record.get("agent"), 24), record["state"])
 '''
 TASK_SERVER_CODE = r'''
 
@@ -1179,19 +1200,10 @@ class Askers:
         self.requests, self.results, self.agent = requests, results, agent
 
     def worker(self, name):
-        # The worker's own record, with "running" added, or None.
-        if not isinstance(name, str) or not NAME.match(name):
-            return None
-        record = read_record(os.path.join(self.results, name, "worker.json"))
-        if record is None:
-            return None
-        seen = record.get("seen")
-        fresh = isinstance(seen, (int, float)) and time.time() - seen < LOST_SECONDS
-        return {**record, "name": name, "running": bool(fresh and record.get("state") in ("idle", "busy"))}
+        return worker_record(self.results, name)
 
     def workers(self):
-        found = [self.worker(name) for name in names_in(self.results)]
-        return [record for record in found if record and record["running"]]
+        return running_workers(self.results)
 
     def submit(self, name, prompt, conversation):
         record = self.worker(name)
@@ -1292,7 +1304,7 @@ def wait_task(store, tasks):
 
 def call_tool(store, name, arguments):
     if name == "list_workers":
-        workers = ["%s: %s, %s" % (w["name"], short(w.get("agent"), 24), w["state"]) for w in store.workers()]
+        workers = [worker_line(record) for record in store.workers()]
         tasks = [describe(status) for status in store.tasks()]
         return ("Workers:\n" + ("\n".join(workers) or "none running; the user can start one with: srt-agent worker <agent>")
                 + "\n\nLatest tasks:\n" + ("\n".join(tasks) or "none"))
@@ -9528,6 +9540,20 @@ def agent_task_role(role, agent, tasks, home_mode, allow_home, switches):
     return None
 
 
+def list_workers(project):
+    # srt-agent worker without an agent: what an orchestrator's list_workers
+    # shows, read with the same checks.
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        fail("Workers can be listed only outside a running sandbox; an orchestrator session has the list_workers tool")
+    common = {}
+    exec(TASK_COMMON, common)
+    workers = common["running_workers"](str(project_storage_path(project) / "tasks/results"))
+    for record in workers:
+        print(common["worker_line"](record))
+    if not workers:
+        print("No workers are running in " + str(project) + "; start one with: srt-agent worker <agent>")
+
+
 def claim_worker(project, agent, wanted):
     # (name, lock): the worker's name, taken until its srt ends. srt inherits
     # the lock and holds it by staying open; no sandbox can reach it.
@@ -10373,14 +10399,16 @@ def parse_cli(argv):
                          help="Attach the command directly to this terminal instead of a fresh pseudo-terminal")
     execute.add_argument("agent", metavar="AGENT", help="Agent whose sandbox, HOME and environment to use")
     execute.epilog = "The command must follow --; without one, $SHELL starts. Example: srt-agent exec claude -- pytest -q"
-    worker = commands.add_parser("worker", parents=[common], allow_abbrev=False,
+    worker = commands.add_parser("worker", aliases=["workers"], parents=[common], allow_abbrev=False,
                                  help="Run a read-only agent that answers tasks from this project's orchestrator "
-                                      "sessions (project setting agentTasks)")
+                                      "sessions (project setting agentTasks); without an agent, list the running ones")
     worker.add_argument("--name", default=None, metavar="NAME",
                         help="What orchestrators call it (default: the agent's name, then <agent>-2, ...)")
     worker.add_argument("--no-pty-isolation", action="store_true",
                         help="Attach the worker directly to this terminal instead of a fresh pseudo-terminal")
-    worker.add_argument("agent", metavar="AGENT", help="Agent that does the tasks: " + ", ".join(TASK_WORKERS))
+    worker.add_argument("agent", metavar="AGENT", nargs="?", default=None,
+                        help="Agent that does the tasks: " + ", ".join(TASK_WORKERS)
+                             + ". Without it, list this project's running workers")
     worker.epilog = ("Ctrl-C stops it and the task it is working on. Agent options may follow --, for every task. "
                      "Example: srt-agent worker codex --name reviewer")
     proxy = commands.add_parser("proxy", parents=[common], allow_abbrev=False,
@@ -10412,7 +10440,12 @@ def parse_cli(argv):
     for name, default in (("allow_home", False), ("project", None), ("settings", None), ("venv_mode", None)):
         if not hasattr(args, name):
             setattr(args, name, default)
-    if args.command in ("exec", "worker"):
+    if args.command == "workers":
+        args.command = "worker"
+    if args.command == "worker" and args.agent is None:
+        if args.name is not None or args.no_pty_isolation or forwarded:
+            parser.error("name the agent to start a worker, e.g. srt-agent worker codex --name reviewer")
+    elif args.command in ("exec", "worker"):
         args.agent = AGENT_ALIASES.get(args.agent, args.agent)
         if not AGENT_NAME.match(args.agent) or args.agent in RESERVED_AGENT_NAMES:
             parser.error("invalid agent name: " + args.agent)
@@ -10549,6 +10582,9 @@ def main(argv=None):
             print("Project settings are approved:", project)
             if venv is not None:
                 print("Virtualenv is approved:", venv["path"])
+        return
+    if args.command == "worker" and args.agent is None:
+        list_workers(project_root(args.project, allow_home=args.allow_home))
         return
     if sys.platform != "darwin":
         fail("This policy is for macOS; adapt system read paths before using it elsewhere")

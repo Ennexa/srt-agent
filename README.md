@@ -584,6 +584,7 @@ One agent session, the orchestrator, can hand tasks to other agents, the workers
 ```bash
 srt-agent worker codex --name reviewer     # in one terminal; --name is optional
 srt-agent run claude                       # in another: "ask reviewer to check this diff"
+srt-agent worker                           # list this project's running workers, idle or busy
 ```
 
 Orchestrators can be Claude, Codex or Pi, workers Codex or Pi. The orchestrator gets three tools (`list_workers`, `ask_worker`, `wait_task`) through an MCP server named `srt-agent-tasks`; it may ask you to allow them.
@@ -753,6 +754,7 @@ srt-agent project allow-host | deny-host -w|--write HOST:PORT...           # sav
 srt-agent project allow-group-hosts [--session ID[,ID...]] GROUP...        # a group's domain lists, temporary
 srt-agent project sessions
 srt-agent worker [--name NAME] AGENT [-- OPTIONS]    # a read-only agent that answers an orchestrator's tasks
+srt-agent worker                                     # list this project's running workers (also: srt-agent workers)
 srt-agent proxy [--port PORT] [--detach] [--show]    # the project's network policy as an HTTP proxy
 srt-agent key-proxy [--detach | --stop | --reload]   # holds inference API keys outside every sandbox
 srt-agent group create [NAME] --tool PROGRAM [--tool ...] [--no-path] [--force]
