@@ -61,6 +61,11 @@ if order.startswith("sleep"):
     child = subprocess.Popen(["/bin/sh", "-c", "while :; do echo >> " + os.environ["FAKE_STORE"] + "/beats; sleep 0.1; done"])
     time.sleep(float(order.split()[1]))
     child.kill()
+if order == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(os.environ["FAKE_STORE"] + "/stubborn", "w") as handle:
+        handle.write(str(os.getpid()) + "\n")
+    time.sleep(60)
 if order == "crash":
     print("something broke", file=sys.stderr)
     sys.exit(3)
@@ -75,7 +80,9 @@ if agent == "codex":
     emit(type="turn.completed", usage={})
 else:
     emit(type="tool_execution_start", toolName="read", args={"path": "a.py"})
-    emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": answer}], "stopReason": "stop"})
+    emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": "let me look"}], "stopReason": "toolUse"})
+    emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": answer}] if order != "empty" else [],
+                                      "stopReason": "length" if order == "cut off" else "stop"})
 ''' % os.path.realpath(sys.executable)
 
 
@@ -238,6 +245,14 @@ class SandboxTest(Scratch):
         _, policy, said = self.launch("run", "claude")
         self.assertIn("gets no task tools", said)
         self.assertNotIn("/tasks/", json.dumps(policy))
+
+    def test_apple_events_exclude_workers_only(self):
+        self.write_config({"allowAppleEvents": True})
+        with self.assertRaisesRegex(RuntimeError, "allowAppleEvents"):
+            self.launch("worker", "codex")
+        _, policy, said = self.launch("run", "claude")
+        self.assertNotIn("gets no task tools", said)
+        self.assertIn(str(self.tasks / "requests"), policy["filesystem"]["allowWrite"])
 
     def test_a_link_in_place_of_a_folder_is_refused(self):
         self.launch("worker", "codex", "--name", "reviewer")
@@ -458,6 +473,53 @@ class TaskTest(Scratch):
         self.assertEqual(self.answer(self.ask("hello"))[0], "done")
         self.assertEqual(len(list(self.store.glob("codex-*"))), 2)
         self.assertIn("task " + old + ", worker reviewer, lost", self.tool("list_workers")[0])
+
+    def stubborn(self, replace):
+        # A worker whose agent ignores SIGTERM: (worker, task, the agent's pid).
+        process = self.worker(replace=replace)
+        task, started = self.ask("stubborn"), self.store / "stubborn"
+        self.wait_for(lambda: started.exists() and started.read_text().endswith("\n"))
+        return process, task, int(started.read_text())
+
+    def assert_ended(self, pid):
+        def ended():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        try:
+            self.wait_for(ended, 5)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+    def test_a_second_ctrl_c_does_not_leave_the_agent_running(self):
+        process, task, agent = self.stubborn([("STOP_SECONDS = 10", "STOP_SECONDS = 2")])
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        process.wait(15)
+        self.assert_ended(agent)
+        self.assertEqual(self.answer(task)[0], "cancelled")
+
+    def test_ctrl_c_while_a_timed_out_agent_stops_still_ends_it(self):
+        process, task, agent = self.stubborn([("TASK_SECONDS = 15 * 60", "TASK_SECONDS = 2")])
+        time.sleep(3)  # now in stop(), which waits 10 s
+        process.send_signal(signal.SIGINT)
+        process.wait(8)
+        self.assert_ended(agent)
+        self.assertEqual(self.answer(task)[0], "cancelled")
+
+    def test_pi_answers_only_with_a_complete_final_message(self):
+        self.worker(agent="pi")
+        for order, state, words in (("empty", "failed", "no answer"), ("cut off", "failed", "output limit"),
+                                    ("fine", "done", "you said: fine")):
+            result = self.answer(self.ask(order))
+            self.assertEqual(result[0], state, result)
+            self.assertIn(words, result[2])
+            self.assertNotIn("let me look", result[2])
+            self.wait_for(lambda: "reviewer: pi, idle" in self.tool("list_workers")[0])
 
     def test_a_killed_worker_is_seen_as_lost(self):
         process = self.worker()

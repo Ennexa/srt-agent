@@ -591,11 +591,11 @@ Orchestrators can be Claude, Codex or Pi, workers Codex or Pi. The orchestrator 
 
 - **Clean or continued:** each task starts a new session of the worker's agent. An answer comes with a conversation ID; a follow-up that names it resumes that session, also after the worker was restarted.
 - **One task at a time:** a busy worker refuses. For parallel work, start more workers. A task ends after 15 minutes.
-- **Read-only:** a worker cannot change the project, whatever your settings grant. It can write only its agent's home and temp folder, the project cache if used, and its own results. The orchestrator makes the changes.
+- **Read-only:** a worker cannot write to the project, whatever write access your settings grant. It can write only its agent's home and temp folder, the project cache if used, and its own results. The orchestrator makes the changes. It does keep the Unix sockets, Mach services and localhost ports you allow: a service behind one, such as Docker, could change files for it.
 - **Watching:** the worker's terminal shows each task, what the agent is doing, how it ended, and the command that opens its session afterwards (`srt-agent run codex -- resume <id>`). Codex leaves such sessions out of its `/resume` list; `srt-agent run codex -- resume --include-non-interactive` lists them. Wait until a task has ended before opening its session. Ctrl-C stops the worker and its task. A task is never run again by itself: not after a crash, and not by the next worker of that name.
 - **Agent options** after `--` apply to every task, e.g. `srt-agent worker codex -- -m <model>`. The project's `mcpServers` are not passed to workers.
 - **What you approve:** each pair is a HIGH line, because the orchestrator can use everything the worker's agent has without asking you: its sign-in, its past sessions in this project and its network access. The worker's answers can in turn influence the orchestrator. A read-only worker can still change its agent's home, which later sessions of that agent use. The named agents trust each other: one orchestrator could forge another's request. Other agents and projects cannot reach the tasks, except launches with `--allow-home`.
-- **Not with** `--allow-home`, `allowAllUnixSockets` or a shared `agentHome`.
+- **Not with** `--allow-home`, `allowAllUnixSockets` or a shared `agentHome`; workers also not with `allowAppleEvents`.
 
 Tasks and answers stay in the project's storage, in `tasks/`. Nothing removes them yet; you can delete that folder while no worker or orchestrator runs.
 

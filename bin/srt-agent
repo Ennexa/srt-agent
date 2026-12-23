@@ -1410,10 +1410,13 @@ def pi_event(event):
     if kind == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
         if message.get("stopReason") in ("error", "aborted"):
             return {"error": message.get("errorMessage") or message["stopReason"]}
+        if message.get("stopReason") == "length":
+            return {"error": "its answer was cut off at the model's output limit"}
         content = message.get("content")
         text = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict)
                        and part.get("type") == "text") if isinstance(content, list) else ""
-        return {"answer": text, "error": None} if text else {}
+        # Without text too: what it said before a tool call is not the answer.
+        return {"answer": text, "error": None} if text else {"answer": None}
     return {}
 
 
@@ -1483,16 +1486,23 @@ def say(text):
 
 
 def stop(process):
-    # Asks the agent to stop, then ends it and what is left of its group.
+    # Asks the agent to stop, then ends it and what is left of its group. A
+    # Ctrl-C meanwhile (after a timeout, say) cuts the wait short, never the
+    # SIGKILL: the agent would run on unseen.
+    interrupted = None
     for signum, seconds in ((signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, 5)):
         try:
-            os.killpg(process.pid, signum)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
+            try:
+                os.killpg(process.pid, signum)
+            except (ProcessLookupError, PermissionError):
+                pass
             process.wait(seconds)
         except subprocess.TimeoutExpired:
             pass
+        except Stopped as error:
+            interrupted = error
+    if interrupted:
+        raise interrupted
 
 
 def run_agent(config, task, session):
@@ -1570,10 +1580,15 @@ def do_task(config, store, task):
 
 
 def work(config):
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
     def stopped(*_):
+        # Once: a second Ctrl-C must not interrupt the cleanup.
+        for signum in signals:
+            signal.signal(signum, signal.SIG_IGN)
         raise Stopped()
     # SIGINT too: a shell's background job would otherwise ignore Ctrl-C.
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for signum in signals:
         signal.signal(signum, stopped)
     store = Workers(config)
     ending = threading.Event()
@@ -9528,6 +9543,8 @@ def agent_task_role(role, agent, tasks, home_mode, allow_home, switches):
         problem = "--allow-home exposes every agent's storage"
     elif switches.get("allowAllUnixSockets"):
         problem = "allowAllUnixSockets lets it act outside its sandbox"
+    elif role == "worker" and switches.get("allowAppleEvents"):
+        problem = "allowAppleEvents lets it script other apps, so it would not be read-only"
     if named and problem is None:
         return role
     if role == "worker":
