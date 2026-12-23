@@ -201,8 +201,9 @@ def tail(result):
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 
 # In the worker's sandbox: starts the agent once per task, as the real runner
-# would. stdin: [{"argv", "prompt", "cancel": heartbeat file or null}]; stdout:
-# one JSON line per task.
+# would. stdin: [{"argv", "prompt", "cancel": heartbeat file or null}]; the
+# file it is given: one JSON line per task. Not stdout: srt can leave that
+# pipe non-blocking, and an agent's whole output does not fit it at once.
 RUNNER = r'''
 import json, os, signal, subprocess, sys, tempfile, time
 def beats(path):
@@ -246,7 +247,8 @@ for task in json.load(sys.stdin):
         err.seek(0)
         record.update(code=process.returncode, out=out.read().decode("utf-8", "replace"),
                       err=err.read().decode("utf-8", "replace"), seconds=time.monotonic() - started)
-    print(json.dumps(record), flush=True)
+    with open(sys.argv[1], "a") as handle:
+        handle.write(json.dumps(record) + "\n")
 '''
 
 # What the agent is told to run: what happened is recorded here, not taken
@@ -278,19 +280,23 @@ def w1(probe, agents):
     def words():
         return {agent: "zebra" + os.urandom(3).hex() for agent in agents}
 
+    def records_file(agent):
+        return probe.results / agent / "records"
+
     def tasks(plans):
         # {agent: [(argv, prompt, cancel)]}: one sandbox per agent, all its
         # tasks in it. {agent: [result]}.
         launches = {}
         for agent, plan in plans.items():
             program = [shutil.which(agent)] + probe.sa.AGENTS[agent]["prependArgs"]
-            launches[agent] = (probe.command(agent, [PYTHON, "-I", "-c", RUNNER], how="exec", read=[probe.requests],
+            records_file(agent).unlink(missing_ok=True)
+            launches[agent] = (probe.command(agent, [PYTHON, "-I", "-c", RUNNER, str(records_file(agent))], how="exec", read=[probe.requests],
                                              write=[probe.results / agent]),
                                json.dumps([{"argv": program + argv, "prompt": prompt, "cancel": cancel}
                                            for argv, prompt, cancel in plan]))
         found = {}
         for agent, result in probe.run_all(launches, timeout=900).items():
-            records = list(json_lines(result["out"]))
+            records = list(json_lines(records_file(agent).read_text())) if records_file(agent).exists() else []
             missing = {**result, "code": "none (the runner ended: " + str(result["code"]) + ")"}
             found[agent] = records + [missing] * (len(plans[agent]) - len(records))
         return found
