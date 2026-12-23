@@ -88,9 +88,11 @@ class Probe:
         # (argv, environment) of a launch, as main() would exec it, with the
         # policy changed as described above. read, write: shared folders.
         # Asks for approval if needed.
-        captured = {}
+        captured, here, real = {}, os.getpid(), os.execve
 
         def execve(path, argv, env):
+            if os.getpid() != here:
+                real(path, argv, env)  # a key proxy being started
             captured.update(argv=list(argv), env=dict(env))
             raise Captured()
         cwd = os.getcwd()
