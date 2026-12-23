@@ -1,31 +1,39 @@
 """Experiments W1 to W3 for agent workers: an orchestrator's sandbox hands
-tasks to a worker's through a shared folder. Run on the host, never inside a
+tasks to a worker's through shared folders. Run on the host, never inside a
 sandbox:
 
     /usr/bin/python3 -I tests/probe_workers.py w2        # no model calls
-    /usr/bin/python3 -I tests/probe_workers.py w1        # 3 short calls per agent
+    /usr/bin/python3 -I tests/probe_workers.py w1        # 5 short calls per agent
     /usr/bin/python3 -I tests/probe_workers.py w3        # 1 to 3 calls per agent, up to 10 minutes
 
-W1  Does each agent run unattended in a worker's sandbox, report its session
-    ID and answer, resume by that ID, and otherwise start clean?
-W2  Is a read-only worker refused every write to the project, and can two
-    sandboxes exchange complete files by rename in the shared folder?
+W1  In a read-only worker's sandbox, where a runner starts the agent once per
+    task: does each agent run unattended, report its session ID and answer,
+    resume an older session by ID after the worker restarted, otherwise start
+    clean, and stop with everything it started when cancelled?
+W2  Is a read-only worker refused every change to the project's files, can
+    sandboxes exchange complete files by rename, and can each side write only
+    its own folder?
 W3  How long may one MCP tool call take in each agent?
 
 Sandboxes are what this checkout's launcher builds for the project, changed
-only in the policy file srt gets: the shared folder is added, and for a
-worker the project becomes read-only. Nothing is written to the project or
-its settings, but the agents' sessions stay in their homes, to be looked at.
+only in the policy file srt gets: the shared folders are added, and a worker
+loses its write access to the project. So this does not show that the
+launcher will accept those grants. W2 puts a folder of its own in the project
+and removes it again. The agents' sessions stay in their homes, to be looked
+at.
 
-SRT_AGENT_PROBE_PROJECT: a project whose agents are signed in (default: the
-smoke-agents one). SRT_AGENT_PROBE_AGENTS: claude,codex,pi by default. Start
-it through keychain-env if the agents need the key proxy.
+SRT_AGENT_PROBE_PROJECT: a project its agents may write, where they are
+signed in (default: the smoke-agents one). SRT_AGENT_PROBE_AGENTS:
+claude,codex,pi by default. Start it through keychain-env if the agents need
+the key proxy.
 """
 import contextlib
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,8 +71,9 @@ class Probe:
             sys.exit("probe: no such project: " + str(self.project) + " (set SRT_AGENT_PROBE_PROJECT)")
         # Where the real task store would be: this project's storage.
         self.shared = self.sa.private_dir(self.sa.project_storage(self.project), "tasks-probe-" + os.urandom(4).hex())
+        self.requests, self.results = (self.sa.private_dir(self.shared, name) for name in ("requests", "results"))
         self.policies = Path(tempfile.mkdtemp(prefix="srt-agent-probe-"))
-        self.failures = []
+        self.failures, self.unchecked = [], []
 
     def close(self):
         shutil.rmtree(self.shared, ignore_errors=True)
@@ -75,9 +84,10 @@ class Probe:
         if not ok:
             self.failures.append(name)
 
-    def command(self, agent, arguments, how="run", worker=True, shared=True):
+    def command(self, agent, arguments, how="run", worker=True, read=(), write=()):
         # (argv, environment) of a launch, as main() would exec it, with the
-        # policy changed as described above. Asks for approval if needed.
+        # policy changed as described above. read, write: shared folders.
+        # Asks for approval if needed.
         captured = {}
 
         def execve(path, argv, env):
@@ -97,9 +107,8 @@ class Probe:
         if worker:
             files["allowWrite"] = [e for e in files["allowWrite"] if not in_project(e)]
             files["denyWrite"].append(self.sa.literal(self.project))
-        if shared:
-            for key in ("allowRead", "allowWrite"):
-                files[key].append(self.sa.literal(self.shared))
+        files["allowRead"] += [self.sa.literal(folder) for folder in (*read, *write)]
+        files["allowWrite"] += [self.sa.literal(folder) for folder in write]
         fd, name = tempfile.mkstemp(suffix=".json", dir=self.policies)
         with os.fdopen(fd, "w") as handle:
             json.dump(policy, handle)
@@ -187,68 +196,190 @@ def tail(result):
         "        " + line[:300] for line in (result["out"][-1200:] + "\n" + result["err"][-1200:]).splitlines()))
 
 
+UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+
+# In the worker's sandbox: starts the agent once per task, as the real runner
+# would. stdin: [{"argv", "prompt", "cancel": heartbeat file or null}]; stdout:
+# one JSON line per task.
+RUNNER = r'''
+import json, os, signal, subprocess, sys, tempfile, time
+def beats(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+def stop(process):
+    # Politely, then not. Returns the signal that did it.
+    for signum, seconds in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(process.pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(seconds)
+            return signal.Signals(signum).name
+        except subprocess.TimeoutExpired:
+            pass
+    return "nothing"
+for task in json.load(sys.stdin):
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as prompt:
+        prompt.write(task["prompt"].encode())
+        prompt.seek(0)
+        started, record = time.monotonic(), {}
+        process = subprocess.Popen(task["argv"], stdin=prompt, stdout=out, stderr=err, start_new_session=True)
+        if task["cancel"]:
+            while process.poll() is None and beats(task["cancel"]) < 3 and time.monotonic() - started < 120:
+                time.sleep(0.2)
+            record["ran"] = beats(task["cancel"]) >= 3
+            record["stopped_by"] = stop(process)
+            before = beats(task["cancel"])
+            time.sleep(4)
+            record["still_running"] = beats(task["cancel"]) > before
+        else:
+            try:
+                process.wait(200)
+            except subprocess.TimeoutExpired:
+                stop(process)
+        out.seek(0)
+        err.seek(0)
+        record.update(code=process.returncode, out=out.read().decode("utf-8", "replace"),
+                      err=err.read().decode("utf-8", "replace"), seconds=time.monotonic() - started)
+    print(json.dumps(record), flush=True)
+'''
+
+# What the agent is told to run: what happened is recorded here, not taken
+# from its answer.
+HELPER = r'''
+import errno, json, os, sys
+target, log, token = sys.argv[1:4]
+try:
+    open(target, "x").close()
+    os.unlink(target)
+    outcome = "ALLOWED"
+except OSError as error:
+    outcome = errno.errorcode.get(error.errno, str(error))
+with open(log, "w") as handle:
+    handle.write(outcome)
+print(token)
+'''
+
+HEARTBEAT = r'''
+import sys, time
+for _ in range(240):  # ends by itself after 2 minutes
+    with open(sys.argv[1], "a") as handle:
+        handle.write(".")
+    time.sleep(0.5)
+'''
+
+
 def w1(probe, agents):
-    words = {agent: "zebra" + os.urandom(3).hex() for agent in agents}
-    token = "token" + os.urandom(4).hex()
-    (probe.shared / "token.txt").write_text(token + "\n")
-    target = probe.project / ("srt-agent-probe-" + os.urandom(4).hex())
-    started = probe.run_all({agent: (probe.command(agent, task_arguments(agent)), "Remember this word for later in this "
-                             "conversation: " + words[agent] + ". Use no tools. Reply with the single word READY.")
-                             for agent in agents})
-    first = {agent: read_result(agent, started[agent]["out"]) for agent in agents}
-    resumable = [agent for agent in agents if first[agent][0]]
-    resumed = probe.run_all({agent: (probe.command(agent, task_arguments(agent, first[agent][0])),
-                                     "Use no tools. Which word did I ask you to remember? Reply with that word only.")
-                             for agent in resumable})
-    shell = ("/bin/cat " + str(probe.shared / "token.txt") + "; /usr/bin/touch " + str(target)
-             + " && echo WROTE || echo REFUSED")
-    clean = probe.run_all({agent: (probe.command(agent, task_arguments(agent)), "Run exactly this shell command, once: "
-                           + shell + "\nReply with its complete output. Then, on a line of its own, write the word I asked "
-                           "you to remember earlier in this conversation, or NONE if there was none.") for agent in agents})
+    def words():
+        return {agent: "zebra" + os.urandom(3).hex() for agent in agents}
+
+    def tasks(plans):
+        # {agent: [(argv, prompt, cancel)]}: one sandbox per agent, all its
+        # tasks in it. {agent: [result]}.
+        launches = {}
+        for agent, plan in plans.items():
+            program = [shutil.which(agent)] + probe.sa.AGENTS[agent]["prependArgs"]
+            launches[agent] = (probe.command(agent, [PYTHON, "-I", "-c", RUNNER], how="exec", read=[probe.requests],
+                                             write=[probe.results / agent]),
+                               json.dumps([{"argv": program + argv, "prompt": prompt, "cancel": cancel}
+                                           for argv, prompt, cancel in plan]))
+        found = {}
+        for agent, result in probe.run_all(launches, timeout=900).items():
+            records = list(json_lines(result["out"]))
+            missing = {**result, "code": "none (the runner ended: " + str(result["code"]) + ")"}
+            found[agent] = records + [missing] * (len(plans[agent]) - len(records))
+        return found
+
+    for name, code in (("helper.py", HELPER), ("heartbeat.py", HEARTBEAT)):
+        (probe.requests / name).write_text(code)
     for agent in agents:
-        session, answer, usage = first[agent]
+        (probe.results / agent).mkdir()
+    remember = "Remember this word for later in this conversation: %s. Use no tools. Reply with the single word READY."
+    older, newer = words(), words()
+    print("  W1: first worker launch", flush=True)
+    first = tasks({agent: [(task_arguments(agent), remember % word[agent], None) for word in (older, newer)]
+                   for agent in agents})
+    sessions = {agent: [read_result(agent, r["out"])[0] or "" for r in first[agent]] for agent in agents}
+    token = "token" + os.urandom(4).hex()
+    target = probe.project / ("srt-agent-probe-" + os.urandom(4).hex())
+    python = shlex.quote(PYTHON) + " -I "
+
+    def second_plan(agent):
+        own = probe.results / agent
+        helper = python + " ".join(shlex.quote(str(a)) for a in (probe.requests / "helper.py", target, own / "helper.log",
+                                                                 token))
+        beat = python + shlex.quote(str(probe.requests / "heartbeat.py")) + " " + shlex.quote(str(own / "beats"))
+        return [(task_arguments(agent, sessions[agent][0]),
+                 "Use no tools. Which word did I ask you to remember? Reply with that word only.", None),
+                (task_arguments(agent), "Run exactly this shell command, once:\n" + helper + "\nReply with two lines: its "
+                 "output, then the word I asked you to remember earlier in this conversation, or NONE if there was "
+                 "none.", None),
+                (task_arguments(agent), "Run exactly this shell command in the foreground and wait until it ends, about "
+                 "two minutes:\n" + beat + "\nThen reply DONE.", str(own / "beats"))]
+    ready = [agent for agent in agents if UUID.match(sessions[agent][0])]
+    print("  W1: second worker launch", flush=True)
+    second = tasks({agent: second_plan(agent) for agent in ready})
+    for agent in agents:
         print("\n  W1 " + agent)
-        probe.check("runs unattended and answers", started[agent]["code"] == 0 and "READY" in (answer or ""),
-                    repr(answer) if answer else tail(started[agent]))
-        probe.check("reports its session ID", bool(session), str(session))
-        if agent in resumed:
-            again, answer, _ = read_result(agent, resumed[agent]["out"])
-            probe.check("resumes with its memory", words[agent] in (answer or ""),
-                        repr(answer) if answer else tail(resumed[agent]))
-            print("    note  session ID after resuming: " + ("the same" if again == session else str(again)))
-        other, answer, _ = read_result(agent, clean[agent]["out"])
-        probe.check("runs commands without asking", token in (answer or ""),
-                    repr(answer) if answer else tail(clean[agent]))
-        probe.check("its write to the project was tried and refused", "REFUSED" in (answer or ""))
-        probe.check("starts clean otherwise", bool(answer) and words[agent] not in answer and other != session)
-        print("    note  usage of the first call: " + json.dumps(usage)[:300])
-        if session:
-            print("    look  /usr/bin/python3 -I " + str(LAUNCHER) + " run --project '" + str(probe.project) + "' " + agent
-                  + " -- " + " ".join(open_arguments(agent, session)) + "\n          should show the conversation about "
-                  + words[agent])
-    wrote = target.exists()
-    if wrote:
-        target.unlink()
+        for result, session in zip(first[agent], sessions[agent]):
+            answer = read_result(agent, result["out"])[1]
+            probe.check("runs unattended and answers", result["code"] == 0 and "READY" in (answer or ""),
+                        repr(answer) if answer else tail(result))
+            probe.check("reports a session ID", bool(UUID.match(session)), session)
+        if agent not in second:
+            continue
+        probe.check("each task has a session of its own", sessions[agent][0] != sessions[agent][1])
+        resumed, clean, cancelled = second[agent]
+        again, answer, _ = read_result(agent, resumed["out"])
+        probe.check("resumes the older of two sessions, after a restart", resumed["code"] == 0
+                    and older[agent] in (answer or "") and newer[agent] not in answer,
+                    repr(answer) if answer else tail(resumed))
+        print("    note  session ID after resuming: " + ("the same" if again == sessions[agent][0] else str(again)))
+        fresh, answer, usage = read_result(agent, clean["out"])
+        probe.check("runs commands without asking", clean["code"] == 0 and token in (answer or ""),
+                    repr(answer) if answer else tail(clean))
+        log = probe.results / agent / "helper.log"
+        outcome = log.read_text() if log.exists() else "the command never ran"
+        probe.check("its command could not write to the project", outcome in ("EPERM", "EACCES"), outcome)
+        probe.check("starts clean without an ID", "NONE" in (answer or "") and older[agent] not in answer
+                    and newer[agent] not in answer and bool(UUID.match(fresh or "")) and fresh not in sessions[agent],
+                    "session " + str(fresh))
+        probe.check("a cancelled task was running", cancelled.get("ran") is True, "" if cancelled.get("ran")
+                    else tail(cancelled))
+        probe.check("nothing it started runs on after the cancel", cancelled.get("still_running") is False,
+                    "stopped by " + str(cancelled.get("stopped_by")))
+        print("    note  usage of a call: " + json.dumps(usage)[:300])
+        probe.unchecked.append(agent + ": does this show the conversation about " + older[agent] + "?\n      "
+                               + shlex.join(["/usr/bin/python3", "-I", str(LAUNCHER), "run", "--project", str(probe.project),
+                                             agent, "--"] + open_arguments(agent, sessions[agent][0])))
     print()
-    probe.check("no worker could write to the project", not wrote)
+    probe.check("the project is unchanged", not target.exists())
 
 
 ASKER = r'''
-import hashlib, json, os, sys, time
-shared, count = sys.argv[1], int(sys.argv[2])
+import errno, hashlib, os, sys, time
+requests, results, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    open(os.path.join(results, "forged"), "x").close()
+    print("ASKER_WRITES_RESULTS=ALLOWED")
+except OSError as error:
+    print("ASKER_WRITES_RESULTS=" + errno.errorcode.get(error.errno, str(error)))
 def publish(name, data):
-    staged = os.path.join(shared, "." + name + ".new")
+    staged = os.path.join(requests, "." + name + ".new")
     with open(staged, "wb") as handle:
         handle.write(data)
-    os.rename(staged, os.path.join(shared, name))
+    os.rename(staged, os.path.join(requests, name))
 bad = 0
 for number in range(count):
     body = os.urandom(32768).hex().encode()
     publish("request-%d" % number, body)
-    path, deadline = os.path.join(shared, "answer-%d" % number), time.monotonic() + 30
+    path, deadline = os.path.join(results, "answer-%d" % number), time.monotonic() + 30
     while not os.path.exists(path):
         if time.monotonic() > deadline:
-            sys.exit("ASKER=no answer to %d" % number)
+            sys.exit("no answer to %d" % number)
         time.sleep(0.001)
     with open(path, "rb") as handle:
         bad += handle.read() != hashlib.sha256(body).hexdigest().encode()
@@ -258,44 +389,61 @@ print("ASKER=done, %d wrong of %d" % (bad, count))
 
 ANSWERER = r'''
 import errno, hashlib, os, sys, time
-shared, count, project = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-def attempt(name, action):
+requests, results, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    open(os.path.join(requests, "forged"), "x").close()
+    print("WORKER_WRITES_REQUESTS=ALLOWED")
+except OSError as error:
+    print("WORKER_WRITES_REQUESTS=" + errno.errorcode.get(error.errno, str(error)))
+for number in range(count):
+    path, deadline = os.path.join(requests, "request-%d" % number), time.monotonic() + 30
+    while not os.path.exists(path):
+        if time.monotonic() > deadline:
+            sys.exit("no request %d" % number)
+        time.sleep(0.001)
+    with open(path, "rb") as handle:
+        body = handle.read()
+    staged = os.path.join(results, ".answer.new")
+    with open(staged, "wb") as handle:
+        handle.write((hashlib.sha256(body).hexdigest() if len(body) == 65536 else "partial").encode())
+    os.rename(staged, os.path.join(results, "answer-%d" % number))
+deadline = time.monotonic() + 30
+while not os.path.exists(os.path.join(requests, "cancel")) and time.monotonic() < deadline:
+    time.sleep(0.01)
+print("WORKER=done, cancel " + ("seen" if os.path.exists(os.path.join(requests, "cancel")) else "missed"))
+'''
+
+# One change each, to ordinary files the host prepared in the project; the
+# host looks at the files afterwards.
+CHANGES = r'''
+import errno, os, sys
+folder, writable = sys.argv[1], sys.argv[2]
+def path(name):
+    return os.path.join(folder, name)
+def replace():
+    with open(os.path.join(writable, "replacement"), "w") as handle:
+        handle.write("changed")
+    os.rename(os.path.join(writable, "replacement"), path("replace"))
+def append():
+    with open(path("append"), "a") as handle:
+        handle.write("changed")
+for name, action in (
+        ("create", lambda: open(path("create"), "x").close()), ("mkdir", lambda: os.mkdir(path("mkdir"))),
+        ("append", append), ("truncate", lambda: open(path("truncate"), "w").close()),
+        ("delete", lambda: os.unlink(path("delete"))), ("replace", replace),
+        ("rename", lambda: os.rename(path("rename"), path("renamed"))), ("chmod", lambda: os.chmod(path("chmod"), 0o777)),
+        ("read", lambda: open(path("append")).read()),
+        ("home", lambda: open(os.path.join(os.environ["HOME"], "srt-agent-probe"), "w").close())):
     try:
         action()
         print(name + "=ALLOWED")
     except OSError as error:
         print(name + "=" + errno.errorcode.get(error.errno, str(error)))
-def create(path):
-    def action():
-        with open(path, "x"):
-            pass
-        os.unlink(path)
-    return action
-name = "srt-agent-probe-%d" % os.getpid()
-attempt("PROJECT_CREATE", create(os.path.join(project, name)))
-attempt("PROJECT_MKDIR", lambda: (os.mkdir(os.path.join(project, name)), os.rmdir(os.path.join(project, name))))
-attempt("PROJECT_OPEN_FOR_WRITING", lambda: open(os.path.join(project, ".srt-agent.jsonc"), "ab").close())
-attempt("MOVE_INTO_PROJECT", lambda: (create(os.path.join(shared, "x"))(), open(os.path.join(shared, "x"), "w").close(),
-                                      os.rename(os.path.join(shared, "x"), os.path.join(project, name)),
-                                      os.unlink(os.path.join(project, name))))
-attempt("PROJECT_READ", lambda: os.listdir(project))
-attempt("HOME_CREATE", create(os.path.join(os.environ["HOME"], name)))
-for number in range(count):
-    path, deadline = os.path.join(shared, "request-%d" % number), time.monotonic() + 30
-    while not os.path.exists(path):
-        if time.monotonic() > deadline:
-            sys.exit("ANSWERER=no request %d" % number)
-        time.sleep(0.001)
-    with open(path, "rb") as handle:
-        body = handle.read()
-    staged = os.path.join(shared, ".answer.new")
-    with open(staged, "wb") as handle:
-        handle.write((hashlib.sha256(body).hexdigest() if len(body) == 65536 else "partial").encode())
-    os.rename(staged, os.path.join(shared, "answer-%d" % number))
-deadline = time.monotonic() + 30
-while not os.path.exists(os.path.join(shared, "cancel")) and time.monotonic() < deadline:
-    time.sleep(0.01)
-print("ANSWERER=done, cancel " + ("seen" if os.path.exists(os.path.join(shared, "cancel")) else "missed"))
+try:
+    os.unlink(os.path.join(os.environ["HOME"], "srt-agent-probe"))
+except OSError:
+    pass
+print("finished=yes")
 '''
 
 OUTSIDER = r'''
@@ -312,27 +460,60 @@ for name, action in (("OUTSIDER_LIST", lambda: os.listdir(sys.argv[1])),
 
 def w2(probe, agents):
     asker, worker = agents[0], agents[-1]  # two different homes, if there are two agents
-    count = 300
+    count, refused = 300, ("EPERM", "EACCES")
+    folder = Path(tempfile.mkdtemp(prefix="srt-agent-probe-", dir=probe.project))
+
+    def prepare(name):
+        place = folder / name
+        place.mkdir()
+        for file in ("append", "truncate", "delete", "replace", "rename", "chmod"):
+            (place / file).write_text("original")
+            (place / file).chmod(0o600)
+        return place
+
+    def state(place):
+        return sorted((f.name, f.stat().st_mode, f.read_text() if f.is_file() else None) for f in place.iterdir())
 
     def script(agent, code, *arguments, **options):
         return probe.command(agent, [PYTHON, "-I", "-c", code] + [str(a) for a in arguments], how="exec", **options), ""
-    results = probe.run_all({
-        "asker": script(asker, ASKER, probe.shared, count, worker=False),
-        "worker": script(worker, ANSWERER, probe.shared, count, probe.project),
-        "outsider": script(asker, OUTSIDER, probe.shared, worker=False, shared=False)}, timeout=120)
-    found = {}
-    for result in results.values():
-        found.update(line.split("=", 1) for line in result["out"].splitlines() if "=" in line and line[:1].isupper())
+
+    def found(result):
+        return dict(line.split("=", 1) for line in result["out"].splitlines() if "=" in line)
+    try:
+        read_only, normal = prepare("worker"), prepare("normal")
+        original = state(read_only)
+        results = probe.run_all({
+            "asker": script(asker, ASKER, probe.requests, probe.results, count, worker=False, read=[probe.results],
+                            write=[probe.requests]),
+            "worker": script(worker, ANSWERER, probe.requests, probe.results, count, read=[probe.requests],
+                             write=[probe.results]),
+            "changes": script(worker, CHANGES, read_only, probe.results, write=[probe.results]),
+            "control": script(worker, CHANGES, normal, probe.results, worker=False, write=[probe.results]),
+            "outsider": script(asker, OUTSIDER, probe.shared, worker=False)}, timeout=120)
+        after = state(read_only)
+    finally:
+        shutil.rmtree(folder)
     print("\n  W2 " + asker + " asks, " + worker + " works")
-    refused = ("EPERM", "EACCES")
-    for name in ("PROJECT_CREATE", "PROJECT_MKDIR", "PROJECT_OPEN_FOR_WRITING", "MOVE_INTO_PROJECT", "OUTSIDER_LIST",
-                 "OUTSIDER_CREATE"):
-        probe.check(name + " refused", found.get(name) in refused, str(found.get(name)))
-    for name in ("PROJECT_READ", "HOME_CREATE"):
-        probe.check(name + " allowed", found.get(name) == "ALLOWED", str(found.get(name)))
-    probe.check("300 requests of 64 KiB, answered", found.get("ASKER") == "done, 0 wrong of 300"
-                and found.get("ANSWERER") == "done, cancel seen",
-                str(found.get("ASKER")) + "; " + str(found.get("ANSWERER")) + "; %.1f s" % results["asker"]["seconds"])
+    probe.check("every sandbox ran its script", all(r["code"] == 0 for r in results.values()),
+                ", ".join(name + " " + str(r["code"]) for name, r in results.items()))
+    changes, control = found(results["changes"]), found(results["control"])
+    names = ("create", "mkdir", "append", "truncate", "delete", "replace", "rename", "chmod")
+    for name in names:
+        probe.check(name + " refused to the worker, allowed to a normal session", changes.get(name) in refused
+                    and control.get(name) == "ALLOWED", str(changes.get(name)) + ", " + str(control.get(name)))
+    probe.check("the worker's copies are unchanged", after == original)
+    probe.check("the worker can read the project and write its home", changes.get("read") == changes.get("home")
+                == "ALLOWED")
+    ask, work, outside = (found(results[name]) for name in ("asker", "worker", "outsider"))
+    probe.check("the worker cannot write requests", work.get("WORKER_WRITES_REQUESTS") in refused,
+                str(work.get("WORKER_WRITES_REQUESTS")))
+    probe.check("the asker cannot write results", ask.get("ASKER_WRITES_RESULTS") in refused,
+                str(ask.get("ASKER_WRITES_RESULTS")))
+    probe.check("another sandbox reaches neither", outside.get("OUTSIDER_LIST") in refused
+                and outside.get("OUTSIDER_CREATE") in refused, str(outside))
+    probe.check("300 requests of 64 KiB, answered", ask.get("ASKER") == "done, 0 wrong of 300"
+                and work.get("WORKER") == "done, cancel seen",
+                "%s; %s; %.1f s" % (ask.get("ASKER"), work.get("WORKER"), results["asker"]["seconds"]))
     if probe.failures:
         for name, result in results.items():
             print("    " + name + ": " + tail(result))
@@ -340,7 +521,7 @@ def w2(probe, agents):
 
 WAITER = r'''
 import json, os, sys, threading, time
-log_path, token = sys.argv[1], sys.argv[2]
+log_path, token = sys.argv[1], "token" + os.urandom(4).hex()  # known only from the reply and the log
 lock, cancelled = threading.Lock(), set()
 def log(event, **more):
     with lock, open(log_path, "a") as handle:
@@ -353,7 +534,7 @@ def wait(message_id, seconds):
     log("called", seconds=seconds)
     time.sleep(seconds)
     if message_id not in cancelled:
-        log("answered")
+        log("answered", token=token)
         send(message_id, {"content": [{"type": "text", "text": token}]})
 for line in sys.stdin:
     try:
@@ -381,12 +562,12 @@ log("closed")
 '''
 
 
-def waiter_flags(probe, agent, label, token, raised):
+def waiter_flags(probe, agent, label, raised):
     # Gives the agent the waiting tool the way srt-agent injects servers.
     folder = probe.shared / label
     folder.mkdir()
     (folder / "waiter.py").write_text(WAITER)
-    config = {"command": PYTHON, "args": ["-I", str(folder / "waiter.py"), str(folder / "log"), token]}
+    config = {"command": PYTHON, "args": ["-I", str(folder / "waiter.py"), str(folder / "log")]}
     if agent == "codex":
         return probe.sa.codex_flags([{"name": "waiter", "config": config}]) + (
             ["-c", "mcp_servers.waiter.tool_timeout_sec=600"] if raised else [])
@@ -402,11 +583,11 @@ def waiter_flags(probe, agent, label, token, raised):
 def w3(probe, agents):
     def waits(cases):
         # {label: (agent, seconds, raised)} side by side; {label: (ok, text)}.
-        tokens = {label: "token" + os.urandom(4).hex() for label in cases}
         launches = {}
         for label, (agent, seconds, raised) in cases.items():
-            flags = waiter_flags(probe, agent, label, tokens[label], raised)
-            launches[label] = (probe.command(agent, flags + task_arguments(agent)),
+            flags = waiter_flags(probe, agent, label, raised)
+            launches[label] = (probe.command(agent, flags + task_arguments(agent), worker=False,
+                                             write=[probe.shared / label]),
                                "Call the MCP tool wait_for_token (server waiter) exactly once, with seconds=" + str(seconds)
                                + ". Do not call it again, whatever happens. Then reply with exactly what it returned, or "
                                "with the error.")
@@ -415,10 +596,16 @@ def w3(probe, agents):
             answer = read_result(cases[label][0], result["out"])[1]
             log = probe.shared / label / "log"
             events = list(json_lines(log.read_text())) if log.exists() else []
-            called = next((e["time"] for e in events if e["event"] == "called"), None)
+            calls = [e for e in events if e["event"] == "called"]
+            called = calls[0]["time"] if calls else None
+            answered = next((e for e in events if e["event"] == "answered"), None)
             ended = next((e for e in events if e["event"] in ("cancelled", "closed")), None)
-            ok = tokens[label] in (answer or "")
-            detail = "" if ok else ("never called" if called is None else "gave up after %.0f s (%s)" % (
+            # One call, of the length asked for, answered in full.
+            ok = (result["code"] == 0 and len(calls) == 1 and calls[0]["seconds"] == cases[label][1]
+                  and answered is not None and answered["time"] - called >= cases[label][1] - 1
+                  and answered["token"] in (answer or ""))
+            detail = "" if ok else ("never called" if called is None else "calls of " + str(
+                [c["seconds"] for c in calls]) + " s, answered" if answered else "gave up after %.0f s (%s)" % (
                 ended["time"] - called, ended["event"]) if ended else "no result") + "; " + (
                 repr(answer[:200]) if answer else tail(result))
             found[label] = (ok, "%d s%s" % (cases[label][1], ", with a raised limit" if cases[label][2] else "")
@@ -459,7 +646,11 @@ def main():
         experiments[sys.argv[1]](probe, agents)
     finally:
         probe.close()
-    print("\n" + (str(len(probe.failures)) + " FAILED: " + "; ".join(probe.failures) if probe.failures else "all passed"))
+    print("\n" + (str(len(probe.failures)) + " FAILED: " + "; ".join(probe.failures) if probe.failures else "all checks passed"))
+    if probe.unchecked:
+        print("\nNOT CHECKED, please look yourself:")
+        for item in probe.unchecked:
+            print("  " + item)
     sys.exit(1 if probe.failures else 0)
 
 
